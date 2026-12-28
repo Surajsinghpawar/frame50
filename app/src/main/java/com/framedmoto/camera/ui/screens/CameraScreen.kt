@@ -1119,7 +1119,7 @@ fun CameraScreen(
             }
         }
 
-        // Native Capture Mode Switcher (PHOTO = burst/RAW · UHDR = 10-bit JPEG_R · NIGHT = Moto EXTENSION_NIGHT)
+        // Native Capture Mode Switcher (PHOTO = burst/RAW · UHDR = 10-bit JPEG_R · NIGHT = 6× Night Vision Stack)
         Row(
             modifier = Modifier
                 .fillMaxWidth()

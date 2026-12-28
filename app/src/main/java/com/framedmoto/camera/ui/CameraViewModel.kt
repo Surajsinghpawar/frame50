@@ -402,7 +402,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectCaptureMode(mode: com.framedmoto.camera.data.CaptureMode) {
-        if (mode == _state.value.captureMode) return
+        val previous = _state.value.captureMode
+        if (mode == previous) return
         cameraController.captureMode = mode
         val disableRaw = mode != com.framedmoto.camera.data.CaptureMode.PHOTO
         if (disableRaw && _state.value.rawEnabled) {
@@ -415,18 +416,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraError = null
             )
         }
-        val tv = textureViewRef?.get()
-        val st = tv?.surfaceTexture
-        val lens = _state.value.activeLens
-        if (tv != null && st != null && lens != null) {
-            cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
-            tv.post { cameraController.applyCenterCropTransform(tv) }
+        val needSessionReopen = previous == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR ||
+            mode == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR
+        if (needSessionReopen) {
+            val tv = textureViewRef?.get()
+            val st = tv?.surfaceTexture
+            val lens = _state.value.activeLens
+            if (tv != null && st != null && lens != null) {
+                cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
+                tv.post { cameraController.applyCenterCropTransform(tv) }
+            }
         }
         showBanner(
             when (mode) {
                 com.framedmoto.camera.data.CaptureMode.PHOTO -> "Photo mode (burst / RAW)"
                 com.framedmoto.camera.data.CaptureMode.ULTRA_HDR -> "Ultra HDR 10-bit (JPEG_R)"
-                com.framedmoto.camera.data.CaptureMode.NIGHT -> "Motorola Night Vision"
+                com.framedmoto.camera.data.CaptureMode.NIGHT -> "Night Vision Stack (6× long exposure)"
             }
         )
     }
@@ -648,23 +653,123 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun executeCaptureNow() {
         if (_state.value.isCapturing) return
 
-        // Single-shot path for RAW+JPEG, Ultra HDR (JPEG_R), and Motorola Night Vision (EXTENSION_NIGHT)
         val activeMode = _state.value.captureMode
+
+        // Computational Multi-Frame Night Vision (6× long exposure + OpenCV align/denoise + adaptive tone lift)
+        if (activeMode == com.framedmoto.camera.data.CaptureMode.NIGHT) {
+            val targetFrames = 6
+            _state.update {
+                it.copy(
+                    isCapturing = true,
+                    burstProgress = com.framedmoto.camera.data.BurstProgress(
+                        captured = 0,
+                        total = targetFrames,
+                        keptTopCount = 0,
+                        statusText = "Night Stack 0/$targetFrames · hold steady…"
+                    )
+                )
+            }
+            cameraController.captureNightStack(
+                frameCount = targetFrames,
+                deviceRotationDeg = 0,
+                onProgress = { captured, total ->
+                    _state.update {
+                        it.copy(
+                            burstProgress = com.framedmoto.camera.data.BurstProgress(
+                                captured = captured,
+                                total = total,
+                                keptTopCount = captured,
+                                statusText = "Night Stack $captured/$total · hold steady…"
+                            )
+                        )
+                    }
+                },
+                onComplete = { result ->
+                    viewModelScope.launch {
+                        result.onSuccess { res ->
+                            try {
+                                _state.update {
+                                    it.copy(
+                                        burstProgress = com.framedmoto.camera.data.BurstProgress(
+                                            captured = res.framePaths.size,
+                                            total = targetFrames,
+                                            keptTopCount = res.framePaths.size,
+                                            statusText = "Developing Night Vision…"
+                                        )
+                                    )
+                                }
+                                val stacked = com.framedmoto.camera.editor.NightStackEngine.stackAndDevelop(
+                                    framePaths = res.framePaths,
+                                    maxEdge = 2200
+                                ) { label, _ ->
+                                    _state.update {
+                                        it.copy(
+                                            burstProgress = com.framedmoto.camera.data.BurstProgress(
+                                                captured = res.framePaths.size,
+                                                total = targetFrames,
+                                                keptTopCount = res.framePaths.size,
+                                                statusText = label
+                                            )
+                                        )
+                                    }
+                                }
+                                if (stacked == null) {
+                                    _state.update { it.copy(isCapturing = false, burstProgress = null) }
+                                    showBanner("Night Vision merge failed")
+                                    return@launch
+                                }
+                                val jpegBytes = withContext(Dispatchers.Default) {
+                                    val out = java.io.ByteArrayOutputStream()
+                                    try {
+                                        stacked.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                                        out.toByteArray()
+                                    } finally {
+                                        if (!stacked.isRecycled) stacked.recycle()
+                                    }
+                                }
+                                val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                                    aspectCrop = _state.value.aspectRatio,
+                                    showDateStamp = _state.value.settings.defaultDateStamp,
+                                    seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                                )
+                                val record = photoRepository.saveCapture(
+                                    jpegBytes = jpegBytes,
+                                    specs = res.specs,
+                                    initialRecipe = defaultRecipe
+                                )
+                                _state.update {
+                                    it.copy(
+                                        isCapturing = false,
+                                        burstProgress = null,
+                                        activeRecord = record,
+                                        screen = if (it.settings.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
+                                    )
+                                }
+                                refreshLibrary()
+                                showBanner("Night ${res.framePaths.size}× · ${res.shutterLabel} · ISO ${res.iso}")
+                            } finally {
+                                withContext(Dispatchers.IO) {
+                                    runCatching { res.tempDir.deleteRecursively() }
+                                }
+                            }
+                        }.onFailure { err ->
+                            _state.update { it.copy(isCapturing = false, burstProgress = null) }
+                            showBanner("Night capture failed: ${err.message}")
+                        }
+                    }
+                }
+            )
+            return
+        }
+
+        // Single-shot path for RAW+JPEG and Ultra HDR (JPEG_R)
         val isSingleShotMode = _state.value.rawEnabled ||
-            activeMode == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR ||
-            activeMode == com.framedmoto.camera.data.CaptureMode.NIGHT
+            activeMode == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR
         if (isSingleShotMode) {
             _state.update {
                 it.copy(
                     isCapturing = true,
-                    burstProgress = if (activeMode == com.framedmoto.camera.data.CaptureMode.NIGHT) {
-                        com.framedmoto.camera.data.BurstProgress(
-                            captured = 0,
-                            total = 1,
-                            keptTopCount = 0,
-                            statusText = "Night Vision · hold steady…"
-                        )
-                    } else null
+                    burstProgress = null
                 )
             }
             cameraController.capturePhoto(deviceRotationDeg = 0) { result ->
@@ -693,7 +798,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         refreshLibrary()
                         if (!_state.value.settings.autoOpenDevelop) {
                             val modeTag = when {
-                                frame.specs.isNightVision -> "Night Vision"
                                 frame.specs.isUltraHdr -> "Ultra HDR 10-bit"
                                 else -> "DNG+JPEG"
                             }
