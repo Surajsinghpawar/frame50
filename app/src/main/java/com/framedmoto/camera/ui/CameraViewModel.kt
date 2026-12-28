@@ -277,9 +277,6 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val values = AspectRatioMode.entries
         val next = values[(values.indexOf(_state.value.aspectRatio) + 1) % values.size]
         _state.update { it.copy(aspectRatio = next) }
-        textureViewRef?.get()?.let { tv ->
-            tv.post { cameraController.applyCenterCropTransform(tv) }
-        }
         showBanner("Aspect ${next.label}")
     }
 

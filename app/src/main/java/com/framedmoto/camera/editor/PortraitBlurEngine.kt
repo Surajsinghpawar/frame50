@@ -2,6 +2,7 @@ package com.framedmoto.camera.editor
 
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.util.Log
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.SegmentationMask
@@ -9,14 +10,18 @@ import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.nio.ByteOrder
 import kotlin.coroutines.resume
 import kotlin.math.max
 
 /**
  * On-device Portrait Blur using ML Kit Selfie Segmentation (16.0.0-beta6)
- * combined with OpenCV Gaussian bokeh blur and smoothstep feathered edge blending.
+ * combined with Gaussian bokeh blur (OpenCV with pure-Kotlin fallback) and
+ * smoothstep feathered edge blending.
  */
 object PortraitBlurEngine {
+
+    private const val TAG = "Frame50Portrait"
 
     suspend fun applyPortraitBlur(
         source: Bitmap,
@@ -36,6 +41,7 @@ object PortraitBlurEngine {
             val mw = mask.width
             val mh = mask.height
             val buf = mask.buffer
+            buf.order(ByteOrder.nativeOrder())
             buf.rewind()
             val conf = FloatArray(mw * mh)
             for (i in conf.indices) {
@@ -43,12 +49,13 @@ object PortraitBlurEngine {
             }
 
             // Verify there is actually a meaningful foreground subject
-            val fgFraction = conf.count { it > 0.55f }.toFloat() / conf.size.coerceAtLeast(1)
-            if (fgFraction < 0.02f) {
+            val fgFraction = conf.count { it > 0.45f }.toFloat() / conf.size.coerceAtLeast(1)
+            Log.d(TAG, "Mask ${mw}x${mh}, fgFraction=$fgFraction, blurStrength=$blurStrength")
+            if (fgFraction < 0.015f) {
                 return@withContext Result.failure(IllegalStateException("No portrait subject detected"))
             }
 
-            val radius = (blurStrength.coerceIn(0.1f, 1f) * (max(w, h) * 0.024f)).toInt().coerceIn(5, 42)
+            val radius = (blurStrength.coerceIn(0.1f, 1f) * (max(w, h) * 0.028f)).toInt().coerceIn(7, 48)
             val blurredBg = OpenCvMergeEngine.blurBitmap(source, radius)
 
             val srcPx = IntArray(w * h)

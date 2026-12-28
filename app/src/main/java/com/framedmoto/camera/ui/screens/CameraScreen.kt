@@ -254,17 +254,17 @@ fun CameraScreen(
             }
         }
 
-        // Viewfinder Container
+        // Viewfinder Container (TextureView stays fixed fillMaxSize so changing aspect ratio NEVER freezes or blanks Camera2!)
         Box(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth(),
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
             contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(state.aspectRatio.portraitAspect.coerceIn(0.56f, 1.0f))
+                    .fillMaxSize()
                     .clip(RoundedCornerShape(14.dp))
                     .background(Color.Black)
                     .pointerInput(state.drawFrameMode) {
@@ -319,7 +319,7 @@ fun CameraScreen(
                         }
                     }
             ) {
-                // Live Camera2 TextureView Preview
+                // Live Camera2 TextureView Preview (FIXED bounds — never resized on aspect toggle!)
                 AndroidView(
                     factory = { ctx ->
                         TextureView(ctx).apply {
@@ -341,59 +341,96 @@ fun CameraScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Viewfinder Canvas Overlay: Grid + Horizon Level + Pose Silhouette + AI Tracking Brackets
+                // Viewfinder Canvas Overlay: Aspect-Ratio Matte + Grid + Horizon Level + Pose Silhouette + AI Tracking Brackets
                 Canvas(modifier = Modifier.fillMaxSize()) {
-                    val w = size.width
-                    val h = size.height
+                    val fullW = size.width
+                    val fullH = size.height
+                    val targetAspect = state.aspectRatio.portraitAspect.coerceIn(0.5f, 1.5f)
+                    val containerAspect = if (fullH > 0f) fullW / fullH else 0.75f
 
-                    // Composition Grid
+                    // Fit exact crop rectangle inside the fixed viewfinder container (works perfectly for 9:16, 3:4, 4:5, 1:1!)
+                    val cropW: Float
+                    val cropH: Float
+                    if (containerAspect > targetAspect) {
+                        cropH = fullH
+                        cropW = fullH * targetAspect
+                    } else {
+                        cropW = fullW
+                        cropH = fullW / targetAspect
+                    }
+                    val cropL = (fullW - cropW) * 0.5f
+                    val cropT = (fullH - cropH) * 0.5f
+                    val cropR = cropL + cropW
+                    val cropB = cropT + cropH
+
+                    // Dim area outside active aspect ratio frame
+                    val matte = Color.Black.copy(alpha = 0.80f)
+                    if (cropT > 1f) {
+                        drawRect(matte, Offset(0f, 0f), Size(fullW, cropT))
+                        drawRect(matte, Offset(0f, cropB), Size(fullW, fullH - cropB))
+                    }
+                    if (cropL > 1f) {
+                        drawRect(matte, Offset(0f, cropT), Size(cropL, cropH))
+                        drawRect(matte, Offset(cropR, cropT), Size(fullW - cropR, cropH))
+                    }
+                    // Crisp hairline border showing exact captured framing
+                    drawRect(
+                        color = FrameColors.Amber.copy(alpha = 0.55f),
+                        topLeft = Offset(cropL, cropT),
+                        size = Size(cropW, cropH),
+                        style = Stroke(width = 2f)
+                    )
+
+                    // Composition Grid (aligned inside active crop rect)
                     val gridColor = Color.White.copy(alpha = 0.24f)
                     when (state.gridMode) {
                         GridMode.THIRDS -> {
-                            drawLine(gridColor, Offset(w / 3f, 0f), Offset(w / 3f, h), 1f)
-                            drawLine(gridColor, Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), 1f)
-                            drawLine(gridColor, Offset(0f, h / 3f), Offset(w, h / 3f), 1f)
-                            drawLine(gridColor, Offset(0f, 2f * h / 3f), Offset(w, 2f * h / 3f), 1f)
+                            drawLine(gridColor, Offset(cropL + cropW / 3f, cropT), Offset(cropL + cropW / 3f, cropB), 1f)
+                            drawLine(gridColor, Offset(cropL + 2f * cropW / 3f, cropT), Offset(cropL + 2f * cropW / 3f, cropB), 1f)
+                            drawLine(gridColor, Offset(cropL, cropT + cropH / 3f), Offset(cropR, cropT + cropH / 3f), 1f)
+                            drawLine(gridColor, Offset(cropL, cropT + 2f * cropH / 3f), Offset(cropR, cropT + 2f * cropH / 3f), 1f)
                         }
                         GridMode.GOLDEN -> {
                             val g1 = 0.382f
                             val g2 = 0.618f
-                            drawLine(gridColor, Offset(w * g1, 0f), Offset(w * g1, h), 1f)
-                            drawLine(gridColor, Offset(w * g2, 0f), Offset(w * g2, h), 1f)
-                            drawLine(gridColor, Offset(0f, h * g1), Offset(w, h * g1), 1f)
-                            drawLine(gridColor, Offset(0f, h * g2), Offset(w, h * g2), 1f)
+                            drawLine(gridColor, Offset(cropL + cropW * g1, cropT), Offset(cropL + cropW * g1, cropB), 1f)
+                            drawLine(gridColor, Offset(cropL + cropW * g2, cropT), Offset(cropL + cropW * g2, cropB), 1f)
+                            drawLine(gridColor, Offset(cropL, cropT + cropH * g1), Offset(cropR, cropT + cropH * g1), 1f)
+                            drawLine(gridColor, Offset(cropL, cropT + cropH * g2), Offset(cropR, cropT + cropH * g2), 1f)
                         }
                         GridMode.DIAGONAL -> {
-                            drawLine(gridColor, Offset(0f, 0f), Offset(w, h), 1f)
-                            drawLine(gridColor, Offset(w, 0f), Offset(0f, h), 1f)
+                            drawLine(gridColor, Offset(cropL, cropT), Offset(cropR, cropB), 1f)
+                            drawLine(gridColor, Offset(cropR, cropT), Offset(cropL, cropB), 1f)
                         }
                         GridMode.OFF -> Unit
                     }
 
                     // Horizon Level Indicator
+                    val cx = cropL + cropW * 0.5f
+                    val cy = cropT + cropH * 0.5f
                     val levelColor = if (state.isLevel) FrameColors.Mint.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.45f)
-                    rotate(degrees = state.rollDeg.coerceIn(-25f, 25f), pivot = Offset(w / 2f, h / 2f)) {
-                        val half = w * 0.10f
-                        drawLine(levelColor, Offset(w / 2f - half, h / 2f), Offset(w / 2f - 14f, h / 2f), 2.5f, StrokeCap.Round)
-                        drawLine(levelColor, Offset(w / 2f + 14f, h / 2f), Offset(w / 2f + half, h / 2f), 2.5f, StrokeCap.Round)
+                    rotate(degrees = state.rollDeg.coerceIn(-25f, 25f), pivot = Offset(cx, cy)) {
+                        val half = cropW * 0.11f
+                        drawLine(levelColor, Offset(cx - half, cy), Offset(cx - 14f, cy), 2.5f, StrokeCap.Round)
+                        drawLine(levelColor, Offset(cx + 14f, cy), Offset(cx + half, cy), 2.5f, StrokeCap.Round)
                     }
-                    drawCircle(levelColor, radius = 3.5f, center = Offset(w / 2f, h / 2f))
+                    drawCircle(levelColor, radius = 3.5f, center = Offset(cx, cy))
 
-                    // Pose Silhouette Overlay
+                    // Pose Silhouette Overlay (inside active crop rect)
                     state.activePose?.let { pose ->
                         val pColor = FrameColors.Cream.copy(alpha = state.poseOpacity)
                         val stroke = Stroke(width = 5f, cap = StrokeCap.Round, pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f)))
                         drawCircle(
                             color = pColor,
-                            radius = pose.headRadius * w,
-                            center = Offset(pose.headCenter.x * w, pose.headCenter.y * h),
+                            radius = pose.headRadius * cropW,
+                            center = Offset(cropL + pose.headCenter.x * cropW, cropT + pose.headCenter.y * cropH),
                             style = stroke
                         )
                         pose.joints.forEach { (a, b) ->
                             drawLine(
                                 color = pColor,
-                                start = Offset(a.x * w, a.y * h),
-                                end = Offset(b.x * w, b.y * h),
+                                start = Offset(cropL + a.x * cropW, cropT + a.y * cropH),
+                                end = Offset(cropL + b.x * cropW, cropT + b.y * cropH),
                                 strokeWidth = 5f,
                                 cap = StrokeCap.Round,
                                 pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f))
@@ -425,20 +462,18 @@ fun CameraScreen(
                     // Scanned / Tracked Composition Frame Reticle
                     val box = state.trackingState?.activeBox ?: state.scanResult?.targetBox
                     if (box != null) {
-                        val l = box.left * w
-                        val t = box.top * h
-                        val r = box.right * w
-                        val b = box.bottom * h
+                        val l = box.left * fullW
+                        val t = box.top * fullH
+                        val r = box.right * fullW
+                        val b = box.bottom * fullH
                         val corner = min(r - l, b - t) * 0.18f
                         val c = if (isAligned) FrameColors.Mint else FrameColors.Amber
 
-                        // Subtle translucent inner mask border
                         drawRect(
                             color = c.copy(alpha = 0.08f),
                             topLeft = Offset(l, t),
                             size = Size(r - l, b - t)
                         )
-                        // Corner brackets
                         val sw = if (isAligned) 7f else 5.5f
                         drawLine(c, Offset(l, t), Offset(l + corner, t), sw, StrokeCap.Round)
                         drawLine(c, Offset(l, t), Offset(l, t + corner), sw, StrokeCap.Round)
@@ -456,7 +491,7 @@ fun CameraScreen(
                         drawCircle(
                             color = FrameColors.Amber.copy(alpha = 0.85f),
                             radius = 36f,
-                            center = Offset(f.x * w, f.y * h),
+                            center = Offset(f.x * fullW, f.y * fullH),
                             style = Stroke(width = 2.5f)
                         )
                     }

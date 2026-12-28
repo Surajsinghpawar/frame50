@@ -320,13 +320,11 @@ object FilmLabEngine {
             val top = (sh - nh) * 0.5f
             RectF(0f, top, sw, top + nh)
         }
-        return Bitmap.createBitmap(
-            src,
-            rect.left.toInt().coerceAtLeast(0),
-            rect.top.toInt().coerceAtLeast(0),
-            rect.width().toInt().coerceAtLeast(1),
-            rect.height().toInt().coerceAtLeast(1)
-        )
+        val left = rect.left.toInt().coerceIn(0, (src.width - 1).coerceAtLeast(0))
+        val top = rect.top.toInt().coerceIn(0, (src.height - 1).coerceAtLeast(0))
+        val w = rect.width().toInt().coerceIn(1, (src.width - left).coerceAtLeast(1))
+        val h = rect.height().toInt().coerceIn(1, (src.height - top).coerceAtLeast(1))
+        return Bitmap.createBitmap(src, left, top, w, h)
     }
 
     private fun scaleDown(src: Bitmap, maxEdge: Int): Bitmap {

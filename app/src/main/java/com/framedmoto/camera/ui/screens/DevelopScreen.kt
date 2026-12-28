@@ -507,11 +507,15 @@ fun DevelopScreen(
             }
         }
 
-        // Editor Controls Panel
+        // Editor Controls Panel (expands smoothly on STUDIO so every tweak/slider is immediately visible)
+        val panelHeight by androidx.compose.animation.core.animateDpAsState(
+            targetValue = if (activeTab == LabTab.STUDIO) 340.dp else 220.dp,
+            label = "labPanelHeight"
+        )
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(212.dp)
+                .height(panelHeight)
                 .background(FrameColors.Surface)
                 .border(1.dp, FrameColors.Border)
         ) {
@@ -922,10 +926,10 @@ fun DevelopScreen(
                                                     studioLabel = label
                                                     studioProgress = frac
                                                 }
-                                                result.onSuccess { bmp ->
+                                                result.onSuccess { (bmp, backend) ->
                                                     out = bmp
                                                     val newRec = repository.saveDerivedEditAsNewRecord(record, bmp, "SR4X")
-                                                    onDerivedRecordCreated(newRec, "Saved AI Enhance 4× as new file")
+                                                    onDerivedRecordCreated(newRec, "Saved AI Enhance 4× ($backend)")
                                                 }.onFailure { err ->
                                                     Toast.makeText(
                                                         context,
@@ -947,10 +951,17 @@ fun DevelopScreen(
                             )
                         }
 
+                        Text(
+                            "Set tweaks below, then tap AUTO + SHARP or PORTRAIT BLUR to save a new copy:",
+                            color = FrameColors.Muted,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(top = 2.dp),
+                                .padding(top = 1.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {

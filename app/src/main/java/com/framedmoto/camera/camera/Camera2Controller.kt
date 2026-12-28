@@ -699,6 +699,7 @@ class Camera2Controller(private val context: Context) {
      * inside 4:5, 1:1, or 9:16 viewfinder aspect ratios on Edge 50 Ultra's 1.5K pOLED.
      */
     fun applyCenterCropTransform(textureView: TextureView) {
+        if (!textureView.isAvailable) return
         val viewW = textureView.width.toFloat()
         val viewH = textureView.height.toFloat()
         if (viewW <= 0f || viewH <= 0f) return
@@ -709,12 +710,14 @@ class Camera2Controller(private val context: Context) {
         if (bufW <= 0f || bufH <= 0f) return
 
         val scale = max(viewW / bufW, viewH / bufH)
+        if (!scale.isFinite() || scale <= 0f) return
         val sx = (bufW * scale) / viewW
         val sy = (bufH * scale) / viewH
+        if (!sx.isFinite() || !sy.isFinite()) return
         val matrix = Matrix().apply {
             setScale(sx, sy, viewW * 0.5f, viewH * 0.5f)
         }
-        textureView.setTransform(matrix)
+        runCatching { textureView.setTransform(matrix) }
     }
 
     fun triggerTapToFocus(normX: Float, normY: Float) {
@@ -722,9 +725,21 @@ class Camera2Controller(private val context: Context) {
         val builder = previewRequestBuilder ?: return
         val chars = activeCharacteristics ?: return
         val activeArray = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE) ?: return
+        val sensorOrient = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        val isFront = activeLens?.kind?.isFront == true
 
-        val sensorX = (normX.coerceIn(0f, 1f) * activeArray.width()).toInt()
-        val sensorY = (normY.coerceIn(0f, 1f) * activeArray.height()).toInt()
+        val nx = normX.coerceIn(0f, 1f)
+        val ny = normY.coerceIn(0f, 1f)
+        // Map portrait screen (nx, ny) into landscape sensor activeArray coordinates
+        val (sxNorm, syNorm) = when (sensorOrient) {
+            90 -> if (isFront) Pair(1f - ny, 1f - nx) else Pair(ny, 1f - nx)
+            270 -> if (isFront) Pair(ny, nx) else Pair(1f - ny, nx)
+            180 -> Pair(1f - nx, 1f - ny)
+            else -> Pair(nx, ny)
+        }
+
+        val sensorX = (sxNorm.coerceIn(0f, 1f) * activeArray.width()).toInt()
+        val sensorY = (syNorm.coerceIn(0f, 1f) * activeArray.height()).toInt()
         val halfW = (activeArray.width() * 0.08f).toInt().coerceAtLeast(80)
         val halfH = (activeArray.height() * 0.08f).toInt().coerceAtLeast(80)
         val rect = Rect(
@@ -923,10 +938,8 @@ class Camera2Controller(private val context: Context) {
         val tmpDir = burstTempDir
 
         val lowest = burstTopList.minByOrNull { it.score.totalScore }
-        val shouldKeep = tmpDir != null && (
-            burstTopList.size < burstMaxKeep ||
-                (lowest != null && score.totalScore > lowest.score.totalScore)
-            )
+        val shouldKeep = burstTopList.size < burstMaxKeep ||
+            (lowest != null && score.totalScore > lowest.score.totalScore)
 
         if (shouldKeep && tmpDir != null) {
             val file = File(tmpDir, "cand_${burstTotalCaptured}.jpg")

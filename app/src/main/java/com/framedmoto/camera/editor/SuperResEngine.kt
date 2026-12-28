@@ -16,11 +16,12 @@ import kotlin.math.min
  * Offline on-device "AI Enhance" Super-Resolution powered by LiteRT 2.0.3 CompiledModel API
  * and Real-ESRGAN General x4v3 (SRVGGNetCompact, FP16, 3.4 MB, BSD-3-Clause).
  *
- * Model contract (verified from litert-community/real-esrgan-x4v3-litert):
- * - Input:  [1, 128, 128, 3] NHWC, RGB float in [0, 1]
- * - Output: [1, 3, 512, 512] NCHW, RGB float in [0, 1] (4x upscale)
+ * Verified model tensors:
+ * - Input:  [1, 128, 128, 3] NHWC FLOAT32 RGB in [0, 1]
+ * - Output: [1, 3, 512, 512] NCHW FLOAT32 RGB in [0, 1] (4x upscale)
  *
- * Runs GPU-first on Adreno 735 with automatic CPU fallback if GPU shader compilation fails.
+ * Automatically tries Adreno 735 GPU (OpenCL) first and falls back cleanly to CPU
+ * if either model creation OR inference run fails on GPU.
  */
 object SuperResEngine {
 
@@ -34,26 +35,45 @@ object SuperResEngine {
         context: Context,
         source: Bitmap,
         onProgress: (label: String, fraction: Float) -> Unit = { _, _ -> }
-    ): Result<Bitmap> = withContext(Dispatchers.Default) {
+    ): Result<Pair<Bitmap, String>> = withContext(Dispatchers.Default) {
+        suspend fun report(label: String, frac: Float) {
+            withContext(Dispatchers.Main) { onProgress(label, frac) }
+        }
+
+        // Try GPU first; if create OR run fails, retry automatically on CPU
+        val gpuResult = runCatching {
+            runWithAccelerator(context, source, Accelerator.GPU, "GPU", ::report)
+        }.onFailure {
+            Log.w(TAG, "GPU super-res failed, falling back to CPU", it)
+        }
+        if (gpuResult.isSuccess) {
+            return@withContext Result.success(gpuResult.getOrThrow() to "GPU")
+        }
+
+        report("Switching AI Enhance to CPU…", 0.05f)
+        runCatching {
+            val bmp = runWithAccelerator(context, source, Accelerator.CPU, "CPU", ::report)
+            bmp to "CPU"
+        }.onFailure {
+            Log.e(TAG, "CPU super-res failed too", it)
+        }
+    }
+
+    private suspend fun runWithAccelerator(
+        context: Context,
+        source: Bitmap,
+        accelerator: Accelerator,
+        labelPrefix: String,
+        report: suspend (String, Float) -> Unit
+    ): Bitmap {
         var model: CompiledModel? = null
         try {
-            onProgress("Loading LiteRT SR model…", 0.05f)
-            // Try Adreno 735 GPU first, fall back cleanly to CPU
-            model = runCatching {
-                CompiledModel.create(
-                    context.assets,
-                    MODEL_ASSET,
-                    CompiledModel.Options(Accelerator.GPU)
-                )
-            }.onFailure {
-                Log.w(TAG, "GPU CompiledModel failed, falling back to CPU", it)
-            }.getOrElse {
-                CompiledModel.create(
-                    context.assets,
-                    MODEL_ASSET,
-                    CompiledModel.Options(Accelerator.CPU)
-                )
-            }
+            report("Loading LiteRT SR ($labelPrefix)…", 0.05f)
+            model = CompiledModel.create(
+                context.assets,
+                MODEL_ASSET,
+                CompiledModel.Options(accelerator)
+            )
 
             // Prepare clean working base (max 512px -> 2048px 4x output; keeps processing snappy & OOM-safe)
             val maxBaseEdge = 512
@@ -85,7 +105,7 @@ object SuperResEngine {
                 val y0 = min(r * stride, (baseH - TILE_IN).coerceAtLeast(0))
                 for (c in 0 until cols) {
                     val x0 = min(c * stride, (baseW - TILE_IN).coerceAtLeast(0))
-                    onProgress("AI Enhance tile ${done + 1}/$totalTiles…", 0.1f + 0.82f * (done.toFloat() / totalTiles))
+                    report("AI Enhance ($labelPrefix) ${done + 1}/$totalTiles…", 0.1f + 0.82f * (done.toFloat() / totalTiles))
 
                     baseBmp.getPixels(tilePixels, 0, TILE_IN, x0, y0, TILE_IN, TILE_IN)
                     // Pack NHWC RGB [0, 1]
@@ -125,7 +145,7 @@ object SuperResEngine {
 
             if (baseBmp !== source) baseBmp.recycle()
 
-            onProgress("Blending super-resolved image…", 0.96f)
+            report("Blending super-resolved image…", 0.96f)
             val resultPixels = IntArray(outW * outH)
             for (i in resultPixels.indices) {
                 val inv = 1f / outWeight[i].coerceAtLeast(0.001f)
@@ -136,10 +156,7 @@ object SuperResEngine {
             }
             val outBmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
             outBmp.setPixels(resultPixels, 0, outW, 0, 0, outW, outH)
-            Result.success(outBmp)
-        } catch (t: Throwable) {
-            Log.e(TAG, "LiteRT SuperRes failed", t)
-            Result.failure(t)
+            return outBmp
         } finally {
             runCatching { model?.close() }
         }

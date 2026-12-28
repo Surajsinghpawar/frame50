@@ -2,6 +2,8 @@ package com.framedmoto.camera.editor
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color
+import android.util.Log
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.opencv.android.OpenCVLoader
@@ -23,14 +25,16 @@ import org.opencv.imgproc.Imgproc
 import org.opencv.photo.Photo
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 
 /**
- * Offline on-device computational photography engine powered by OpenCV 4.13.0:
- * - Multi-frame ORB homography alignment + robust ghost-rejecting denoise & Mertens HDR fusion
- * - Auto exposure / dynamic range (LAB CLAHE) + gentle Gray-World white balance
- * - Unsharp mask sharpening
+ * Offline on-device computational photography engine powered by OpenCV 4.13.0
+ * with real pure-Kotlin fallbacks for Auto+Sharp and Bokeh blur so Studio tweaks
+ * ALWAYS produce visible results even if native OpenCV fails to initialize.
  */
 object OpenCvMergeEngine {
+
+    private const val TAG = "Frame50CV"
 
     @Volatile
     private var openCvReady = false
@@ -39,7 +43,19 @@ object OpenCvMergeEngine {
         if (openCvReady) return true
         synchronized(this) {
             if (!openCvReady) {
-                openCvReady = runCatching { OpenCVLoader.initLocal() }.getOrDefault(false)
+                openCvReady = runCatching {
+                    OpenCVLoader.initLocal()
+                }.onFailure {
+                    Log.w(TAG, "OpenCVLoader.initLocal() threw", it)
+                }.getOrDefault(false)
+                if (!openCvReady) {
+                    openCvReady = runCatching {
+                        System.loadLibrary("opencv_java4")
+                        true
+                    }.onFailure {
+                        Log.e(TAG, "Fallback System.loadLibrary(opencv_java4) failed", it)
+                    }.getOrDefault(false)
+                }
             }
         }
         return openCvReady
@@ -54,10 +70,13 @@ object OpenCvMergeEngine {
         maxEdge: Int = 2200,
         onProgress: (label: String, fraction: Float) -> Unit = { _, _ -> }
     ): Bitmap? = withContext(Dispatchers.Default) {
+        suspend fun report(label: String, frac: Float) {
+            withContext(Dispatchers.Main) { onProgress(label, frac) }
+        }
         if (!ensureInitialized() || framePaths.isEmpty()) return@withContext null
 
         val usablePaths = framePaths.take(5)
-        onProgress("Loading top ${usablePaths.size} frames…", 0.08f)
+        report("Loading top ${usablePaths.size} frames…", 0.08f)
 
         val bitmaps = usablePaths.mapNotNull { loadScaled(it, maxEdge) }
         if (bitmaps.isEmpty()) return@withContext null
@@ -93,7 +112,7 @@ object OpenCvMergeEngine {
 
             val matcher = BFMatcher.create(Core.NORM_HAMMING, true)
             for (i in 1 until mats.size) {
-                onProgress("Aligning frame ${i + 1}/${mats.size}…", 0.15f + 0.40f * (i.toFloat() / mats.size))
+                report("Aligning frame ${i + 1}/${mats.size}…", 0.15f + 0.40f * (i.toFloat() / mats.size))
                 val cur = mats[i]
                 val curGray = Mat()
                 val curKp = MatOfKeyPoint()
@@ -118,7 +137,7 @@ object OpenCvMergeEngine {
             refKp.release()
             refDesc.release()
 
-            onProgress("Merging ${aligned.size} aligned frames (denoise + HDR)…", 0.68f)
+            report("Merging ${aligned.size} aligned frames (denoise + HDR)…", 0.68f)
 
             // 1) Robust ghost-rejecting temporal denoise average (32-bit float accumulator)
             val h = ref.rows()
@@ -192,7 +211,7 @@ object OpenCvMergeEngine {
             out8.release()
             mergedResult = outRgba
 
-            onProgress("Done", 1.0f)
+            report("Done", 1.0f)
             val outBmp = Bitmap.createBitmap(mergedResult.cols(), mergedResult.rows(), Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(mergedResult, outBmp)
             outBmp
@@ -209,15 +228,29 @@ object OpenCvMergeEngine {
 
     /**
      * Auto-corrects exposure/contrast (LAB CLAHE), gentle Gray-World white balance,
-     * and applies crisp unsharp-mask sharpening on-device with OpenCV.
+     * and applies crisp unsharp-mask sharpening on-device with OpenCV (or pure-Kotlin fallback).
      */
     suspend fun autoEnhanceAndSharpen(
         source: Bitmap,
         sharpenStrength: Float = 0.48f,
         autoExposureColor: Boolean = true
     ): Bitmap = withContext(Dispatchers.Default) {
-        if (!ensureInitialized()) return@withContext source.copy(Bitmap.Config.ARGB_8888, true)
+        if (ensureInitialized()) {
+            val cvResult = runCatching {
+                autoEnhanceOpenCv(source, sharpenStrength, autoExposureColor)
+            }.onFailure {
+                Log.e(TAG, "OpenCV autoEnhance failed, using Kotlin fallback", it)
+            }.getOrNull()
+            if (cvResult != null) return@withContext cvResult
+        }
+        autoEnhanceKotlinFallback(source, sharpenStrength, autoExposureColor)
+    }
 
+    private fun autoEnhanceOpenCv(
+        source: Bitmap,
+        sharpenStrength: Float,
+        autoExposureColor: Boolean
+    ): Bitmap {
         val rgba = Mat()
         val bgr = Mat()
         val lab = Mat()
@@ -238,23 +271,23 @@ object OpenCvMergeEngine {
                 val meanG = Core.mean(channels[1]).`val`[0].coerceAtLeast(1.0)
                 val meanR = Core.mean(channels[2]).`val`[0].coerceAtLeast(1.0)
                 val avgGray = (meanB + meanG + meanR) / 3.0
-                val gainB = (avgGray / meanB).coerceIn(0.88, 1.14)
-                val gainG = (avgGray / meanG).coerceIn(0.92, 1.10)
-                val gainR = (avgGray / meanR).coerceIn(0.88, 1.14)
+                val gainB = (avgGray / meanB).coerceIn(0.84, 1.18)
+                val gainG = (avgGray / meanG).coerceIn(0.90, 1.12)
+                val gainR = (avgGray / meanR).coerceIn(0.84, 1.18)
                 channels[0].convertTo(channels[0], -1, gainB, 0.0)
                 channels[1].convertTo(channels[1], -1, gainG, 0.0)
                 channels[2].convertTo(channels[2], -1, gainR, 0.0)
                 Core.merge(channels, bgr)
                 channels.forEach { it.release() }
 
-                // 2) LAB CLAHE for balanced local exposure & shadow recovery
+                // 2) LAB CLAHE for unmistakably cleaner local exposure & shadow recovery
                 Imgproc.cvtColor(bgr, lab, Imgproc.COLOR_BGR2Lab)
                 val labCh = ArrayList<Mat>(3)
                 Core.split(lab, labCh)
-                val clahe = Imgproc.createCLAHE(1.6, Size(8.0, 8.0))
+                val clahe = Imgproc.createCLAHE(2.1, Size(8.0, 8.0))
                 val lClahe = Mat()
                 clahe.apply(labCh[0], lClahe)
-                Core.addWeighted(labCh[0], 0.55, lClahe, 0.45, 0.0, labCh[0])
+                Core.addWeighted(labCh[0], 0.42, lClahe, 0.58, 0.0, labCh[0])
                 lClahe.release()
                 Core.merge(labCh, lab)
                 labCh.forEach { it.release() }
@@ -263,11 +296,12 @@ object OpenCvMergeEngine {
                 bgr.copyTo(corrected)
             }
 
-            // 3) Unsharp mask sharpening
-            val amount = sharpenStrength.coerceIn(0f, 1.2f)
-            if (amount > 0.01f) {
-                Imgproc.GaussianBlur(corrected, blurred, Size(0.0, 0.0), 1.4)
-                Core.addWeighted(corrected, 1.0 + amount, blurred, -amount.toDouble(), 0.0, sharp)
+            // 3) Resolution-scaled unsharp mask sharpening
+            val amount = (sharpenStrength.coerceIn(0f, 1.2f) * 1.65f).toDouble()
+            if (amount > 0.02) {
+                val sigma = (max(source.width, source.height) / 1100.0).coerceIn(1.2, 2.8)
+                Imgproc.GaussianBlur(corrected, blurred, Size(0.0, 0.0), sigma)
+                Core.addWeighted(corrected, 1.0 + amount, blurred, -amount, 0.0, sharp)
             } else {
                 corrected.copyTo(sharp)
             }
@@ -275,7 +309,7 @@ object OpenCvMergeEngine {
             Imgproc.cvtColor(sharp, outRgba, Imgproc.COLOR_BGR2RGBA)
             val out = Bitmap.createBitmap(outRgba.cols(), outRgba.rows(), Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(outRgba, out)
-            out
+            return out
         } finally {
             rgba.release()
             bgr.release()
@@ -287,24 +321,183 @@ object OpenCvMergeEngine {
         }
     }
 
+    private fun autoEnhanceKotlinFallback(
+        source: Bitmap,
+        sharpenStrength: Float,
+        autoExposureColor: Boolean
+    ): Bitmap {
+        val w = source.width
+        val h = source.height
+        val px = IntArray(w * h)
+        source.getPixels(px, 0, w, 0, 0, w, h)
+
+        if (autoExposureColor) {
+            var sumR = 0.0
+            var sumG = 0.0
+            var sumB = 0.0
+            val hist = IntArray(256)
+            for (c in px) {
+                val r = (c shr 16) and 0xFF
+                val g = (c shr 8) and 0xFF
+                val b = c and 0xFF
+                sumR += r
+                sumG += g
+                sumB += b
+                val lum = ((r * 77 + g * 150 + b * 29) shr 8).coerceIn(0, 255)
+                hist[lum]++
+            }
+            val n = px.size.coerceAtLeast(1).toDouble()
+            val mR = (sumR / n).coerceAtLeast(1.0)
+            val mG = (sumG / n).coerceAtLeast(1.0)
+            val mB = (sumB / n).coerceAtLeast(1.0)
+            val gray = (mR + mG + mB) / 3.0
+            val gR = (gray / mR).coerceIn(0.84, 1.18).toFloat()
+            val gG = (gray / mG).coerceIn(0.90, 1.12).toFloat()
+            val gB = (gray / mB).coerceIn(0.84, 1.18).toFloat()
+
+            // Percentile auto-levels stretch (1%..99%)
+            val loTarget = (px.size * 0.01).toInt()
+            val hiTarget = (px.size * 0.99).toInt()
+            var acc = 0
+            var lo = 0
+            var hi = 255
+            for (i in 0..255) {
+                acc += hist[i]
+                if (acc >= loTarget && lo == 0) lo = i
+                if (acc >= hiTarget) { hi = i; break }
+            }
+            val span = (hi - lo).coerceAtLeast(40).toFloat()
+            val contrastGain = (242f / span).coerceIn(1.0f, 1.45f)
+
+            for (i in px.indices) {
+                val c = px[i]
+                val r = (((((c shr 16) and 0xFF) * gR) - lo * 0.6f) * contrastGain).toInt().coerceIn(0, 255)
+                val g = (((((c shr 8) and 0xFF) * gG) - lo * 0.6f) * contrastGain).toInt().coerceIn(0, 255)
+                val b = ((((c and 0xFF) * gB) - lo * 0.6f) * contrastGain).toInt().coerceIn(0, 255)
+                px[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+
+        val amount = sharpenStrength.coerceIn(0f, 1.2f) * 1.4f
+        if (amount > 0.02f) {
+            val baseBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+            baseBmp.setPixels(px, 0, w, 0, 0, w, h)
+            val blurredPx = boxBlurRgba(px, w, h, radius = 2, passes = 2)
+            val outPx = IntArray(w * h)
+            for (i in px.indices) {
+                val s = px[i]
+                val b = blurredPx[i]
+                val sr = (s shr 16) and 0xFF
+                val sg = (s shr 8) and 0xFF
+                val sb = s and 0xFF
+                val br = (b shr 16) and 0xFF
+                val bg = (b shr 8) and 0xFF
+                val bb = b and 0xFF
+                val r = (sr + (sr - br) * amount).toInt().coerceIn(0, 255)
+                val g = (sg + (sg - bg) * amount).toInt().coerceIn(0, 255)
+                val bl = (sb + (sb - bb) * amount).toInt().coerceIn(0, 255)
+                outPx[i] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
+            }
+            baseBmp.setPixels(outPx, 0, w, 0, 0, w, h)
+            return baseBmp
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).also { it.setPixels(px, 0, w, 0, 0, w, h) }
+    }
+
     /**
-     * Standalone OpenCV Gaussian blur helper (used by PortraitBlurEngine for creamy bokeh).
+     * Gaussian bokeh blur helper (OpenCV with 3-pass pure-Kotlin separable box-blur fallback).
      */
     fun blurBitmap(source: Bitmap, radiusPx: Int): Bitmap {
-        if (!ensureInitialized() || radiusPx <= 0) return source.copy(Bitmap.Config.ARGB_8888, true)
-        val k = (radiusPx * 2 + 1).coerceIn(3, 99)
-        val srcMat = Mat()
-        val dstMat = Mat()
-        return try {
-            Utils.bitmapToMat(source, srcMat)
-            Imgproc.GaussianBlur(srcMat, dstMat, Size(k.toDouble(), k.toDouble()), 0.0)
-            val out = Bitmap.createBitmap(dstMat.cols(), dstMat.rows(), Bitmap.Config.ARGB_8888)
-            Utils.matToBitmap(dstMat, out)
-            out
-        } finally {
-            srcMat.release()
-            dstMat.release()
+        if (radiusPx <= 0) return source.copy(Bitmap.Config.ARGB_8888, true)
+        if (ensureInitialized()) {
+            val cvBlurred = runCatching {
+                val k = (radiusPx * 2 + 1).coerceIn(3, 99)
+                val srcMat = Mat()
+                val dstMat = Mat()
+                try {
+                    Utils.bitmapToMat(source, srcMat)
+                    Imgproc.GaussianBlur(srcMat, dstMat, Size(k.toDouble(), k.toDouble()), 0.0)
+                    val out = Bitmap.createBitmap(dstMat.cols(), dstMat.rows(), Bitmap.Config.ARGB_8888)
+                    Utils.matToBitmap(dstMat, out)
+                    out
+                } finally {
+                    srcMat.release()
+                    dstMat.release()
+                }
+            }.onFailure {
+                Log.e(TAG, "OpenCV blur failed, using Kotlin box blur fallback", it)
+            }.getOrNull()
+            if (cvBlurred != null) return cvBlurred
         }
+
+        // Fast pure-Kotlin 3-pass separable box blur (downscaled slightly for huge radii -> creamy & instant)
+        val scale = if (radiusPx > 14 && max(source.width, source.height) > 900) 0.5f else 1f
+        val sw = (source.width * scale).toInt().coerceAtLeast(16)
+        val sh = (source.height * scale).toInt().coerceAtLeast(16)
+        val work = if (scale < 1f) Bitmap.createScaledBitmap(source, sw, sh, true) else source
+        val r = (radiusPx * scale * 0.65f).toInt().coerceIn(2, 24)
+        val px = IntArray(sw * sh)
+        work.getPixels(px, 0, sw, 0, 0, sw, sh)
+        if (work !== source) work.recycle()
+        val blurred = boxBlurRgba(px, sw, sh, radius = r, passes = 3)
+        val smallOut = Bitmap.createBitmap(sw, sh, Bitmap.Config.ARGB_8888).apply {
+            setPixels(blurred, 0, sw, 0, 0, sw, sh)
+        }
+        return if (scale < 1f) {
+            val up = Bitmap.createScaledBitmap(smallOut, source.width, source.height, true)
+            smallOut.recycle()
+            up
+        } else {
+            smallOut
+        }
+    }
+
+    private fun boxBlurRgba(src: IntArray, w: Int, h: Int, radius: Int, passes: Int): IntArray {
+        var cur = src
+        val temp = IntArray(w * h)
+        val div = radius * 2 + 1
+        repeat(passes) {
+            val next = IntArray(w * h)
+            // Horizontal pass
+            for (y in 0 until h) {
+                val row = y * w
+                var sr = 0; var sg = 0; var sb = 0
+                for (k in -radius..radius) {
+                    val p = cur[row + k.coerceIn(0, w - 1)]
+                    sr += (p shr 16) and 0xFF
+                    sg += (p shr 8) and 0xFF
+                    sb += p and 0xFF
+                }
+                for (x in 0 until w) {
+                    temp[row + x] = (0xFF shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                    val addP = cur[row + (x + radius + 1).coerceIn(0, w - 1)]
+                    val remP = cur[row + (x - radius).coerceIn(0, w - 1)]
+                    sr += ((addP shr 16) and 0xFF) - ((remP shr 16) and 0xFF)
+                    sg += ((addP shr 8) and 0xFF) - ((remP shr 8) and 0xFF)
+                    sb += (addP and 0xFF) - (remP and 0xFF)
+                }
+            }
+            // Vertical pass
+            for (x in 0 until w) {
+                var sr = 0; var sg = 0; var sb = 0
+                for (k in -radius..radius) {
+                    val p = temp[k.coerceIn(0, h - 1) * w + x]
+                    sr += (p shr 16) and 0xFF
+                    sg += (p shr 8) and 0xFF
+                    sb += p and 0xFF
+                }
+                for (y in 0 until h) {
+                    next[y * w + x] = (0xFF shl 24) or ((sr / div) shl 16) or ((sg / div) shl 8) or (sb / div)
+                    val addP = temp[(y + radius + 1).coerceIn(0, h - 1) * w + x]
+                    val remP = temp[(y - radius).coerceIn(0, h - 1) * w + x]
+                    sr += ((addP shr 16) and 0xFF) - ((remP shr 16) and 0xFF)
+                    sg += ((addP shr 8) and 0xFF) - ((remP shr 8) and 0xFF)
+                    sb += (addP and 0xFF) - (remP and 0xFF)
+                }
+            }
+            cur = next
+        }
+        return cur
     }
 
     private fun warpToReference(
