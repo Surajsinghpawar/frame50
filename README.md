@@ -3,7 +3,7 @@
 Native Android camera app (Kotlin, Jetpack Compose, Camera2 API) tailored specifically to the **Motorola Edge 50 Ultra** optical system (`12mm f/2.0`, `23mm f/1.6 OV50H`, `72mm f/2.4 3× Periscope`, `21mm f/1.9 PDAF Selfie`).
 
 ## Download APK
-Grab **`app-debug.apk`** from the [Latest Release](../../releases/latest) directly on your phone and install it (Android 12+ / API 31+).
+Tap **[Download Frame50-debug.apk (52 MB)](https://github.com/Surajsinghpawar/frame50/raw/main/apk/Frame50-debug.apk)** directly in your phone browser and install it (Android 12+ / API 31+).
 
 ## Features
 - **Edge 50 Ultra Camera2 Engine**: Runtime probing of logical & physical camera IDs, optical `0.5× (12mm)` / `1× (23mm)` / `3× (72mm)` + front `21mm PDAF`, manual ISO/shutter/EV/WB/focus, OIS, tap-to-focus, flash/torch, and `RAW_SENSOR` DNG+JPEG capture where exposed by HAL.
