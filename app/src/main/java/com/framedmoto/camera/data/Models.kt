@@ -105,6 +105,12 @@ enum class TimerMode(val label: String, val seconds: Int) {
     T10("10s", 10)
 }
 
+enum class CaptureMode(val label: String) {
+    PHOTO("PHOTO"),
+    ULTRA_HDR("UHDR"),
+    NIGHT("NIGHT")
+}
+
 enum class AspectRatioMode(val label: String, val ratioWidth: Float, val ratioHeight: Float) {
     R3_4("3:4", 3f, 4f),
     R4_5("4:5", 4f, 5f),
@@ -248,10 +254,16 @@ data class ShotExifSpecs(
     val evLabel: String = "EV 0.0",
     val captureTimeMillis: Long = System.currentTimeMillis(),
     val isRawCaptured: Boolean = false,
-    val isImported: Boolean = false
+    val isImported: Boolean = false,
+    val isUltraHdr: Boolean = false,
+    val isNightVision: Boolean = false
 ) {
     val compactSpecLine: String
-        get() = "$lensName · ${focalEqMm}mm · $aperture · $shutterLabel · ISO $iso · $evLabel"
+        get() = buildString {
+            append("$lensName · ${focalEqMm}mm · $aperture · $shutterLabel · ISO $iso · $evLabel")
+            if (isUltraHdr) append(" · UHDR")
+            if (isNightVision) append(" · NIGHT")
+        }
 }
 
 data class BurstFrameScore(

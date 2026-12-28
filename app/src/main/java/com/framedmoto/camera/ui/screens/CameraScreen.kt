@@ -81,6 +81,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.framedmoto.camera.data.CaptureMode
 import com.framedmoto.camera.data.Edge50UltraProfile
 import com.framedmoto.camera.data.FlashMode
 import com.framedmoto.camera.data.GridMode
@@ -112,6 +113,7 @@ fun CameraScreen(
     onCycleFlash: () -> Unit,
     onCycleTimer: () -> Unit = {},
     onToggleAeAfLock: () -> Unit = {},
+    onSelectCaptureMode: (CaptureMode) -> Unit = {},
     onTapFocus: (Float, Float) -> Unit,
     onPinchZoom: (Float) -> Unit,
     onScanClick: () -> Unit,
@@ -1071,6 +1073,44 @@ fun CameraScreen(
                     fontWeight = FontWeight.Bold,
                     letterSpacing = 0.8.sp
                 )
+            }
+        }
+
+        // Native Capture Mode Switcher (PHOTO = burst/RAW · UHDR = 10-bit JPEG_R · NIGHT = Moto EXTENSION_NIGHT)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 2.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .background(FrameColors.SurfaceHigh, RoundedCornerShape(16.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                CaptureMode.entries.forEach { mode ->
+                    val selected = state.captureMode == mode
+                    val activeColor = when (mode) {
+                        CaptureMode.NIGHT -> FrameColors.Mint
+                        CaptureMode.ULTRA_HDR -> FrameColors.Amber
+                        CaptureMode.PHOTO -> FrameColors.Cream
+                    }
+                    Text(
+                        mode.label,
+                        color = if (selected) FrameColors.Bg else FrameColors.Muted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        letterSpacing = 0.8.sp,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(13.dp))
+                            .background(if (selected) activeColor else Color.Transparent)
+                            .clickable(enabled = !state.isCapturing) { onSelectCaptureMode(mode) }
+                            .padding(horizontal = 14.dp, vertical = 5.dp)
+                    )
+                }
             }
         }
 

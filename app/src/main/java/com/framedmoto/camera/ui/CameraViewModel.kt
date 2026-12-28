@@ -64,6 +64,7 @@ data class CameraUiState(
     val flashMode: FlashMode = FlashMode.OFF,
     val timerMode: com.framedmoto.camera.data.TimerMode = com.framedmoto.camera.data.TimerMode.OFF,
     val timerCountdownSec: Int = 0,
+    val captureMode: com.framedmoto.camera.data.CaptureMode = com.framedmoto.camera.data.CaptureMode.PHOTO,
     val aeAfLocked: Boolean = false,
     val wbPreset: WhiteBalancePreset = WhiteBalancePreset.AUTO,
     val isoManual: Int? = null,
@@ -134,6 +135,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         cameraController.onError = { msg ->
             _state.update { it.copy(cameraError = msg) }
+        }
+        cameraController.onModeFallback = { fallbackMode, reason ->
+            _state.update { it.copy(captureMode = fallbackMode) }
+            showBanner(reason)
         }
         refreshLibrary()
     }
@@ -315,6 +320,36 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         showBanner(if (next) "AE/AWB Locked" else "AE/AWB Unlocked")
     }
 
+    fun selectCaptureMode(mode: com.framedmoto.camera.data.CaptureMode) {
+        if (mode == _state.value.captureMode) return
+        cameraController.captureMode = mode
+        val disableRaw = mode != com.framedmoto.camera.data.CaptureMode.PHOTO
+        if (disableRaw && _state.value.rawEnabled) {
+            cameraController.rawEnabled = false
+        }
+        _state.update {
+            it.copy(
+                captureMode = mode,
+                rawEnabled = if (disableRaw) false else it.rawEnabled,
+                cameraError = null
+            )
+        }
+        val tv = textureViewRef?.get()
+        val st = tv?.surfaceTexture
+        val lens = _state.value.activeLens
+        if (tv != null && st != null && lens != null) {
+            cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
+            tv.post { cameraController.applyCenterCropTransform(tv) }
+        }
+        showBanner(
+            when (mode) {
+                com.framedmoto.camera.data.CaptureMode.PHOTO -> "Photo mode (burst / RAW)"
+                com.framedmoto.camera.data.CaptureMode.ULTRA_HDR -> "Ultra HDR 10-bit (JPEG_R)"
+                com.framedmoto.camera.data.CaptureMode.NIGHT -> "Motorola Night Vision"
+            }
+        )
+    }
+
     fun setWhiteBalance(wb: WhiteBalancePreset) {
         cameraController.wbPreset = wb
         cameraController.applyRepeatingRequest()
@@ -354,6 +389,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         val next = !_state.value.rawEnabled
         cameraController.rawEnabled = next
+        if (next && _state.value.captureMode != com.framedmoto.camera.data.CaptureMode.PHOTO) {
+            cameraController.captureMode = com.framedmoto.camera.data.CaptureMode.PHOTO
+            _state.update { it.copy(captureMode = com.framedmoto.camera.data.CaptureMode.PHOTO, rawEnabled = true) }
+            val tv = textureViewRef?.get()
+            val st = tv?.surfaceTexture
+            if (tv != null && st != null && lens != null) {
+                cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
+            }
+            showBanner("Switched to Photo RAW+JPEG")
+            return
+        }
         _state.update { it.copy(rawEnabled = next) }
         showBanner(if (next) "RAW+JPEG enabled" else "JPEG mode")
     }
@@ -521,9 +567,25 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun executeCaptureNow() {
         if (_state.value.isCapturing) return
 
-        // Keep single-shot RAW+JPEG path intact when DNG is toggled ON
-        if (_state.value.rawEnabled) {
-            _state.update { it.copy(isCapturing = true, burstProgress = null) }
+        // Single-shot path for RAW+JPEG, Ultra HDR (JPEG_R), and Motorola Night Vision (EXTENSION_NIGHT)
+        val activeMode = _state.value.captureMode
+        val isSingleShotMode = _state.value.rawEnabled ||
+            activeMode == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR ||
+            activeMode == com.framedmoto.camera.data.CaptureMode.NIGHT
+        if (isSingleShotMode) {
+            _state.update {
+                it.copy(
+                    isCapturing = true,
+                    burstProgress = if (activeMode == com.framedmoto.camera.data.CaptureMode.NIGHT) {
+                        com.framedmoto.camera.data.BurstProgress(
+                            captured = 0,
+                            total = 1,
+                            keptTopCount = 0,
+                            statusText = "Night Vision · hold steady…"
+                        )
+                    } else null
+                )
+            }
             cameraController.capturePhoto(deviceRotationDeg = 0) { result ->
                 viewModelScope.launch {
                     result.onSuccess { frame ->
@@ -549,7 +611,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         }
                         refreshLibrary()
                         if (!_state.value.settings.autoOpenDevelop) {
-                            showBanner("Saved DNG+JPEG ${frame.specs.lensName} ${frame.specs.focalEqMm}mm")
+                            val modeTag = when {
+                                frame.specs.isNightVision -> "Night Vision"
+                                frame.specs.isUltraHdr -> "Ultra HDR 10-bit"
+                                else -> "DNG+JPEG"
+                            }
+                            showBanner("Saved $modeTag ${frame.specs.lensName} ${frame.specs.focalEqMm}mm")
                         }
                     }.onFailure { err ->
                         _state.update { it.copy(isCapturing = false, burstProgress = null) }

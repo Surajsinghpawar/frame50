@@ -44,20 +44,22 @@ class PhotoRepository(private val context: Context) {
         val dir = File(capturesDir, id).apply { mkdirs() }
         val originalFile = File(dir, "original.jpg")
 
-        // Write JPEG, applying orientation baking only if needed for consistent editing
+        // Write JPEG; for Ultra HDR (JPEG_R) skip Bitmap re-encode so the 10-bit gainmap stays intact!
         originalFile.writeBytes(jpegBytes)
-        val exifOrientation = readExifRotation(originalFile.absolutePath)
-        val totalRotation = (exifOrientation + rotationCorrectionDeg) % 360
-        if (totalRotation != 0) {
-            val decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
-            if (decoded != null) {
-                val matrix = Matrix().apply { postRotate(totalRotation.toFloat()) }
-                val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-                FileOutputStream(originalFile).use { out ->
-                    rotated.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        if (!specs.isUltraHdr) {
+            val exifOrientation = readExifRotation(originalFile.absolutePath)
+            val totalRotation = (exifOrientation + rotationCorrectionDeg) % 360
+            if (totalRotation != 0) {
+                val decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+                if (decoded != null) {
+                    val matrix = Matrix().apply { postRotate(totalRotation.toFloat()) }
+                    val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                    FileOutputStream(originalFile).use { out ->
+                        rotated.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                    }
+                    if (rotated != decoded) decoded.recycle()
+                    rotated.recycle()
                 }
-                if (rotated != decoded) decoded.recycle()
-                rotated.recycle()
             }
         }
 
@@ -145,12 +147,21 @@ class PhotoRepository(private val context: Context) {
 
     suspend fun exportToGallery(record: CapturedPhotoRecord, recipe: EditRecipe): Uri? =
         withContext(Dispatchers.IO) {
-            val src = loadScaledBitmap(record.originalPath, maxEdge = 3200) ?: return@withContext null
-            val rendered = FilmLabEngine.render(src, recipe, record.specs, isPreview = false)
-            if (rendered != src) src.recycle()
-
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val filename = "FRAME50_${stamp}_${recipe.lookId.uppercase()}.jpg"
+            val isUnmodified = recipe.lookId == "natural" &&
+                recipe.exposure == 0f && recipe.contrast == 0f && recipe.highlights == 0f &&
+                recipe.shadows == 0f && recipe.whites == 0f && recipe.blacks == 0f &&
+                recipe.fade == 0f && recipe.temperature == 0f && recipe.tint == 0f &&
+                recipe.saturation == 0f && recipe.vibrance == 0f &&
+                recipe.shadowTint == 0f && recipe.highlightTint == 0f &&
+                !recipe.isMonochrome && recipe.grain == 0f && recipe.halation == 0f &&
+                recipe.glow == 0f && recipe.lightLeak == 0f && recipe.vignette == 0f &&
+                recipe.dust == 0f && recipe.frameStyle == FrameStyle.PLAIN &&
+                !recipe.showDateStamp && recipe.aspectCrop == null
+
+            val copyRawUltraHdr = record.specs.isUltraHdr && isUnmodified
+            val suffix = if (copyRawUltraHdr) "UHDR" else recipe.lookId.uppercase()
+            val filename = "FRAME50_${stamp}_${suffix}.jpg"
 
             val values = ContentValues().apply {
                 put(MediaStore.Images.Media.DISPLAY_NAME, filename)
@@ -164,8 +175,24 @@ class PhotoRepository(private val context: Context) {
             val resolver = context.contentResolver
             val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
             if (uri != null) {
-                resolver.openOutputStream(uri)?.use { out ->
-                    rendered.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                if (copyRawUltraHdr) {
+                    val orig = File(record.originalPath)
+                    if (orig.exists()) {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            orig.inputStream().use { inp -> inp.copyTo(out) }
+                        }
+                    }
+                } else {
+                    val src = loadScaledBitmap(record.originalPath, maxEdge = 3200) ?: run {
+                        resolver.delete(uri, null, null)
+                        return@withContext null
+                    }
+                    val rendered = FilmLabEngine.render(src, recipe, record.specs, isPreview = false)
+                    if (rendered != src) src.recycle()
+                    resolver.openOutputStream(uri)?.use { out ->
+                        rendered.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                    }
+                    rendered.recycle()
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     values.clear()
@@ -173,7 +200,6 @@ class PhotoRepository(private val context: Context) {
                     resolver.update(uri, values, null, null)
                 }
             }
-            rendered.recycle()
 
             // Also copy DNG sidecar if present
             if (record.rawDngPath != null) {
@@ -320,6 +346,8 @@ class PhotoRepository(private val context: Context) {
             put("captureTimeMillis", s.captureTimeMillis)
             put("isRawCaptured", s.isRawCaptured)
             put("isImported", s.isImported)
+            put("isUltraHdr", s.isUltraHdr)
+            put("isNightVision", s.isNightVision)
         }
         File(dir, "metadata.json").writeText(metaJson.toString(2))
     }
@@ -341,7 +369,9 @@ class PhotoRepository(private val context: Context) {
             evLabel = m.optString("evLabel", "EV 0.0"),
             captureTimeMillis = m.optLong("captureTimeMillis", m.optLong("createdAt")),
             isRawCaptured = m.optBoolean("isRawCaptured", false),
-            isImported = m.optBoolean("isImported", false)
+            isImported = m.optBoolean("isImported", false),
+            isUltraHdr = m.optBoolean("isUltraHdr", false),
+            isNightVision = m.optBoolean("isNightVision", false)
         )
 
         val recipeFile = File(dir, "recipe.json")

@@ -11,12 +11,14 @@ import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraExtensionCharacteristics
+import android.hardware.camera2.CameraExtensionSession
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
 import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.DngCreator
 import android.hardware.camera2.TotalCaptureResult
+import android.hardware.camera2.params.ExtensionSessionConfiguration
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
@@ -32,6 +34,7 @@ import android.view.Surface
 import android.view.TextureView
 import com.framedmoto.camera.data.BurstFrameScore
 import com.framedmoto.camera.data.CameraCapabilityInfo
+import com.framedmoto.camera.data.CaptureMode
 import com.framedmoto.camera.data.Edge50UltraProfile
 import com.framedmoto.camera.data.FlashMode
 import com.framedmoto.camera.data.LensKind
@@ -57,6 +60,7 @@ class Camera2Controller(private val context: Context) {
 
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
+    private var extensionSession: CameraExtensionSession? = null
     private var previewSurfaceTexture: SurfaceTexture? = null
     private var previewSurface: Surface? = null
     private var jpegReader: ImageReader? = null
@@ -66,6 +70,8 @@ class Camera2Controller(private val context: Context) {
     private var activeCharacteristics: CameraCharacteristics? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
     @Volatile private var openGeneration: Int = 0
+    @Volatile private var activeIsUltraHdr: Boolean = false
+    @Volatile private var activeIsNight: Boolean = false
 
     var previewBufferSize: Size = Size(1440, 1080)
         private set
@@ -76,6 +82,7 @@ class Camera2Controller(private val context: Context) {
         private set
 
     // Live manual parameters
+    var captureMode: CaptureMode = CaptureMode.PHOTO
     var isoManual: Int? = null
     var shutterNsManual: Long? = null
     var evSteps: Int = 0
@@ -98,6 +105,8 @@ class Camera2Controller(private val context: Context) {
     private var pendingRawBytes: ByteArray? = null
     private var pendingRawImage: Image? = null
     private var pendingExpectRaw: Boolean = false
+    private var pendingIsUltraHdr: Boolean = false
+    private var pendingIsNight: Boolean = false
     private var pendingCaptureResult: TotalCaptureResult? = null
     private var pendingLens: ResolvedLens? = null
     private var pendingOrientationDeg: Int = 90
@@ -106,6 +115,7 @@ class Camera2Controller(private val context: Context) {
     var onLensChanged: ((ResolvedLens) -> Unit)? = null
     var onZoomChanged: ((Float) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
+    var onModeFallback: ((CaptureMode, String) -> Unit)? = null
 
     data class CapturedFrame(
         val jpegBytes: ByteArray,
@@ -510,8 +520,13 @@ class Camera2Controller(private val context: Context) {
         startBackgroundThread()
         val sameCameraId = cameraDevice != null && cameraDevice?.id == lens.cameraId
         val sameValidSurface = previewSurfaceTexture === surfaceTexture && previewSurface?.isValid == true
+        val wantNight = captureMode == CaptureMode.NIGHT
+        val wantUltraHdr = captureMode == CaptureMode.ULTRA_HDR &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        val sameModeActive = (wantNight && activeIsNight && extensionSession != null) ||
+            (!wantNight && !activeIsNight && activeIsUltraHdr == wantUltraHdr && captureSession != null)
 
-        if (sameCameraId && captureSession != null && sameValidSurface) {
+        if (sameCameraId && sameValidSurface && sameModeActive) {
             // Instant optical zoom-ratio lens switch on logical multi-camera (e.g. 0.5x ↔ 1x ↔ 3x)
             activeLens = lens
             digitalZoomRatio = lens.zoomRatio
@@ -529,19 +544,63 @@ class Camera2Controller(private val context: Context) {
         val chars = runCatching { cameraManager.getCameraCharacteristics(lens.cameraId) }.getOrNull()
         activeCharacteristics = chars
         val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-        val previewSize = choosePreviewSize(
-            map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty(),
-            previewWidth,
-            previewHeight
-        )
+
+        // Verify requested Night extension is actually supported on this cameraId
+        val extChars = if (wantNight) {
+            runCatching { cameraManager.getCameraExtensionCharacteristics(lens.cameraId) }.getOrNull()
+        } else null
+        val canUseNight = wantNight && extChars?.supportedExtensions?.contains(CameraExtensionCharacteristics.EXTENSION_NIGHT) == true
+        if (wantNight && !canUseNight) {
+            captureMode = CaptureMode.PHOTO
+            onModeFallback?.invoke(CaptureMode.PHOTO, "Night Vision not exposed on this lens — using PHOTO")
+        }
+
+        // Verify JPEG_R (Ultra HDR 10-bit gainmap) is supported on this cameraId
+        val jpegRSize = if (!canUseNight && wantUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                map?.getOutputSizes(ImageFormat.JPEG_R)?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            }.getOrNull()
+        } else null
+        val useUltraHdr = !canUseNight && wantUltraHdr && jpegRSize != null
+        if (wantUltraHdr && !useUltraHdr && !canUseNight) {
+            captureMode = CaptureMode.PHOTO
+            onModeFallback?.invoke(CaptureMode.PHOTO, "Ultra HDR not exposed on this lens — using PHOTO")
+        }
+
+        activeIsNight = canUseNight
+        activeIsUltraHdr = useUltraHdr
+
+        val previewCandidates = if (canUseNight && extChars != null) {
+            runCatching {
+                extChars.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_NIGHT, SurfaceTexture::class.java)
+            }.getOrNull().orEmpty()
+        } else {
+            map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+        }
+        val previewSize = choosePreviewSize(previewCandidates, previewWidth, previewHeight)
         previewBufferSize = previewSize
         surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
         previewSurface = Surface(surfaceTexture)
 
-        val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
-        val targetJpeg = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() } ?: Size(4096, 3072)
+        val stillFormat = if (useUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            ImageFormat.JPEG_R
+        } else {
+            ImageFormat.JPEG
+        }
+        val stillSize = when {
+            canUseNight && extChars != null -> {
+                runCatching {
+                    extChars.getExtensionSupportedSizes(CameraExtensionCharacteristics.EXTENSION_NIGHT, ImageFormat.JPEG)
+                        .maxByOrNull { it.width.toLong() * it.height.toLong() }
+                }.getOrNull() ?: Size(4096, 3072)
+            }
+            useUltraHdr && jpegRSize != null -> jpegRSize
+            else -> map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+                ?: Size(4096, 3072)
+        }
+
         jpegReader?.close()
-        jpegReader = ImageReader.newInstance(targetJpeg.width, targetJpeg.height, ImageFormat.JPEG, 4).apply {
+        jpegReader = ImageReader.newInstance(stillSize.width, stillSize.height, stillFormat, if (canUseNight) 2 else 4).apply {
             setOnImageAvailableListener({ reader ->
                 val img = if (burstActive) reader.acquireNextImage() else reader.acquireLatestImage()
                 if (img == null) return@setOnImageAvailableListener
@@ -561,9 +620,10 @@ class Camera2Controller(private val context: Context) {
             }, bgHandler)
         }
 
+        // Skip RAW_SENSOR in Night Extension & Ultra HDR sessions to satisfy HAL stream combinations
         rawReader?.close()
         rawReader = null
-        if (lens.supportsRaw && chars != null) {
+        if (!canUseNight && !useUltraHdr && lens.supportsRaw && chars != null) {
             val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
             val targetRaw = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
             if (targetRaw != null) {
@@ -587,7 +647,11 @@ class Camera2Controller(private val context: Context) {
                         return
                     }
                     cameraDevice = camera
-                    createSession(camera, myGen)
+                    if (activeIsNight) {
+                        createNightExtensionSession(camera, myGen)
+                    } else {
+                        createSession(camera, myGen)
+                    }
                     onLensChanged?.invoke(lens)
                 }
 
@@ -596,6 +660,7 @@ class Camera2Controller(private val context: Context) {
                     if (myGen == openGeneration || camera === cameraDevice) {
                         cameraDevice = null
                         captureSession = null
+                        extensionSession = null
                     }
                 }
 
@@ -604,12 +669,66 @@ class Camera2Controller(private val context: Context) {
                     if (myGen == openGeneration || camera === cameraDevice) {
                         cameraDevice = null
                         captureSession = null
+                        extensionSession = null
                         onError?.invoke("Camera2 error ($error) on lens ${lens.kind.shortSpec}")
                     }
                 }
             }, bgHandler)
         } catch (t: Throwable) {
             onError?.invoke("Could not open camera: ${t.message}")
+        }
+    }
+
+    private fun createNightExtensionSession(camera: CameraDevice, gen: Int) {
+        if (gen != openGeneration) return
+        val pSurface = previewSurface ?: return
+        val jSurface = jpegReader?.surface ?: return
+        if (!pSurface.isValid) return
+
+        val outputConfigs = listOf(OutputConfiguration(pSurface), OutputConfiguration(jSurface))
+        val extCallback = object : CameraExtensionSession.StateCallback() {
+            override fun onConfigured(session: CameraExtensionSession) {
+                if (gen != openGeneration || camera !== cameraDevice) {
+                    runCatching { session.close() }
+                    return
+                }
+                extensionSession = session
+                val builder = runCatching {
+                    camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                }.getOrNull() ?: return
+                builder.addTarget(pSurface)
+                previewRequestBuilder = builder
+                applyRepeatingRequest()
+            }
+
+            override fun onConfigureFailed(session: CameraExtensionSession) {
+                if (gen != openGeneration) return
+                Log.w(tag, "EXTENSION_NIGHT configure failed, falling back to standard PHOTO")
+                activeIsNight = false
+                captureMode = CaptureMode.PHOTO
+                onModeFallback?.invoke(CaptureMode.PHOTO, "Night Vision session rejected by HAL — using PHOTO")
+                val st = previewSurfaceTexture
+                val lens = activeLens
+                if (st != null && lens != null) {
+                    bgHandler?.post { openLens(lens, st, previewBufferSize.height, previewBufferSize.width) }
+                }
+            }
+        }
+
+        try {
+            val extConfig = ExtensionSessionConfiguration(
+                CameraExtensionCharacteristics.EXTENSION_NIGHT,
+                outputConfigs,
+                sessionExecutor,
+                extCallback
+            )
+            camera.createExtensionSession(extConfig)
+        } catch (t: Throwable) {
+            Log.e(tag, "Night extension session error", t)
+            activeIsNight = false
+            captureMode = CaptureMode.PHOTO
+            onModeFallback?.invoke(CaptureMode.PHOTO, "Night Vision unavailable — using PHOTO")
+            createSession(camera, gen)
         }
     }
 
@@ -638,13 +757,28 @@ class Camera2Controller(private val context: Context) {
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 if (gen != openGeneration) return
-                // Retry without RAW surface if HAL rejects combined JPEG+RAW stream
-                if (rawReader != null) {
-                    rawReader?.close()
-                    rawReader = null
-                    createSession(camera, gen)
-                } else {
-                    onError?.invoke("Camera2 session configuration failed.")
+                when {
+                    // Retry without RAW surface if HAL rejects combined JPEG+RAW stream
+                    rawReader != null -> {
+                        rawReader?.close()
+                        rawReader = null
+                        createSession(camera, gen)
+                    }
+                    // Retry with standard JPEG if JPEG_R fails on a lens/session
+                    activeIsUltraHdr -> {
+                        Log.w(tag, "JPEG_R session rejected, falling back to standard JPEG")
+                        activeIsUltraHdr = false
+                        captureMode = CaptureMode.PHOTO
+                        onModeFallback?.invoke(CaptureMode.PHOTO, "Ultra HDR rejected on this lens — using PHOTO")
+                        val st = previewSurfaceTexture
+                        val lens = activeLens
+                        if (st != null && lens != null) {
+                            bgHandler?.post { openLens(lens, st, previewBufferSize.height, previewBufferSize.width) }
+                        }
+                    }
+                    else -> {
+                        onError?.invoke("Camera2 session configuration failed.")
+                    }
                 }
             }
         }
@@ -665,8 +799,29 @@ class Camera2Controller(private val context: Context) {
     }
 
     fun applyRepeatingRequest() {
-        val session = captureSession ?: return
         val builder = previewRequestBuilder ?: return
+        val ext = extensionSession
+        if (ext != null && activeIsNight) {
+            // Extensions manage AE/NR/HDR internally; only apply zoom ratio safely
+            val zoomRange = activeCharacteristics?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+            if (zoomRange != null) {
+                runCatching {
+                    builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, digitalZoomRatio.coerceIn(zoomRange.lower, zoomRange.upper))
+                }
+            }
+            runCatching {
+                ext.setRepeatingRequest(
+                    builder.build(),
+                    sessionExecutor,
+                    object : CameraExtensionSession.ExtensionCaptureCallback() {}
+                )
+            }.onFailure {
+                Log.w(tag, "extension setRepeatingRequest failed", it)
+            }
+            return
+        }
+
+        val session = captureSession ?: return
         configureRequestControls(builder, isStillCapture = false)
         runCatching {
             session.setRepeatingRequest(builder.build(), object : CameraCaptureSession.CaptureCallback() {
@@ -764,15 +919,18 @@ class Camera2Controller(private val context: Context) {
 
     fun capturePhoto(deviceRotationDeg: Int = 0, onComplete: (Result<CapturedFrame>) -> Unit) {
         val camera = cameraDevice
-        val session = captureSession
         val lens = activeLens
         val jSurface = jpegReader?.surface
-        if (camera == null || session == null || lens == null || jSurface == null) {
+        val ext = extensionSession
+        val session = captureSession
+        if (camera == null || lens == null || jSurface == null || (ext == null && session == null)) {
             onComplete(Result.failure(IllegalStateException("Camera is not ready")))
             return
         }
 
-        val useRaw = rawEnabled && rawReader != null && lens.supportsRaw
+        val isNight = activeIsNight && ext != null
+        val isUltraHdr = !isNight && activeIsUltraHdr
+        val useRaw = !isNight && !isUltraHdr && rawEnabled && rawReader != null && lens.supportsRaw
         pendingRawImage?.close()
         pendingRawImage = null
         pendingCaptureCallback = onComplete
@@ -780,6 +938,8 @@ class Camera2Controller(private val context: Context) {
         pendingRawBytes = null
         pendingCaptureResult = null
         pendingExpectRaw = useRaw
+        pendingIsUltraHdr = isUltraHdr
+        pendingIsNight = isNight
         pendingLens = lens
         pendingCaptureZoom = digitalZoomRatio
         pendingOrientationDeg = computeJpegOrientation(lens, deviceRotationDeg)
@@ -792,9 +952,34 @@ class Camera2Controller(private val context: Context) {
             }
             builder.set(CaptureRequest.JPEG_QUALITY, 98.toByte())
             builder.set(CaptureRequest.JPEG_ORIENTATION, pendingOrientationDeg)
-            configureRequestControls(builder, isStillCapture = true)
 
-            session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
+            if (isNight && ext != null) {
+                val zoomRange = activeCharacteristics?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+                if (zoomRange != null) {
+                    runCatching {
+                        builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, digitalZoomRatio.coerceIn(zoomRange.lower, zoomRange.upper))
+                    }
+                }
+                ext.capture(
+                    builder.build(),
+                    sessionExecutor,
+                    object : CameraExtensionSession.ExtensionCaptureCallback() {
+                        override fun onCaptureFailed(session: CameraExtensionSession, request: CaptureRequest) {
+                            val cb = pendingCaptureCallback
+                            pendingCaptureCallback = null
+                            cb?.invoke(Result.failure(IllegalStateException("Night Vision capture failed")))
+                        }
+
+                        override fun onCaptureSequenceCompleted(session: CameraExtensionSession, sequenceId: Int) {
+                            // ImageReader listener triggers maybeFinalizeCapture()
+                        }
+                    }
+                )
+                return
+            }
+
+            configureRequestControls(builder, isStillCapture = true)
+            session?.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession,
                     request: CaptureRequest,
@@ -1092,7 +1277,9 @@ class Camera2Controller(private val context: Context) {
             evLabel = String.format(Locale.US, "EV %+.1f", evVal),
             captureTimeMillis = System.currentTimeMillis(),
             isRawCaptured = raw != null,
-            isImported = false
+            isImported = false,
+            isUltraHdr = pendingIsUltraHdr,
+            isNightVision = pendingIsNight
         )
 
         callback(
@@ -1251,7 +1438,7 @@ class Camera2Controller(private val context: Context) {
 
     fun isCameraActiveOn(surfaceTexture: SurfaceTexture): Boolean {
         return cameraDevice != null &&
-            captureSession != null &&
+            (captureSession != null || extensionSession != null) &&
             previewSurfaceTexture === surfaceTexture &&
             previewSurface?.isValid == true
     }
@@ -1271,11 +1458,17 @@ class Camera2Controller(private val context: Context) {
         pendingJpegBytes = null
         pendingRawBytes = null
         pendingCaptureResult = null
+        pendingIsUltraHdr = false
+        pendingIsNight = false
         runCatching { pendingRawImage?.close() }
         pendingRawImage = null
         previewRequestBuilder = null
+        runCatching { extensionSession?.close() }
+        extensionSession = null
         runCatching { captureSession?.close() }
         captureSession = null
+        activeIsNight = false
+        activeIsUltraHdr = false
         runCatching { cameraDevice?.close() }
         cameraDevice = null
         runCatching { previewSurface?.release() }
