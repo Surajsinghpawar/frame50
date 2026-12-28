@@ -66,6 +66,12 @@ data class CameraUiState(
     val timerCountdownSec: Int = 0,
     val captureMode: com.framedmoto.camera.data.CaptureMode = com.framedmoto.camera.data.CaptureMode.PHOTO,
     val aeAfLocked: Boolean = false,
+    val showHistogram: Boolean = false,
+    val showFocusPeaking: Boolean = false,
+    val histogramData: com.framedmoto.camera.ui.components.HistogramData? = null,
+    val peakingBitmap: Bitmap? = null,
+    val liveIso: Int = 100,
+    val liveShutterNs: Long = 1_000_000_000L / 125L,
     val wbPreset: WhiteBalancePreset = WhiteBalancePreset.AUTO,
     val isoManual: Int? = null,
     val shutterNsManual: Long? = null,
@@ -112,6 +118,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var trackingJob: Job? = null
     private var bannerJob: Job? = null
     private var timerJob: Job? = null
+    private var proTelemetryJob: Job? = null
 
     private val levelSensor = LevelSensorManager(application) { roll, _, level ->
         _state.update { it.copy(rollDeg = roll, isLevel = level) }
@@ -153,6 +160,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun stopSensors() {
         levelSensor.stop()
         stopTrackingLoop()
+        stopProTelemetry()
         timerJob?.cancel()
         timerJob = null
         cameraController.closeCamera()
@@ -166,10 +174,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.rawEnabled = _state.value.rawEnabled
         cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
         tv.post { cameraController.applyCenterCropTransform(tv) }
+        startProTelemetryIfNeeded()
     }
 
     fun onTextureDestroyed(surfaceTexture: SurfaceTexture) {
         if (cameraController.isUsingSurfaceTexture(surfaceTexture)) {
+            stopProTelemetry()
             cameraController.closeCamera()
         }
     }
@@ -186,6 +196,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (_state.value.scanResult != null) {
             startTrackingLoop()
         }
+        startProTelemetryIfNeeded()
     }
 
     fun onPreviewSizeChanged(tv: TextureView) {
@@ -200,6 +211,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         if (screen != AppScreen.CAMERA) {
             stopTrackingLoop()
+            stopProTelemetry()
             if (previous == AppScreen.CAMERA) {
                 cameraController.closeCamera()
             }
@@ -318,6 +330,75 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.applyRepeatingRequest()
         _state.update { it.copy(aeAfLocked = next) }
         showBanner(if (next) "AE/AWB Locked" else "AE/AWB Unlocked")
+    }
+
+    fun toggleHistogram() {
+        val next = !_state.value.showHistogram
+        _state.update {
+            it.copy(
+                showHistogram = next,
+                histogramData = if (!next) null else it.histogramData
+            )
+        }
+        startProTelemetryIfNeeded()
+        showBanner(if (next) "Live Histogram ON" else "Histogram OFF")
+    }
+
+    fun toggleFocusPeaking() {
+        val next = !_state.value.showFocusPeaking
+        _state.update {
+            it.copy(
+                showFocusPeaking = next,
+                peakingBitmap = if (!next) null else it.peakingBitmap
+            )
+        }
+        startProTelemetryIfNeeded()
+        showBanner(if (next) "Focus Peaking ON (Mint edges)" else "Focus Peaking OFF")
+    }
+
+    private fun startProTelemetryIfNeeded() {
+        val wantHist = _state.value.showHistogram
+        val wantPeak = _state.value.showFocusPeaking
+        if (!wantHist && !wantPeak) {
+            stopProTelemetry()
+            return
+        }
+        if (proTelemetryJob?.isActive == true) return
+        proTelemetryJob = viewModelScope.launch {
+            while (isActive && _state.value.screen == AppScreen.CAMERA &&
+                (_state.value.showHistogram || _state.value.showFocusPeaking)
+            ) {
+                val tv = textureViewRef?.get()
+                if (tv != null && tv.isAvailable && !_state.value.isCapturing) {
+                    val bmp = runCatching { tv.getBitmap(128, 170) }.getOrNull()
+                    if (bmp != null) {
+                        val hNeed = _state.value.showHistogram
+                        val pNeed = _state.value.showFocusPeaking
+                        val sample = withContext(Dispatchers.Default) {
+                            com.framedmoto.camera.ui.components.ProTelemetrySample(
+                                histogram = if (hNeed) com.framedmoto.camera.ui.components.ProAnalyzer.computeHistogram(bmp) else null,
+                                peakingBitmap = if (pNeed) com.framedmoto.camera.ui.components.ProAnalyzer.computeFocusPeakingOverlay(bmp) else null
+                            )
+                        }
+                        bmp.recycle()
+                        _state.update {
+                            it.copy(
+                                histogramData = if (it.showHistogram) sample.histogram else null,
+                                peakingBitmap = if (it.showFocusPeaking) sample.peakingBitmap else null,
+                                liveIso = cameraController.lastObservedIso,
+                                liveShutterNs = cameraController.lastObservedShutterNs
+                            )
+                        }
+                    }
+                }
+                delay(240L)
+            }
+        }
+    }
+
+    private fun stopProTelemetry() {
+        proTelemetryJob?.cancel()
+        proTelemetryJob = null
     }
 
     fun selectCaptureMode(mode: com.framedmoto.camera.data.CaptureMode) {

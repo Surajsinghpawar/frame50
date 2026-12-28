@@ -113,6 +113,8 @@ fun CameraScreen(
     onCycleFlash: () -> Unit,
     onCycleTimer: () -> Unit = {},
     onToggleAeAfLock: () -> Unit = {},
+    onToggleHistogram: () -> Unit = {},
+    onToggleFocusPeaking: () -> Unit = {},
     onSelectCaptureMode: (CaptureMode) -> Unit = {},
     onTapFocus: (Float, Float) -> Unit,
     onPinchZoom: (Float) -> Unit,
@@ -343,6 +345,18 @@ fun CameraScreen(
                     modifier = Modifier.fillMaxSize()
                 )
 
+                // Live Focus Peaking Overlay (Mint Sobel edges for Macro & Manual Focus)
+                if (state.showFocusPeaking) {
+                    state.peakingBitmap?.let { peak ->
+                        Image(
+                            bitmap = peak.asImageBitmap(),
+                            contentDescription = "Focus peaking",
+                            contentScale = ContentScale.FillBounds,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+
                 // Viewfinder Canvas Overlay: Aspect-Ratio Matte + Grid + Horizon Level + Pose Silhouette + AI Tracking Brackets
                 Canvas(modifier = Modifier.fillMaxSize()) {
                     val fullW = size.width
@@ -499,28 +513,47 @@ fun CameraScreen(
                     }
                 }
 
-                // Optical spec chip at top-left of viewfinder (live zoom + 35mm eq focal length)
-                activeLens?.let { lens ->
-                    val z = state.currentZoomRatio
-                    val eqMm = Edge50UltraProfile.equivalentFocalMm(z, lens.kind.isFront)
-                    val zStr = if (z < 1f) String.format(Locale.US, "%.2f×", z) else String.format(Locale.US, "%.1f×", z)
-                    val ap = when {
-                        lens.kind.isFront -> "f/1.9"
-                        z <= 0.6f -> "f/2.0"
-                        z >= 2.7f -> "f/2.4"
-                        else -> "f/1.6"
+                // Optical spec chip (+ optional Live Histogram & live ISO/SS readout)
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    activeLens?.let { lens ->
+                        val z = state.currentZoomRatio
+                        val eqMm = Edge50UltraProfile.equivalentFocalMm(z, lens.kind.isFront)
+                        val zStr = if (z < 1f) String.format(Locale.US, "%.2f×", z) else String.format(Locale.US, "%.1f×", z)
+                        val ap = when {
+                            lens.kind.isFront -> "f/1.9"
+                            z <= 0.6f -> "f/2.0"
+                            z >= 2.7f -> "f/2.4"
+                            else -> "f/1.6"
+                        }
+                        Text(
+                            "$zStr · ${eqMm}mm · $ap · ${if (lens.supportsRaw) "RAW" else lens.kind.mpLabel}",
+                            color = FrameColors.Cream,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier
+                                .background(FrameColors.OverlayDark, RoundedCornerShape(6.dp))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        )
                     }
-                    Text(
-                        "$zStr · ${eqMm}mm · $ap · ${if (lens.supportsRaw) "RAW" else lens.kind.mpLabel}",
-                        color = FrameColors.Cream,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(10.dp)
-                            .background(FrameColors.OverlayDark, RoundedCornerShape(6.dp))
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
+                    if (state.showHistogram) {
+                        state.histogramData?.let { hd ->
+                            com.framedmoto.camera.ui.components.LiveHistogramCard(data = hd)
+                        }
+                        Text(
+                            "ISO ${state.liveIso} · ${Edge50UltraProfile.formatShutter(state.liveShutterNs)}",
+                            color = FrameColors.Amber,
+                            fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier
+                                .background(FrameColors.OverlayDark, RoundedCornerShape(5.dp))
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        )
+                    }
                 }
 
                 // Draw-Frame toggle & Pose toggle quick pills on right edge
@@ -879,6 +912,16 @@ fun CameraScreen(
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
+                // Pro HUD toggles (Histogram, Focus Peaking, AE/AWB Lock)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text("HUD", color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))
+                    Chip("HIST", state.showHistogram) { onToggleHistogram() }
+                    Chip("PEAK", state.showFocusPeaking) { onToggleFocusPeaking() }
+                    Chip(if (state.aeAfLocked) "LOCKED" else "LOCK", state.aeAfLocked) { onToggleAeAfLock() }
+                }
                 // ISO Stops (filtered dynamically to Edge 50 Ultra HAL range: 100–25500 rear, 100–6400 front)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("ISO", color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))

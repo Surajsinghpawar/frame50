@@ -17,8 +17,8 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 10
-        versionName = "1.8.0-ctwo-hdr-night"
+        versionCode = 11
+        versionName = "1.9.0-pro-pack"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -61,6 +61,9 @@ android {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
         }
         jniLibs {
+            useLegacyPackaging = true
+        }
+        dex {
             useLegacyPackaging = true
         }
     }

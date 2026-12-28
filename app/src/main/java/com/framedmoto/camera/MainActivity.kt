@@ -144,6 +144,8 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     onCycleFlash = viewModel::cycleFlash,
                     onCycleTimer = viewModel::cycleTimer,
                     onToggleAeAfLock = viewModel::toggleAeAfLock,
+                    onToggleHistogram = viewModel::toggleHistogram,
+                    onToggleFocusPeaking = viewModel::toggleFocusPeaking,
                     onSelectCaptureMode = viewModel::selectCaptureMode,
                     onTapFocus = viewModel::triggerTapToFocus,
                     onPinchZoom = viewModel::onPinchZoom,
