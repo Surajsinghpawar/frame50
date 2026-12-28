@@ -12,9 +12,11 @@ import android.os.Environment
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
+import com.framedmoto.camera.camera.Camera2Controller
 import com.framedmoto.camera.editor.FilmLabEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
@@ -386,7 +388,129 @@ class PhotoRepository(private val context: Context) {
             thumbPath = if (thumb.exists()) thumb.absolutePath else original.absolutePath,
             recipe = recipe,
             specs = specs,
-            createdAt = m.optLong("createdAt", System.currentTimeMillis())
+            createdAt = m.optLong("createdAt", System.currentTimeMillis()),
+            burstFrames = readBurstFrames(dir)
         )
     }.getOrNull()
+
+    suspend fun saveBurstCapture(
+        burstResult: Camera2Controller.BurstResult,
+        initialRecipe: EditRecipe
+    ): CapturedPhotoRecord = withContext(Dispatchers.IO) {
+        val id = "f50_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val dir = File(capturesDir, id).apply { mkdirs() }
+        val burstDir = File(dir, "burst").apply { mkdirs() }
+
+        val savedFrames = mutableListOf<BurstSavedFrame>()
+        burstResult.topCandidates.forEachIndexed { idx, cand ->
+            val target = File(burstDir, "frame_$idx.jpg")
+            val thumb = File(burstDir, "thumb_$idx.jpg")
+            cand.tempFile.copyTo(target, overwrite = true)
+            bakeExifRotationIfNeeded(target)
+            createThumbnail(target, thumb, maxEdge = 360)
+            savedFrames.add(
+                BurstSavedFrame(
+                    index = idx,
+                    filePath = target.absolutePath,
+                    thumbPath = thumb.absolutePath,
+                    score = cand.score,
+                    iso = cand.iso,
+                    shutterLabel = cand.shutterLabel
+                )
+            )
+            // Delete temp file right after safe copy
+            cand.tempFile.delete()
+        }
+        // Remove empty temp burst folder
+        burstResult.topCandidates.firstOrNull()?.tempFile?.parentFile?.deleteRecursively()
+
+        // Winner (#0, highest score) becomes original.jpg (kept permanently untouched)
+        val originalFile = File(dir, "original.jpg")
+        val bestFile = File(savedFrames.first().filePath)
+        bestFile.copyTo(originalFile, overwrite = true)
+
+        val thumbFile = File(dir, "thumb.jpg")
+        createThumbnail(originalFile, thumbFile, maxEdge = 480)
+
+        val record = CapturedPhotoRecord(
+            id = id,
+            originalPath = originalFile.absolutePath,
+            rawDngPath = null,
+            thumbPath = thumbFile.absolutePath,
+            recipe = initialRecipe,
+            specs = burstResult.specs,
+            createdAt = System.currentTimeMillis(),
+            burstFrames = savedFrames
+        )
+        writeJsonFiles(dir, record)
+        writeBurstFramesJson(dir, savedFrames)
+        record
+    }
+
+    private fun bakeExifRotationIfNeeded(file: File) {
+        val rot = readExifRotation(file.absolutePath)
+        if (rot == 0) return
+        val decoded = BitmapFactory.decodeFile(file.absolutePath) ?: return
+        val matrix = Matrix().apply { postRotate(rot.toFloat()) }
+        val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+        FileOutputStream(file).use { out ->
+            rotated.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        }
+        if (rotated != decoded) decoded.recycle()
+        rotated.recycle()
+    }
+
+    private fun writeBurstFramesJson(dir: File, frames: List<BurstSavedFrame>) {
+        if (frames.isEmpty()) return
+        val arr = JSONArray()
+        frames.forEach { f ->
+            arr.put(
+                JSONObject().apply {
+                    put("index", f.index)
+                    put("filePath", f.filePath)
+                    put("thumbPath", f.thumbPath)
+                    put("iso", f.iso)
+                    put("shutterLabel", f.shutterLabel)
+                    put("totalScore", f.score.totalScore)
+                    put("sharpnessScore", f.score.sharpnessScore)
+                    put("exposureScore", f.score.exposureScore)
+                    put("motionStabilityScore", f.score.motionStabilityScore)
+                    put("faceCount", f.score.faceCount)
+                    f.score.eyesOpenScore?.let { put("eyesOpenScore", it) }
+                    f.score.smileScore?.let { put("smileScore", it) }
+                }
+            )
+        }
+        File(dir, "burst_meta.json").writeText(arr.toString(2))
+    }
+
+    private fun readBurstFrames(dir: File): List<BurstSavedFrame> {
+        val file = File(dir, "burst_meta.json")
+        if (!file.exists()) return emptyList()
+        return runCatching {
+            val arr = JSONArray(file.readText())
+            (0 until arr.length()).mapNotNull { i ->
+                val j = arr.getJSONObject(i)
+                val fp = j.optString("filePath", "")
+                if (fp.isEmpty() || !File(fp).exists()) return@mapNotNull null
+                val tp = j.optString("thumbPath", fp)
+                BurstSavedFrame(
+                    index = j.optInt("index", i),
+                    filePath = fp,
+                    thumbPath = if (File(tp).exists()) tp else fp,
+                    iso = j.optInt("iso", 100),
+                    shutterLabel = j.optString("shutterLabel", "1/125s"),
+                    score = BurstFrameScore(
+                        totalScore = j.optDouble("totalScore", 0.0).toFloat(),
+                        sharpnessScore = j.optDouble("sharpnessScore", 0.0).toFloat(),
+                        exposureScore = j.optDouble("exposureScore", 0.0).toFloat(),
+                        motionStabilityScore = j.optDouble("motionStabilityScore", 1.0).toFloat(),
+                        eyesOpenScore = if (j.has("eyesOpenScore")) j.optDouble("eyesOpenScore").toFloat() else null,
+                        smileScore = if (j.has("smileScore")) j.optDouble("smileScore").toFloat() else null,
+                        faceCount = j.optInt("faceCount", 0)
+                    )
+                )
+            }
+        }.getOrDefault(emptyList())
+    }
 }

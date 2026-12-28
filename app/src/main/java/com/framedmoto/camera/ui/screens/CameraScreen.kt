@@ -584,6 +584,37 @@ fun CameraScreen(
                     }
                 }
 
+                // Live Burst Capture Progress Overlay
+                state.burstProgress?.let { bp ->
+                    Column(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .background(FrameColors.OverlayDark, RoundedCornerShape(14.dp))
+                            .border(1.dp, FrameColors.Amber, RoundedCornerShape(14.dp))
+                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            bp.statusText,
+                            color = FrameColors.Cream,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Spacer(Modifier.height(8.dp))
+                        val frac = if (bp.total > 0) (bp.captured.toFloat() / bp.total).coerceIn(0f, 1f) else 0f
+                        androidx.compose.material3.LinearProgressIndicator(
+                            progress = { frac },
+                            color = FrameColors.Amber,
+                            trackColor = FrameColors.SurfaceHigh,
+                            modifier = Modifier
+                                .width(170.dp)
+                                .height(5.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                        )
+                    }
+                }
+
                 // Ephemeral status banner or camera error
                 val msg = state.cameraError ?: state.statusBanner
                 if (msg != null && state.scanResult == null) {
@@ -983,14 +1014,14 @@ fun CameraScreen(
                 modifier = Modifier.width(48.dp)
             ) {
                 Text(
-                    "${state.libraryRecords.size}",
-                    color = FrameColors.Cream,
-                    fontSize = 13.sp,
+                    if (state.rawEnabled) "DNG" else "×${state.settings.burstFrameCount}",
+                    color = if (state.rawEnabled) FrameColors.Mint else FrameColors.Amber,
+                    fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    "SHOTS",
+                    if (state.rawEnabled) "SINGLE" else "BURST",
                     color = FrameColors.Muted,
                     fontSize = 8.sp,
                     fontFamily = FontFamily.Monospace

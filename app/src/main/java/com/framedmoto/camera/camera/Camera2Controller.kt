@@ -29,6 +29,7 @@ import android.util.Log
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import com.framedmoto.camera.data.BurstFrameScore
 import com.framedmoto.camera.data.CameraCapabilityInfo
 import com.framedmoto.camera.data.Edge50UltraProfile
 import com.framedmoto.camera.data.FlashMode
@@ -36,7 +37,9 @@ import com.framedmoto.camera.data.LensKind
 import com.framedmoto.camera.data.ResolvedLens
 import com.framedmoto.camera.data.ShotExifSpecs
 import com.framedmoto.camera.data.WhiteBalancePreset
+import com.framedmoto.camera.vision.QuickFrameScorer
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
@@ -107,6 +110,37 @@ class Camera2Controller(private val context: Context) {
         val specs: ShotExifSpecs,
         val orientationDeg: Int
     )
+
+    data class BurstCandidate(
+        val tempFile: File,
+        val score: BurstFrameScore,
+        val iso: Int,
+        val shutterLabel: String
+    )
+
+    data class BurstResult(
+        val topCandidates: List<BurstCandidate>,
+        val totalRequested: Int,
+        val totalCaptured: Int,
+        val specs: ShotExifSpecs
+    )
+
+    // Active chunked burst capture state (runs strictly on bgHandler)
+    private var burstActive: Boolean = false
+    private var burstTotalRequested: Int = 0
+    private var burstTotalCaptured: Int = 0
+    private var burstChunkExpected: Int = 0
+    private var burstChunkReceived: Int = 0
+    private var burstMaxKeep: Int = 5
+    private var burstTempDir: File? = null
+    private var burstTopList = mutableListOf<BurstCandidate>()
+    private val burstScorer = QuickFrameScorer()
+    private var burstOrientationDeg: Int = 90
+    private var burstZoom: Float = 1.0f
+    private var burstLens: ResolvedLens? = null
+    private var burstOnProgress: ((captured: Int, total: Int, kept: Int) -> Unit)? = null
+    private var burstOnComplete: ((Result<BurstResult>) -> Unit)? = null
+    private var burstTimeoutRunnable: Runnable? = null
 
     init {
         probeAllCameras()
@@ -449,15 +483,20 @@ class Camera2Controller(private val context: Context) {
         val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
         val targetJpeg = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() } ?: Size(4096, 3072)
         jpegReader?.close()
-        jpegReader = ImageReader.newInstance(targetJpeg.width, targetJpeg.height, ImageFormat.JPEG, 2).apply {
+        jpegReader = ImageReader.newInstance(targetJpeg.width, targetJpeg.height, ImageFormat.JPEG, 4).apply {
             setOnImageAvailableListener({ reader ->
-                val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                val img = if (burstActive) reader.acquireNextImage() else reader.acquireLatestImage()
+                if (img == null) return@setOnImageAvailableListener
                 try {
                     val buf = img.planes[0].buffer
                     val bytes = ByteArray(buf.remaining())
                     buf.get(bytes)
-                    pendingJpegBytes = bytes
-                    maybeFinalizeCapture()
+                    if (burstActive) {
+                        handleBurstFrame(bytes)
+                    } else {
+                        pendingJpegBytes = bytes
+                        maybeFinalizeCapture()
+                    }
                 } finally {
                     img.close()
                 }
@@ -682,6 +721,227 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
+    /**
+     * Captures a burst of [totalCount] JPEG frames in HAL-friendly chunks of 4,
+     * scores tiny downscaled preview copies as they arrive, and retains ONLY the
+     * top [maxKeep] (default 5) full-size JPEGs on disk to prevent OOM even at 50 frames.
+     */
+    fun captureBurst(
+        totalCount: Int,
+        maxKeep: Int = 5,
+        deviceRotationDeg: Int = 0,
+        onProgress: (captured: Int, total: Int, kept: Int) -> Unit,
+        onComplete: (Result<BurstResult>) -> Unit
+    ) {
+        val camera = cameraDevice
+        val session = captureSession
+        val lens = activeLens
+        val jSurface = jpegReader?.surface
+        if (camera == null || session == null || lens == null || jSurface == null) {
+            onComplete(Result.failure(IllegalStateException("Camera is not ready")))
+            return
+        }
+        if (burstActive) {
+            onComplete(Result.failure(IllegalStateException("Burst capture already running")))
+            return
+        }
+
+        val handler = bgHandler ?: return onComplete(Result.failure(IllegalStateException("Camera thread unavailable")))
+        handler.post {
+            burstActive = true
+            burstTotalRequested = totalCount.coerceIn(1, 50)
+            burstTotalCaptured = 0
+            burstChunkExpected = 0
+            burstChunkReceived = 0
+            burstMaxKeep = maxKeep.coerceIn(1, 5)
+            burstTopList.forEach { it.tempFile.delete() }
+            burstTopList.clear()
+            burstScorer.reset()
+            burstOrientationDeg = computeJpegOrientation(lens, deviceRotationDeg)
+            burstZoom = digitalZoomRatio
+            burstLens = lens
+            burstOnProgress = onProgress
+            burstOnComplete = onComplete
+
+            val tmpDir = File(context.cacheDir, "burst_tmp/${System.currentTimeMillis()}").apply { mkdirs() }
+            burstTempDir = tmpDir
+
+            submitNextBurstChunk()
+        }
+    }
+
+    private fun submitNextBurstChunk() {
+        if (!burstActive) return
+        val remaining = burstTotalRequested - burstTotalCaptured
+        if (remaining <= 0) {
+            finalizeBurst()
+            return
+        }
+        val camera = cameraDevice
+        val session = captureSession
+        val jSurface = jpegReader?.surface
+        if (camera == null || session == null || jSurface == null) {
+            finalizeBurst()
+            return
+        }
+
+        val chunkSize = remaining.coerceAtMost(4)
+        burstChunkExpected = chunkSize
+        burstChunkReceived = 0
+
+        try {
+            val requests = (0 until chunkSize).map {
+                camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE).apply {
+                    addTarget(jSurface)
+                    set(CaptureRequest.JPEG_QUALITY, 94.toByte())
+                    set(CaptureRequest.JPEG_ORIENTATION, burstOrientationDeg)
+                    configureRequestControls(this, isStillCapture = true)
+                    // Avoid blocking burst cadence on flash re-metering
+                    if (flashMode == FlashMode.OFF || flashMode == FlashMode.TORCH) {
+                        set(CaptureRequest.FLASH_MODE, if (flashMode == FlashMode.TORCH) CameraMetadata.FLASH_MODE_TORCH else CameraMetadata.FLASH_MODE_OFF)
+                    }
+                }.build()
+            }
+
+            session.captureBurst(requests, object : CameraCaptureSession.CaptureCallback() {
+                override fun onCaptureCompleted(
+                    session: CameraCaptureSession,
+                    request: CaptureRequest,
+                    result: TotalCaptureResult
+                ) {
+                    result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastObservedIso = it }
+                    result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastObservedShutterNs = it }
+                }
+            }, bgHandler)
+
+            // Safety timeout in case HAL drops a frame so burst never hangs
+            burstTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
+            val timeout = Runnable {
+                if (burstActive && burstChunkReceived < burstChunkExpected) {
+                    Log.w(tag, "Burst chunk timed out ($burstChunkReceived/$burstChunkExpected), advancing")
+                    if (burstTotalCaptured >= burstTotalRequested || burstChunkReceived == 0) {
+                        finalizeBurst()
+                    } else {
+                        // Advance count by missed frames to avoid infinite retry
+                        burstTotalRequested = burstTotalCaptured
+                        finalizeBurst()
+                    }
+                }
+            }
+            burstTimeoutRunnable = timeout
+            bgHandler?.postDelayed(timeout, 5500L)
+        } catch (t: Throwable) {
+            Log.e(tag, "Burst chunk failed", t)
+            finalizeBurst()
+        }
+    }
+
+    private fun handleBurstFrame(bytes: ByteArray) {
+        if (!burstActive) return
+        burstTotalCaptured++
+        burstChunkReceived++
+
+        // Score tiny downscaled preview (~256px) immediately
+        val score = burstScorer.scoreJpegBytes(bytes)
+        val tmpDir = burstTempDir
+
+        val lowest = burstTopList.minByOrNull { it.score.totalScore }
+        val shouldKeep = tmpDir != null && (
+            burstTopList.size < burstMaxKeep ||
+                (lowest != null && score.totalScore > lowest.score.totalScore)
+            )
+
+        if (shouldKeep && tmpDir != null) {
+            val file = File(tmpDir, "cand_${burstTotalCaptured}.jpg")
+            runCatching { file.writeBytes(bytes) }.onSuccess {
+                val cand = BurstCandidate(
+                    tempFile = file,
+                    score = score,
+                    iso = lastObservedIso,
+                    shutterLabel = Edge50UltraProfile.formatShutter(lastObservedShutterNs)
+                )
+                burstTopList.add(cand)
+                if (burstTopList.size > burstMaxKeep) {
+                    val worst = burstTopList.minByOrNull { it.score.totalScore }
+                    if (worst != null) {
+                        burstTopList.remove(worst)
+                        worst.tempFile.delete()
+                    }
+                }
+            }
+        }
+
+        burstOnProgress?.invoke(burstTotalCaptured, burstTotalRequested, burstTopList.size)
+
+        if (burstChunkReceived >= burstChunkExpected) {
+            burstTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
+            if (burstTotalCaptured >= burstTotalRequested) {
+                finalizeBurst()
+            } else {
+                submitNextBurstChunk()
+            }
+        }
+    }
+
+    private fun finalizeBurst() {
+        burstTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
+        burstTimeoutRunnable = null
+        burstActive = false
+
+        val callback = burstOnComplete
+        val lens = burstLens
+        burstOnComplete = null
+        burstOnProgress = null
+
+        if (callback == null) return
+        if (burstTopList.isEmpty() || lens == null) {
+            burstTempDir?.deleteRecursively()
+            burstTempDir = null
+            callback(Result.failure(IllegalStateException("No burst frames captured")))
+            return
+        }
+
+        val sorted = burstTopList.sortedByDescending { it.score.totalScore }
+        burstTopList.clear()
+        val best = sorted.first()
+        val evVal = evSteps * lens.evStep
+        val eqMm = Edge50UltraProfile.equivalentFocalMm(burstZoom, lens.kind.isFront)
+        val specs = ShotExifSpecs(
+            deviceLabel = if (Edge50UltraProfile.isEdge50UltraDevice()) "EDGE 50 ULTRA" else (Build.MODEL ?: "ANDROID").uppercase().take(16),
+            lensName = when {
+                lens.kind.isFront -> "SELFIE AF"
+                burstZoom <= 0.6f -> "UW 122°"
+                burstZoom >= 2.7f -> "PERI 3×"
+                else -> "OV50H"
+            },
+            focalEqMm = eqMm,
+            aperture = when {
+                lens.kind.isFront -> "f/1.9"
+                burstZoom <= 0.6f -> "f/2.0"
+                burstZoom >= 2.7f -> "f/2.4"
+                else -> "f/1.6"
+            },
+            shutterLabel = best.shutterLabel,
+            iso = best.iso,
+            evLabel = String.format(Locale.US, "EV %+.1f", evVal),
+            captureTimeMillis = System.currentTimeMillis(),
+            isRawCaptured = false,
+            isImported = false
+        )
+
+        callback(
+            Result.success(
+                BurstResult(
+                    topCandidates = sorted,
+                    totalRequested = burstTotalRequested,
+                    totalCaptured = burstTotalCaptured,
+                    specs = specs
+                )
+            )
+        )
+        burstTempDir = null
+    }
+
     private fun maybeWritePendingDng() {
         val img = pendingRawImage ?: return
         val res = pendingCaptureResult ?: return
@@ -857,6 +1117,9 @@ class Camera2Controller(private val context: Context) {
     }
 
     fun closeCamera() {
+        burstTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
+        burstTimeoutRunnable = null
+        burstActive = false
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { cameraDevice?.close() }

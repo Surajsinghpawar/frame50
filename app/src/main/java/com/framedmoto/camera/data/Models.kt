@@ -244,6 +244,32 @@ data class ShotExifSpecs(
         get() = "$lensName · ${focalEqMm}mm · $aperture · $shutterLabel · ISO $iso · $evLabel"
 }
 
+data class BurstFrameScore(
+    val totalScore: Float = 0f,
+    val sharpnessScore: Float = 0f,
+    val exposureScore: Float = 0f,
+    val motionStabilityScore: Float = 1f,
+    val eyesOpenScore: Float? = null,
+    val smileScore: Float? = null,
+    val faceCount: Int = 0
+)
+
+data class BurstSavedFrame(
+    val index: Int,
+    val filePath: String,
+    val thumbPath: String,
+    val score: BurstFrameScore,
+    val iso: Int,
+    val shutterLabel: String
+)
+
+data class BurstProgress(
+    val captured: Int,
+    val total: Int,
+    val keptTopCount: Int,
+    val statusText: String
+)
+
 data class CapturedPhotoRecord(
     val id: String,
     val originalPath: String,
@@ -251,7 +277,8 @@ data class CapturedPhotoRecord(
     val thumbPath: String,
     val recipe: EditRecipe,
     val specs: ShotExifSpecs,
-    val createdAt: Long
+    val createdAt: Long,
+    val burstFrames: List<BurstSavedFrame> = emptyList()
 )
 
 data class AppSettings(
@@ -261,5 +288,10 @@ data class AppSettings(
     val captureRawWhenSupported: Boolean = false,
     val defaultDateStamp: Boolean = false,
     val autoOpenDevelop: Boolean = true,
-    val hapticsEnabled: Boolean = true
-)
+    val hapticsEnabled: Boolean = true,
+    val burstFrameCount: Int = 15
+) {
+    companion object {
+        val BURST_OPTIONS = listOf(10, 15, 20, 30, 50)
+    }
+}

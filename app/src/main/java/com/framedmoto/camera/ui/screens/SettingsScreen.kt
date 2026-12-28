@@ -56,6 +56,7 @@ fun SettingsScreen(
     var defaultStamp by remember(settings) { mutableStateOf(settings.defaultDateStamp) }
     var autoDevelop by remember(settings) { mutableStateOf(settings.autoOpenDevelop) }
     var defaultAspect by remember(settings) { mutableStateOf(settings.defaultAspect) }
+    var burstCount by remember(settings) { mutableStateOf(settings.burstFrameCount) }
 
     Column(
         modifier = Modifier
@@ -174,9 +175,31 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
+                Text("Burst Capture Frames (keeps top 5 full-size)", color = FrameColors.Cream, fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppSettings.BURST_OPTIONS.forEach { count ->
+                        val active = count == burstCount
+                        Text(
+                            "$count",
+                            color = if (active) FrameColors.Bg else FrameColors.Cream,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .background(
+                                    if (active) FrameColors.Amber else FrameColors.SurfaceHigh,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable { burstCount = count }
+                                .padding(horizontal = 13.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
                 ToggleRow(
                     title = "Capture RAW (DNG) + JPEG",
-                    subtitle = "Saves DNG sidecar when Camera2 exposes RAW_SENSOR",
+                    subtitle = "Single-shot DNG sidecar when Camera2 exposes RAW_SENSOR",
                     checked = captureRaw,
                     onCheckedChange = { captureRaw = it }
                 )
@@ -229,7 +252,8 @@ fun SettingsScreen(
                             captureRawWhenSupported = captureRaw,
                             defaultDateStamp = defaultStamp,
                             autoOpenDevelop = autoDevelop,
-                            defaultAspect = defaultAspect
+                            defaultAspect = defaultAspect,
+                            burstFrameCount = burstCount
                         )
                     )
                     onBack()

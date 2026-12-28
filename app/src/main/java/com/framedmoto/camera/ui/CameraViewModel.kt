@@ -75,6 +75,7 @@ data class CameraUiState(
     val rollDeg: Float = 0f,
     val isLevel: Boolean = true,
     val isCapturing: Boolean = false,
+    val burstProgress: com.framedmoto.camera.data.BurstProgress? = null,
     val activeRecord: CapturedPhotoRecord? = null,
     val libraryRecords: List<CapturedPhotoRecord> = emptyList(),
     val statusBanner: String? = null,
@@ -439,40 +440,112 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun capturePhoto() {
         if (_state.value.isCapturing) return
-        _state.update { it.copy(isCapturing = true) }
 
-        cameraController.capturePhoto(deviceRotationDeg = 0) { result ->
-            viewModelScope.launch {
-                result.onSuccess { frame ->
-                    val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
-                        aspectCrop = _state.value.aspectRatio,
-                        showDateStamp = _state.value.settings.defaultDateStamp,
-                        seed = (System.currentTimeMillis() and 0xFFFF).toInt()
-                    )
-                    val record = photoRepository.saveCapture(
-                        jpegBytes = frame.jpegBytes,
-                        specs = frame.specs,
-                        initialRecipe = defaultRecipe,
-                        rawDngBytes = frame.rawDngBytes,
-                        rotationCorrectionDeg = frame.orientationDeg
-                    )
-                    _state.update {
-                        it.copy(
-                            isCapturing = false,
-                            activeRecord = record,
-                            screen = if (it.settings.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
+        // Keep single-shot RAW+JPEG path intact when DNG is toggled ON
+        if (_state.value.rawEnabled) {
+            _state.update { it.copy(isCapturing = true, burstProgress = null) }
+            cameraController.capturePhoto(deviceRotationDeg = 0) { result ->
+                viewModelScope.launch {
+                    result.onSuccess { frame ->
+                        val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                            aspectCrop = _state.value.aspectRatio,
+                            showDateStamp = _state.value.settings.defaultDateStamp,
+                            seed = (System.currentTimeMillis() and 0xFFFF).toInt()
                         )
+                        val record = photoRepository.saveCapture(
+                            jpegBytes = frame.jpegBytes,
+                            specs = frame.specs,
+                            initialRecipe = defaultRecipe,
+                            rawDngBytes = frame.rawDngBytes,
+                            rotationCorrectionDeg = frame.orientationDeg
+                        )
+                        _state.update {
+                            it.copy(
+                                isCapturing = false,
+                                burstProgress = null,
+                                activeRecord = record,
+                                screen = if (it.settings.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
+                            )
+                        }
+                        refreshLibrary()
+                        if (!_state.value.settings.autoOpenDevelop) {
+                            showBanner("Saved DNG+JPEG ${frame.specs.lensName} ${frame.specs.focalEqMm}mm")
+                        }
+                    }.onFailure { err ->
+                        _state.update { it.copy(isCapturing = false, burstProgress = null) }
+                        showBanner("Capture failed: ${err.message}")
                     }
-                    refreshLibrary()
-                    if (!_state.value.settings.autoOpenDevelop) {
-                        showBanner("Saved ${frame.specs.lensName} ${frame.specs.focalEqMm}mm")
-                    }
-                }.onFailure { err ->
-                    _state.update { it.copy(isCapturing = false) }
-                    showBanner("Capture failed: ${err.message}")
                 }
             }
+            return
         }
+
+        // Default: OOM-safe burst capture (10/15/20/30/50 frames, default 15; keeps only top 5 full-size)
+        val count = _state.value.settings.burstFrameCount.coerceIn(10, 50)
+        _state.update {
+            it.copy(
+                isCapturing = true,
+                burstProgress = com.framedmoto.camera.data.BurstProgress(
+                    captured = 0,
+                    total = count,
+                    keptTopCount = 0,
+                    statusText = "Starting burst 0/$count…"
+                )
+            )
+        }
+        cameraController.captureBurst(
+            totalCount = count,
+            maxKeep = 5,
+            deviceRotationDeg = 0,
+            onProgress = { captured, total, kept ->
+                _state.update {
+                    it.copy(
+                        burstProgress = com.framedmoto.camera.data.BurstProgress(
+                            captured = captured,
+                            total = total,
+                            keptTopCount = kept,
+                            statusText = "Burst $captured/$total · Top $kept kept"
+                        )
+                    )
+                }
+            },
+            onComplete = { result ->
+                viewModelScope.launch {
+                    result.onSuccess { burstResult ->
+                        _state.update {
+                            it.copy(
+                                burstProgress = com.framedmoto.camera.data.BurstProgress(
+                                    captured = burstResult.totalCaptured,
+                                    total = burstResult.totalRequested,
+                                    keptTopCount = burstResult.topCandidates.size,
+                                    statusText = "Saving top ${burstResult.topCandidates.size}…"
+                                )
+                            )
+                        }
+                        val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                            aspectCrop = _state.value.aspectRatio,
+                            showDateStamp = _state.value.settings.defaultDateStamp,
+                            seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                        )
+                        val record = photoRepository.saveBurstCapture(burstResult, defaultRecipe)
+                        val bestScore = burstResult.topCandidates.firstOrNull()?.score?.totalScore?.toInt() ?: 0
+                        _state.update {
+                            it.copy(
+                                isCapturing = false,
+                                burstProgress = null,
+                                activeRecord = record,
+                                screen = if (it.settings.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
+                            )
+                        }
+                        refreshLibrary()
+                        showBanner("Burst ${burstResult.totalCaptured}/${burstResult.totalRequested} · Kept top ${burstResult.topCandidates.size} · Best $bestScore")
+                    }.onFailure { err ->
+                        _state.update { it.copy(isCapturing = false, burstProgress = null) }
+                        showBanner("Burst failed: ${err.message}")
+                    }
+                }
+            }
+        )
     }
 
     fun openInDevelop(record: CapturedPhotoRecord) {
