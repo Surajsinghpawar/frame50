@@ -289,7 +289,8 @@ data class AppSettings(
     val defaultDateStamp: Boolean = false,
     val autoOpenDevelop: Boolean = true,
     val hapticsEnabled: Boolean = true,
-    val burstFrameCount: Int = 15
+    val burstFrameCount: Int = 15,
+    val cloudAiEditEnabled: Boolean = false
 ) {
     companion object {
         val BURST_OPTIONS = listOf(10, 15, 20, 30, 50)

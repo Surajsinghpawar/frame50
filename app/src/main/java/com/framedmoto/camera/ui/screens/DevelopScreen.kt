@@ -33,6 +33,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.HdrPlus
@@ -66,6 +67,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.framedmoto.camera.cloud.CloudAiEditor
 import com.framedmoto.camera.data.AspectRatioMode
 import com.framedmoto.camera.data.CapturedPhotoRecord
 import com.framedmoto.camera.data.EditRecipe
@@ -76,6 +78,7 @@ import com.framedmoto.camera.editor.FilmPresets
 import com.framedmoto.camera.editor.OpenCvMergeEngine
 import com.framedmoto.camera.editor.PortraitBlurEngine
 import com.framedmoto.camera.editor.SuperResEngine
+import com.framedmoto.camera.ui.components.CloudConsentDialog
 import com.framedmoto.camera.ui.theme.FrameColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -96,9 +99,11 @@ private enum class LabTab(val label: String) {
 fun DevelopScreen(
     record: CapturedPhotoRecord,
     repository: PhotoRepository,
+    cloudAiEditEnabled: Boolean = false,
     onSaveRecipe: (EditRecipe) -> Unit,
     onExport: (EditRecipe, (Boolean) -> Unit) -> Unit,
     onOpenBurstPicker: () -> Unit = {},
+    onOpenSettings: () -> Unit = {},
     onMergeTopFrames: ((String, Float) -> Unit, (Boolean, String?) -> Unit) -> Unit = { _, done -> done(false, null) },
     onDerivedRecordCreated: (CapturedPhotoRecord, String) -> Unit = { _, _ -> },
     onDelete: () -> Unit,
@@ -112,13 +117,14 @@ fun DevelopScreen(
     var showOriginal by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
 
-    // On-device Studio processing state
+    // On-device Studio & optional Cloud AI processing state
     var isProcessingStudio by remember { mutableStateOf(false) }
     var studioLabel by remember { mutableStateOf("") }
     var studioProgress by remember { mutableFloatStateOf(-1f) } // < 0 means indeterminate
     var sharpenStrength by remember { mutableFloatStateOf(0.48f) }
     var autoExposureColor by remember { mutableStateOf(true) }
     var portraitBlurStrength by remember { mutableFloatStateOf(0.65f) }
+    var showCloudConsentDialog by remember { mutableStateOf(false) }
 
     val originalVersion = java.io.File(record.originalPath).lastModified()
     var sourceBitmap by remember(record.id, originalVersion) { mutableStateOf<Bitmap?>(null) }
@@ -845,6 +851,27 @@ fun DevelopScreen(
                         LabSlider("Sharpen Strength", sharpenStrength, 0f..1.0f) { sharpenStrength = it }
                         LabSlider("Portrait Blur", portraitBlurStrength, 0.1f..1.0f) { portraitBlurStrength = it }
 
+                        StudioActionButton(
+                            icon = Icons.Rounded.CloudUpload,
+                            title = "CLOUD AI EDIT",
+                            subtitle = if (cloudAiEditEnabled) "Gemini · asks consent first" else "Off by default · tap for Settings",
+                            enabled = !isProcessingStudio,
+                            highlight = cloudAiEditEnabled,
+                            modifier = Modifier.fillMaxWidth(),
+                            onClick = {
+                                if (!cloudAiEditEnabled) {
+                                    Toast.makeText(
+                                        context,
+                                        "Enable Cloud AI Edit in Settings first (optional)",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                    onOpenSettings()
+                                } else {
+                                    showCloudConsentDialog = true
+                                }
+                            }
+                        )
+
                         Text(
                             "Offline on-device · Originals always preserved as separate files",
                             color = FrameColors.Muted,
@@ -855,6 +882,58 @@ fun DevelopScreen(
                 }
             }
         }
+    }
+
+    if (showCloudConsentDialog) {
+        CloudConsentDialog(
+            isFirebaseReady = CloudAiEditor.isFirebaseConfigured(context),
+            isOnline = CloudAiEditor.hasInternetConnection(context),
+            onDismiss = { showCloudConsentDialog = false },
+            onConfirmUpload = { mode, instruction ->
+                showCloudConsentDialog = false
+                scope.launch {
+                    isProcessingStudio = true
+                    studioLabel = "Uploading single photo…"
+                    studioProgress = -1f
+                    var src: Bitmap? = null
+                    var out: Bitmap? = null
+                    try {
+                        src = withContext(Dispatchers.IO) {
+                            repository.loadScaledBitmap(record.originalPath, maxEdge = 1536)
+                        }
+                        if (src == null) {
+                            Toast.makeText(context, "Could not load original photo", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val result = CloudAiEditor.editPhoto(
+                                context = context,
+                                photo = src,
+                                mode = mode,
+                                userInstruction = instruction,
+                                onProgress = { label -> studioLabel = label }
+                            )
+                            result.onSuccess { bmp ->
+                                out = bmp
+                                val newRec = repository.saveDerivedEditAsNewRecord(record, bmp, "CLOUDAI")
+                                onDerivedRecordCreated(newRec, "Saved Cloud AI Edit as new file")
+                            }.onFailure { err ->
+                                Toast.makeText(
+                                    context,
+                                    err.message ?: "Cloud AI edit failed",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        Toast.makeText(context, "Cloud AI failed: ${t.message}", Toast.LENGTH_LONG).show()
+                    } finally {
+                        src?.recycle()
+                        out?.recycle()
+                        isProcessingStudio = false
+                        studioProgress = -1f
+                    }
+                }
+            }
+        )
     }
 }
 

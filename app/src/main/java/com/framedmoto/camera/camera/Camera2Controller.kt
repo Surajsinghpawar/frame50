@@ -64,6 +64,7 @@ class Camera2Controller(private val context: Context) {
     private var activeLens: ResolvedLens? = null
     private var activeCharacteristics: CameraCharacteristics? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
+    @Volatile private var openGeneration: Int = 0
 
     var previewBufferSize: Size = Size(1440, 1080)
         private set
@@ -453,11 +454,11 @@ class Camera2Controller(private val context: Context) {
     ) {
         startBackgroundThread()
         val sameCameraId = cameraDevice != null && cameraDevice?.id == lens.cameraId
-        activeLens = lens
-        previewSurfaceTexture = surfaceTexture
+        val sameValidSurface = previewSurfaceTexture === surfaceTexture && previewSurface?.isValid == true
 
-        if (sameCameraId && captureSession != null) {
+        if (sameCameraId && captureSession != null && sameValidSurface) {
             // Instant optical zoom-ratio lens switch on logical multi-camera (e.g. 0.5x ↔ 1x ↔ 3x)
+            activeLens = lens
             digitalZoomRatio = lens.zoomRatio
             applyRepeatingRequest()
             onLensChanged?.invoke(lens)
@@ -465,7 +466,9 @@ class Camera2Controller(private val context: Context) {
         }
 
         closeCamera()
+        val myGen = openGeneration
         activeLens = lens
+        previewSurfaceTexture = surfaceTexture
         digitalZoomRatio = lens.zoomRatio
 
         val chars = runCatching { cameraManager.getCameraCharacteristics(lens.cameraId) }.getOrNull()
@@ -524,20 +527,30 @@ class Camera2Controller(private val context: Context) {
         try {
             cameraManager.openCamera(lens.cameraId, object : CameraDevice.StateCallback() {
                 override fun onOpened(camera: CameraDevice) {
+                    if (myGen != openGeneration) {
+                        runCatching { camera.close() }
+                        return
+                    }
                     cameraDevice = camera
-                    createSession(camera)
+                    createSession(camera, myGen)
                     onLensChanged?.invoke(lens)
                 }
 
                 override fun onDisconnected(camera: CameraDevice) {
-                    camera.close()
-                    cameraDevice = null
+                    runCatching { camera.close() }
+                    if (myGen == openGeneration || camera === cameraDevice) {
+                        cameraDevice = null
+                        captureSession = null
+                    }
                 }
 
                 override fun onError(camera: CameraDevice, error: Int) {
-                    camera.close()
-                    cameraDevice = null
-                    onError?.invoke("Camera2 error ($error) on lens ${lens.kind.shortSpec}")
+                    runCatching { camera.close() }
+                    if (myGen == openGeneration || camera === cameraDevice) {
+                        cameraDevice = null
+                        captureSession = null
+                        onError?.invoke("Camera2 error ($error) on lens ${lens.kind.shortSpec}")
+                    }
                 }
             }, bgHandler)
         } catch (t: Throwable) {
@@ -545,27 +558,36 @@ class Camera2Controller(private val context: Context) {
         }
     }
 
-    private fun createSession(camera: CameraDevice) {
+    private fun createSession(camera: CameraDevice, gen: Int) {
+        if (gen != openGeneration) return
         val pSurface = previewSurface ?: return
         val jSurface = jpegReader?.surface ?: return
+        if (!pSurface.isValid) return
         val surfaces = mutableListOf(pSurface, jSurface)
         rawReader?.surface?.let { surfaces.add(it) }
 
         val callback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
+                if (gen != openGeneration || camera !== cameraDevice) {
+                    runCatching { session.close() }
+                    return
+                }
                 captureSession = session
-                val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                val builder = runCatching {
+                    camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                }.getOrNull() ?: return
                 builder.addTarget(pSurface)
                 previewRequestBuilder = builder
                 applyRepeatingRequest()
             }
 
             override fun onConfigureFailed(session: CameraCaptureSession) {
+                if (gen != openGeneration) return
                 // Retry without RAW surface if HAL rejects combined JPEG+RAW stream
                 if (rawReader != null) {
                     rawReader?.close()
                     rawReader = null
-                    createSession(camera)
+                    createSession(camera, gen)
                 } else {
                     onError?.invoke("Camera2 session configuration failed.")
                 }
@@ -1116,16 +1138,38 @@ class Camera2Controller(private val context: Context) {
         else -> "UNKNOWN"
     }
 
+    fun isCameraActiveOn(surfaceTexture: SurfaceTexture): Boolean {
+        return cameraDevice != null &&
+            captureSession != null &&
+            previewSurfaceTexture === surfaceTexture &&
+            previewSurface?.isValid == true
+    }
+
+    fun isUsingSurfaceTexture(surfaceTexture: SurfaceTexture): Boolean {
+        return previewSurfaceTexture === surfaceTexture
+    }
+
     fun closeCamera() {
+        openGeneration++
         burstTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
         burstTimeoutRunnable = null
         burstActive = false
+        burstOnProgress = null
+        burstOnComplete = null
+        pendingCaptureCallback = null
+        pendingJpegBytes = null
+        pendingRawBytes = null
+        pendingCaptureResult = null
+        runCatching { pendingRawImage?.close() }
+        pendingRawImage = null
+        previewRequestBuilder = null
         runCatching { captureSession?.close() }
         captureSession = null
         runCatching { cameraDevice?.close() }
         cameraDevice = null
         runCatching { previewSurface?.release() }
         previewSurface = null
+        previewSurfaceTexture = null
         runCatching { jpegReader?.close() }
         jpegReader = null
         runCatching { rawReader?.close() }

@@ -67,7 +67,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        viewModel.startSensors()
+        val hasCamera = ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) ==
+            PackageManager.PERMISSION_GRANTED
+        viewModel.startSensors(hasCameraPermission = hasCamera)
     }
 
     override fun onPause() {
@@ -120,6 +122,7 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     state = state,
                     onTextureAttached = viewModel::attachTextureView,
                     onTextureSizeChanged = viewModel::onPreviewSizeChanged,
+                    onTextureDestroyed = viewModel::onTextureDestroyed,
                     onSelectLens = viewModel::selectLens,
                     onSetZoomRatio = viewModel::setZoomRatio,
                     onToggleMacro = viewModel::toggleMacroMode,
@@ -171,9 +174,11 @@ private fun Frame50App(viewModel: CameraViewModel) {
                 DevelopScreen(
                     record = rec,
                     repository = viewModel.photoRepository,
+                    cloudAiEditEnabled = state.settings.cloudAiEditEnabled,
                     onSaveRecipe = { recipe -> viewModel.saveRecipe(rec, recipe) },
                     onExport = { recipe, done -> viewModel.exportPhoto(rec, recipe, done) },
                     onOpenBurstPicker = viewModel::openBurstPicker,
+                    onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
                     onMergeTopFrames = { onProg, onDone -> viewModel.mergeTopBurstFrames(rec, onProg, onDone) },
                     onDerivedRecordCreated = { newRec, msg -> viewModel.onDerivedRecordCreated(newRec, msg) },
                     onDelete = { viewModel.deletePhoto(rec) },

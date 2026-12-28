@@ -57,6 +57,7 @@ fun SettingsScreen(
     var autoDevelop by remember(settings) { mutableStateOf(settings.autoOpenDevelop) }
     var defaultAspect by remember(settings) { mutableStateOf(settings.defaultAspect) }
     var burstCount by remember(settings) { mutableStateOf(settings.burstFrameCount) }
+    var cloudAiEditEnabled by remember(settings) { mutableStateOf(settings.cloudAiEditEnabled) }
 
     Column(
         modifier = Modifier
@@ -217,6 +218,37 @@ fun SettingsScreen(
                 )
             }
 
+            // Optional Cloud AI Photo Editing (Firebase AI Logic + App Check)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(FrameColors.Surface, RoundedCornerShape(14.dp))
+                    .border(1.dp, FrameColors.Border, RoundedCornerShape(14.dp))
+                    .padding(14.dp)
+            ) {
+                Text(
+                    "CLOUD AI EDIT (OPTIONAL)",
+                    color = FrameColors.Amber,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    "Uses Gemini Nano Banana 3 through Firebase AI Logic + App Check (no API key stored in the app). Always asks consent before uploading a single photo.",
+                    color = FrameColors.Muted,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp
+                )
+                Spacer(Modifier.height(8.dp))
+                ToggleRow(
+                    title = "Enable Cloud AI Edit in Studio",
+                    subtitle = "Off by default · On-device Studio stays offline",
+                    checked = cloudAiEditEnabled,
+                    onCheckedChange = { cloudAiEditEnabled = it }
+                )
+            }
+
             // Hardware Inspector shortcut
             Row(
                 modifier = Modifier
@@ -253,7 +285,8 @@ fun SettingsScreen(
                             defaultDateStamp = defaultStamp,
                             autoOpenDevelop = autoDevelop,
                             defaultAspect = defaultAspect,
-                            burstFrameCount = burstCount
+                            burstFrameCount = burstCount,
+                            cloudAiEditEnabled = cloudAiEditEnabled
                         )
                     )
                     onBack()

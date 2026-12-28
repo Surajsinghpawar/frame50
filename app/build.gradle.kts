@@ -4,6 +4,11 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Activate Google Services automatically once app/google-services.json is placed in the project.
+if (file("google-services.json").exists()) {
+    apply(plugin = "com.google.gms.google-services")
+}
+
 android {
     namespace = "com.framedmoto.camera"
     compileSdk = 35
@@ -12,8 +17,8 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 6
-        versionName = "1.5.0-ondevice"
+        versionCode = 7
+        versionName = "1.6.0-cloudai"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -84,4 +89,7 @@ dependencies {
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
     implementation("org.opencv:opencv:4.13.0")
     implementation("com.google.ai.edge.litert:litert:2.0.3")
+    implementation("com.google.firebase:firebase-ai:18.0.0")
+    implementation("com.google.firebase:firebase-appcheck-playintegrity:20.0.0")
+    implementation("com.google.firebase:firebase-appcheck-debug:20.0.0")
 }

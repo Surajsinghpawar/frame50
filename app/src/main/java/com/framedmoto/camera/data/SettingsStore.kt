@@ -19,7 +19,8 @@ class SettingsStore(context: Context) {
             defaultDateStamp = prefs.getBoolean("default_date_stamp", false),
             autoOpenDevelop = prefs.getBoolean("auto_open_develop", true),
             hapticsEnabled = prefs.getBoolean("haptics", true),
-            burstFrameCount = validBurst
+            burstFrameCount = validBurst,
+            cloudAiEditEnabled = prefs.getBoolean("cloud_ai_edit_enabled", false)
         )
     }
 
@@ -33,6 +34,7 @@ class SettingsStore(context: Context) {
             .putBoolean("auto_open_develop", settings.autoOpenDevelop)
             .putBoolean("haptics", settings.hapticsEnabled)
             .putInt("burst_frame_count", settings.burstFrameCount)
+            .putBoolean("cloud_ai_edit_enabled", settings.cloudAiEditEnabled)
             .apply()
     }
 }

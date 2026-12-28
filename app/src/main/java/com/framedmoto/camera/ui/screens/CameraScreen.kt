@@ -98,6 +98,7 @@ fun CameraScreen(
     state: CameraUiState,
     onTextureAttached: (TextureView) -> Unit,
     onTextureSizeChanged: (TextureView) -> Unit,
+    onTextureDestroyed: (SurfaceTexture) -> Unit = {},
     onSelectLens: (LensKind) -> Unit,
     onSetZoomRatio: (Float) -> Unit,
     onToggleMacro: () -> Unit,
@@ -299,7 +300,10 @@ fun CameraScreen(
                                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
                                     onTextureSizeChanged(this@apply)
                                 }
-                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                    onTextureDestroyed(st)
+                                    return true
+                                }
                                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                             }
                         }

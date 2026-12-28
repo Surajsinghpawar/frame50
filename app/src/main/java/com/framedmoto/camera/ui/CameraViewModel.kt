@@ -2,6 +2,7 @@ package com.framedmoto.camera.ui
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.graphics.SurfaceTexture
 import android.net.Uri
 import android.view.Surface
 import android.view.TextureView
@@ -133,14 +134,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         refreshLibrary()
     }
 
-    fun startSensors() {
+    fun startSensors(hasCameraPermission: Boolean = true) {
         levelSensor.start()
+        if (hasCameraPermission && _state.value.screen == AppScreen.CAMERA) {
+            reopenCameraIfNeeded()
+        }
     }
 
     fun stopSensors() {
         levelSensor.stop()
         stopTrackingLoop()
         cameraController.closeCamera()
+        _state.update { it.copy(isCapturing = false, burstProgress = null) }
     }
 
     fun attachTextureView(tv: TextureView) {
@@ -152,17 +157,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         tv.post { cameraController.applyCenterCropTransform(tv) }
     }
 
+    fun onTextureDestroyed(surfaceTexture: SurfaceTexture) {
+        if (cameraController.isUsingSurfaceTexture(surfaceTexture)) {
+            cameraController.closeCamera()
+        }
+    }
+
+    fun reopenCameraIfNeeded() {
+        val tv = textureViewRef?.get() ?: return
+        if (!tv.isAvailable) return
+        val st = tv.surfaceTexture ?: return
+        if (cameraController.isCameraActiveOn(st)) return
+        val lens = _state.value.activeLens ?: cameraController.lensForKind(LensKind.WIDE) ?: return
+        cameraController.rawEnabled = _state.value.rawEnabled
+        cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
+        tv.post { cameraController.applyCenterCropTransform(tv) }
+        if (_state.value.scanResult != null) {
+            startTrackingLoop()
+        }
+    }
+
     fun onPreviewSizeChanged(tv: TextureView) {
         cameraController.applyCenterCropTransform(tv)
     }
 
     fun navigateTo(screen: AppScreen) {
+        val previous = _state.value.screen
         _state.update { it.copy(screen = screen) }
         if (screen == AppScreen.LIBRARY) {
             refreshLibrary()
         }
         if (screen != AppScreen.CAMERA) {
             stopTrackingLoop()
+            if (previous == AppScreen.CAMERA) {
+                cameraController.closeCamera()
+            }
+        } else if (previous != AppScreen.CAMERA) {
+            reopenCameraIfNeeded()
         }
     }
 
