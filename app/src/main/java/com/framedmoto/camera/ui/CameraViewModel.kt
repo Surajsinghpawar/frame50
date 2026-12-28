@@ -62,6 +62,9 @@ data class CameraUiState(
     val aspectRatio: AspectRatioMode = AspectRatioMode.R4_5,
     val gridMode: GridMode = GridMode.THIRDS,
     val flashMode: FlashMode = FlashMode.OFF,
+    val timerMode: com.framedmoto.camera.data.TimerMode = com.framedmoto.camera.data.TimerMode.OFF,
+    val timerCountdownSec: Int = 0,
+    val aeAfLocked: Boolean = false,
     val wbPreset: WhiteBalancePreset = WhiteBalancePreset.AUTO,
     val isoManual: Int? = null,
     val shutterNsManual: Long? = null,
@@ -107,6 +110,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var textureViewRef: WeakReference<TextureView>? = null
     private var trackingJob: Job? = null
     private var bannerJob: Job? = null
+    private var timerJob: Job? = null
 
     private val levelSensor = LevelSensorManager(application) { roll, _, level ->
         _state.update { it.copy(rollDeg = roll, isLevel = level) }
@@ -144,8 +148,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun stopSensors() {
         levelSensor.stop()
         stopTrackingLoop()
+        timerJob?.cancel()
+        timerJob = null
         cameraController.closeCamera()
-        _state.update { it.copy(isCapturing = false, burstProgress = null) }
+        _state.update { it.copy(isCapturing = false, burstProgress = null, timerCountdownSec = 0) }
     }
 
     fun attachTextureView(tv: TextureView) {
@@ -205,6 +211,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.isoManual = clampedIso
         cameraController.shutterNsManual = clampedShutter
         cameraController.focusDistanceManual = null
+        cameraController.aeAfLocked = false
 
         val tv = textureViewRef?.get()
         val st = tv?.surfaceTexture
@@ -215,6 +222,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 isoManual = clampedIso,
                 shutterNsManual = clampedShutter,
                 manualFocusNormalized = null,
+                aeAfLocked = false,
                 cameraError = null
             )
         }
@@ -291,6 +299,23 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.flashMode = next
         cameraController.applyRepeatingRequest()
         _state.update { it.copy(flashMode = next) }
+    }
+
+    fun cycleTimer() {
+        val values = com.framedmoto.camera.data.TimerMode.entries
+        val next = values[(values.indexOf(_state.value.timerMode) + 1) % values.size]
+        timerJob?.cancel()
+        timerJob = null
+        _state.update { it.copy(timerMode = next, timerCountdownSec = 0) }
+        showBanner("Timer: ${next.label}")
+    }
+
+    fun toggleAeAfLock() {
+        val next = !_state.value.aeAfLocked
+        cameraController.aeAfLocked = next
+        cameraController.applyRepeatingRequest()
+        _state.update { it.copy(aeAfLocked = next) }
+        showBanner(if (next) "AE/AWB Locked" else "AE/AWB Unlocked")
     }
 
     fun setWhiteBalance(wb: WhiteBalancePreset) {
@@ -471,6 +496,32 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun capturePhoto() {
+        if (_state.value.isCapturing) return
+        // Tapping shutter while timer is running cancels countdown
+        if (timerJob?.isActive == true) {
+            timerJob?.cancel()
+            timerJob = null
+            _state.update { it.copy(timerCountdownSec = 0) }
+            showBanner("Timer canceled")
+            return
+        }
+        val delaySec = _state.value.timerMode.seconds
+        if (delaySec > 0) {
+            timerJob = viewModelScope.launch {
+                for (rem in delaySec downTo 1) {
+                    _state.update { it.copy(timerCountdownSec = rem) }
+                    delay(1000L)
+                }
+                _state.update { it.copy(timerCountdownSec = 0) }
+                timerJob = null
+                executeCaptureNow()
+            }
+            return
+        }
+        executeCaptureNow()
+    }
+
+    private fun executeCaptureNow() {
         if (_state.value.isCapturing) return
 
         // Keep single-shot RAW+JPEG path intact when DNG is toggled ON

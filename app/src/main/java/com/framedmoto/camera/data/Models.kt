@@ -92,8 +92,18 @@ data class CameraCapabilityInfo(
     val mappedLensLabel: String,
     val notes: String = "",
     val isPhysicalSubCam: Boolean = false,
-    val parentLogicalId: String? = null
+    val parentLogicalId: String? = null,
+    val extensions: List<String> = emptyList(),
+    val ultraHdrJpegR: String = "Not exposed",
+    val supportsZsl: Boolean = false,
+    val highQualityIsp: String = "Standard"
 )
+
+enum class TimerMode(val label: String, val seconds: Int) {
+    OFF("OFF", 0),
+    T3("3s", 3),
+    T10("10s", 10)
+}
 
 enum class AspectRatioMode(val label: String, val ratioWidth: Float, val ratioHeight: Float) {
     R3_4("3:4", 3f, 4f),

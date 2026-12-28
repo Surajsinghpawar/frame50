@@ -45,9 +45,12 @@ import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.FlipCameraAndroid
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.LocalFlorist
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -83,6 +86,7 @@ import com.framedmoto.camera.data.FlashMode
 import com.framedmoto.camera.data.GridMode
 import com.framedmoto.camera.data.LensKind
 import com.framedmoto.camera.data.NormalizedBox
+import com.framedmoto.camera.data.TimerMode
 import com.framedmoto.camera.data.WhiteBalancePreset
 import com.framedmoto.camera.ui.CameraUiState
 import com.framedmoto.camera.ui.theme.FrameColors
@@ -106,6 +110,8 @@ fun CameraScreen(
     onCycleAspect: () -> Unit,
     onCycleGrid: () -> Unit,
     onCycleFlash: () -> Unit,
+    onCycleTimer: () -> Unit = {},
+    onToggleAeAfLock: () -> Unit = {},
     onTapFocus: (Float, Float) -> Unit,
     onPinchZoom: (Float) -> Unit,
     onScanClick: () -> Unit,
@@ -194,6 +200,30 @@ fun CameraScreen(
                         .clickable(onClick = onToggleRaw)
                         .padding(horizontal = 7.dp, vertical = 4.dp)
                 )
+                Spacer(Modifier.width(6.dp))
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (state.timerMode != TimerMode.OFF) FrameColors.Amber else FrameColors.SurfaceHigh)
+                        .clickable(onClick = onCycleTimer)
+                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        Icons.Rounded.Timer,
+                        contentDescription = "Self timer",
+                        tint = if (state.timerMode != TimerMode.OFF) FrameColors.Bg else FrameColors.Muted,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        state.timerMode.label,
+                        color = if (state.timerMode != TimerMode.OFF) FrameColors.Bg else FrameColors.Muted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
 
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -510,6 +540,91 @@ fun CameraScreen(
                             tint = if (state.manualFocusNormalized != null) FrameColors.Bg else FrameColors.Cream,
                             modifier = Modifier.size(18.dp)
                         )
+                    }
+                    IconButton(
+                        onClick = onToggleAeAfLock,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .background(
+                                if (state.aeAfLocked) FrameColors.Amber else FrameColors.OverlayDark,
+                                CircleShape
+                            )
+                    ) {
+                        Icon(
+                            if (state.aeAfLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
+                            contentDescription = "AE/AWB Lock",
+                            tint = if (state.aeAfLocked) FrameColors.Bg else FrameColors.Cream,
+                            modifier = Modifier.size(17.dp)
+                        )
+                    }
+                }
+
+                // Live self-timer countdown overlay
+                if (state.timerCountdownSec > 0) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(96.dp)
+                            .background(FrameColors.OverlayDark, CircleShape)
+                            .border(2.dp, FrameColors.Amber, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "${state.timerCountdownSec}",
+                            color = FrameColors.Amber,
+                            fontSize = 48.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+
+                // Quick tap-to-expose EV bar (shown after tapping focus or when EV != 0)
+                if ((focusIndicator != null || state.evSteps != 0) && state.scanResult == null && state.timerCountdownSec == 0) {
+                    val evMin = activeLens?.evMin ?: -6
+                    val evMax = activeLens?.evMax ?: 6
+                    val evStep = activeLens?.evStep ?: (1f / 3f)
+                    val evVal = state.evSteps * evStep
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(horizontal = 24.dp, vertical = 10.dp)
+                            .background(FrameColors.OverlayDark, RoundedCornerShape(20.dp))
+                            .border(1.dp, FrameColors.Border, RoundedCornerShape(20.dp))
+                            .padding(horizontal = 12.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            String.format(Locale.US, "EV %+.1f", evVal),
+                            color = if (state.evSteps != 0) FrameColors.Amber else FrameColors.Cream,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.width(52.dp)
+                        )
+                        Slider(
+                            value = state.evSteps.toFloat(),
+                            onValueChange = { onSetEvSteps(it.toInt()) },
+                            valueRange = evMin.toFloat()..evMax.toFloat(),
+                            colors = SliderDefaults.colors(
+                                thumbColor = FrameColors.Amber,
+                                activeTrackColor = FrameColors.Amber,
+                                inactiveTrackColor = FrameColors.SurfaceHigh
+                            ),
+                            modifier = Modifier.width(150.dp).height(26.dp)
+                        )
+                        if (state.evSteps != 0) {
+                            Text(
+                                "0",
+                                color = FrameColors.Muted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier
+                                    .clickable { onSetEvSteps(0) }
+                                    .padding(horizontal = 6.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
 

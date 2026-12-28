@@ -10,6 +10,7 @@ import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraDevice
+import android.hardware.camera2.CameraExtensionCharacteristics
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CameraMetadata
 import android.hardware.camera2.CaptureRequest
@@ -83,6 +84,7 @@ class Camera2Controller(private val context: Context) {
     var wbPreset: WhiteBalancePreset = WhiteBalancePreset.AUTO
     var digitalZoomRatio: Float = 1.0f
     var rawEnabled: Boolean = false
+    var aeAfLocked: Boolean = false
 
     // Last observed AE telemetry for EXIF Specs frame
     @Volatile var lastObservedIso: Int = 100
@@ -369,6 +371,55 @@ class Camera2Controller(private val context: Context) {
                 notes.append("Pixel-binned RAW (${String.format(Locale.US, "%.1f", (maxRaw.width * maxRaw.height) / 1_000_000.0)}MP)")
             }
 
+            // Probe Android Camera2 Extensions (vendor Auto/HDR/Night/Bokeh/Retouch)
+            val supportedExtensions = mutableListOf<String>()
+            runCatching {
+                val extChars = cameraManager.getCameraExtensionCharacteristics(id)
+                val extMap = listOf(
+                    CameraExtensionCharacteristics.EXTENSION_AUTOMATIC to "Auto",
+                    CameraExtensionCharacteristics.EXTENSION_HDR to "HDR",
+                    CameraExtensionCharacteristics.EXTENSION_NIGHT to "Night",
+                    CameraExtensionCharacteristics.EXTENSION_BOKEH to "Bokeh",
+                    CameraExtensionCharacteristics.EXTENSION_FACE_RETOUCH to "Retouch"
+                )
+                val avail = extChars.supportedExtensions
+                extMap.forEach { (code, label) ->
+                    if (avail.contains(code)) supportedExtensions.add(label)
+                }
+            }
+
+            // Probe Ultra HDR (ImageFormat.JPEG_R gainmap, API 34+)
+            val ultraHdrInfo = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                val jpegrSizes = runCatching { map?.getOutputSizes(ImageFormat.JPEG_R)?.toList().orEmpty() }.getOrDefault(emptyList())
+                val maxJpegr = jpegrSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
+                if (maxJpegr != null) "YES (${maxJpegr.width}×${maxJpegr.height})" else "Not exposed"
+            } else {
+                "API < 34"
+            }
+
+            // Probe ZSL & HIGH_QUALITY ISP modes
+            val supportsZsl = chars.availableCaptureRequestKeys.any { it.name == CaptureRequest.CONTROL_ENABLE_ZSL.name }
+            val hqFlags = mutableListOf<String>()
+            if ((chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0))
+                    .contains(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+            ) hqFlags.add("NR")
+            if ((chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0))
+                    .contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+            ) hqFlags.add("Edge")
+            if ((chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0))
+                    .contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+            ) hqFlags.add("CA")
+            if ((chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0))
+                    .contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+            ) hqFlags.add("Shade")
+            if ((chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0))
+                    .contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
+            ) hqFlags.add("HP")
+            if ((chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0))
+                    .contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
+            ) hqFlags.add("TM")
+            val hqSummary = if (hqFlags.isEmpty()) "Standard" else "HQ(${hqFlags.joinToString("+")})"
+
             reportList.add(
                 CameraCapabilityInfo(
                     cameraId = id,
@@ -393,7 +444,11 @@ class Camera2Controller(private val context: Context) {
                     maxRawSize = maxRaw?.let { "${it.width}×${it.height}" } ?: "Not exposed",
                     activeArraySize = activeArray?.let { "${it.width()}×${it.height()}" } ?: "Unknown",
                     mappedLensLabel = mappedLabel,
-                    notes = notes.toString()
+                    notes = notes.toString(),
+                    extensions = supportedExtensions,
+                    ultraHdrJpegR = ultraHdrInfo,
+                    supportsZsl = supportsZsl,
+                    highQualityIsp = hqSummary
                 )
             )
             reportList.addAll(subCamReports)
@@ -720,7 +775,7 @@ class Camera2Controller(private val context: Context) {
             if (useRaw) {
                 rawReader?.surface?.let { builder.addTarget(it) }
             }
-            builder.set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+            builder.set(CaptureRequest.JPEG_QUALITY, 98.toByte())
             builder.set(CaptureRequest.JPEG_ORIENTATION, pendingOrientationDeg)
             configureRequestControls(builder, isStillCapture = true)
 
@@ -1104,6 +1159,49 @@ class Camera2Controller(private val context: Context) {
         // Enable OIS on OV50H & 64MP 3x periscope
         if (lens.supportsOis) {
             builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
+        }
+
+        // Native AE/AF lock support (keep locked exposure & WB while user reframes)
+        if (aeAfLocked) {
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+        } else {
+            builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+            builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
+        }
+
+        // Maximize native Camera2 ISP quality on still captures (NR, Edge, CA, Shading, Hot Pixel, Tonemap)
+        if (isStillCapture) {
+            val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
+            if (nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+            }
+            val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
+            if (edgeModes.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
+            }
+            val caModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
+            if (caModes.contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+            }
+            val shadeModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
+            if (shadeModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+            }
+            val hpModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
+            if (hpModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
+            }
+            val tmModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
+            if (tmModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)) {
+                builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
+            }
+            // Zero Shutter Lag for faster, sharper AE-auto captures when flash is off
+            val hasZsl = chars.availableCaptureRequestKeys.any { it.name == CaptureRequest.CONTROL_ENABLE_ZSL.name }
+            val wantsManual = (isoManual != null || shutterNsManual != null) && lens.supportsManualSensor
+            if (hasZsl && !wantsManual && flashMode == FlashMode.OFF && !burstActive) {
+                runCatching { builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, true) }
+            }
         }
     }
 

@@ -91,6 +91,10 @@ fun InspectorScreen(
                         appendLine("  Focal: ${c.focalLengthsMm} | Aperture: ${c.apertures} | Zoom: ${c.zoomRange}")
                         appendLine("  RAW/DNG: ${c.hasRawDng} (${c.maxRawSize}) | Max JPEG: ${c.maxJpegSize}")
                         appendLine("  Manual: ${c.hasManualSensor} | OIS: ${c.hasOis} | ISO: ${c.isoRange} | Shutter: ${c.shutterRange}")
+                        if (!c.isPhysicalSubCam) {
+                            appendLine("  Extensions: ${if (c.extensions.isEmpty()) "None" else c.extensions.joinToString(", ")}")
+                            appendLine("  Ultra HDR (JPEG_R): ${c.ultraHdrJpegR} | ZSL: ${c.supportsZsl} | ISP HQ: ${c.highQualityIsp}")
+                        }
                         if (c.notes.isNotBlank()) appendLine("  Notes: ${c.notes}")
                     }
                 }
@@ -196,6 +200,14 @@ fun InspectorScreen(
                     SpecRow("ISO Range", cap.isoRange)
                     SpecRow("Shutter Range", cap.shutterRange)
                     SpecRow("EV Comp", cap.evRange)
+                    if (!cap.isPhysicalSubCam) {
+                        SpecRow(
+                            "Extensions",
+                            if (cap.extensions.isEmpty()) "None" else cap.extensions.joinToString(", ")
+                        )
+                        SpecRow("Ultra HDR (JPEG_R)", cap.ultraHdrJpegR)
+                        SpecRow("ZSL / ISP HQ", "${if (cap.supportsZsl) "ZSL" else "No ZSL"} · ${cap.highQualityIsp}")
+                    }
                     if (cap.isLogicalMultiCam && cap.physicalIds.isNotEmpty()) {
                         SpecRow("Physical Sub-IDs", cap.physicalIds.joinToString(", "))
                     }

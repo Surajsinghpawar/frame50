@@ -3,6 +3,7 @@ package com.framedmoto.camera
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.view.KeyEvent
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -76,6 +77,17 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         viewModel.stopSensors()
     }
+
+    override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
+        if ((keyCode == KeyEvent.KEYCODE_VOLUME_DOWN || keyCode == KeyEvent.KEYCODE_VOLUME_UP) &&
+            viewModel.state.value.screen == AppScreen.CAMERA &&
+            event?.repeatCount == 0
+        ) {
+            viewModel.capturePhoto()
+            return true
+        }
+        return super.onKeyDown(keyCode, event)
+    }
 }
 
 @Composable
@@ -130,6 +142,8 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     onCycleAspect = viewModel::cycleAspectRatio,
                     onCycleGrid = viewModel::cycleGrid,
                     onCycleFlash = viewModel::cycleFlash,
+                    onCycleTimer = viewModel::cycleTimer,
+                    onToggleAeAfLock = viewModel::toggleAeAfLock,
                     onTapFocus = viewModel::triggerTapToFocus,
                     onPinchZoom = viewModel::onPinchZoom,
                     onScanClick = viewModel::triggerAiScan,

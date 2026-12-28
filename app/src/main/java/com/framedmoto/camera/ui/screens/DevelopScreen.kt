@@ -29,14 +29,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CloudUpload
+import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.HdrPlus
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
@@ -78,6 +82,7 @@ import com.framedmoto.camera.editor.FilmPresets
 import com.framedmoto.camera.editor.OpenCvMergeEngine
 import com.framedmoto.camera.editor.PortraitBlurEngine
 import com.framedmoto.camera.editor.SuperResEngine
+import com.framedmoto.camera.ui.components.BeforeAfterSlider
 import com.framedmoto.camera.ui.components.CloudConsentDialog
 import com.framedmoto.camera.ui.theme.FrameColors
 import kotlinx.coroutines.Dispatchers
@@ -113,9 +118,58 @@ fun DevelopScreen(
     val scope = rememberCoroutineScope()
 
     var recipe by remember(record.id) { mutableStateOf(record.recipe) }
+    var undoStack by remember(record.id) { mutableStateOf<List<EditRecipe>>(emptyList()) }
+    var redoStack by remember(record.id) { mutableStateOf<List<EditRecipe>>(emptyList()) }
+    var dragStartRecipe by remember(record.id) { mutableStateOf<EditRecipe?>(null) }
     var activeTab by remember { mutableStateOf(LabTab.LOOKS) }
-    var showOriginal by remember { mutableStateOf(false) }
+    var splitCompareEnabled by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
+
+    fun pushUndoSnapshot(prev: EditRecipe) {
+        if (prev == recipe) return
+        undoStack = (undoStack + prev).takeLast(40)
+        redoStack = emptyList()
+    }
+
+    fun applyRecipeDiscrete(next: EditRecipe) {
+        if (next == recipe) return
+        undoStack = (undoStack + recipe).takeLast(40)
+        redoStack = emptyList()
+        recipe = next
+    }
+
+    fun applySliderLive(next: EditRecipe) {
+        if (dragStartRecipe == null) dragStartRecipe = recipe
+        recipe = next
+    }
+
+    fun commitSliderDrag() {
+        val start = dragStartRecipe
+        dragStartRecipe = null
+        if (start != null) pushUndoSnapshot(start)
+    }
+
+    fun performUndo() {
+        val prev = undoStack.lastOrNull() ?: return
+        undoStack = undoStack.dropLast(1)
+        redoStack = (redoStack + recipe).takeLast(40)
+        recipe = prev
+    }
+
+    fun performRedo() {
+        val next = redoStack.lastOrNull() ?: return
+        redoStack = redoStack.dropLast(1)
+        undoStack = (undoStack + recipe).takeLast(40)
+        recipe = next
+    }
+
+    fun performReset() {
+        val natural = FilmPresets.byId("natural").recipe.copy(
+            aspectCrop = record.recipe.aspectCrop,
+            seed = record.recipe.seed
+        )
+        applyRecipeDiscrete(natural)
+    }
 
     // On-device Studio & optional Cloud AI processing state
     var isProcessingStudio by remember { mutableStateOf(false) }
@@ -215,60 +269,84 @@ fun DevelopScreen(
             }
         }
 
-        // Photo Preview (hold to compare Original vs Developed)
+        // Photo Preview (interactive draggable Before/After slider)
         Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp)
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onPress = {
-                            showOriginal = true
-                            tryAwaitRelease()
-                            showOriginal = false
-                        }
-                    )
-                },
+                .padding(horizontal = 16.dp, vertical = 6.dp),
             contentAlignment = Alignment.Center
         ) {
-            val shown = if (showOriginal) sourceBitmap else (previewBitmap ?: sourceBitmap)
-            if (shown != null) {
-                Image(
-                    bitmap = shown.asImageBitmap(),
-                    contentDescription = "Developed photo",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .clip(RoundedCornerShape(6.dp))
+            val orig = sourceBitmap
+            val edited = previewBitmap ?: sourceBitmap
+            if (orig != null && edited != null) {
+                BeforeAfterSlider(
+                    originalBitmap = orig,
+                    editedBitmap = edited,
+                    splitEnabled = splitCompareEnabled,
+                    modifier = Modifier.fillMaxSize()
                 )
             } else {
                 CircularProgressIndicator(color = FrameColors.Amber)
             }
 
             if (isRendering) {
-                CircularProgressIndicator(
-                    color = FrameColors.Amber,
-                    strokeWidth = 2.dp,
+                Row(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(10.dp)
-                        .size(18.dp)
-                )
+                        .background(FrameColors.OverlayDark, RoundedCornerShape(10.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    CircularProgressIndicator(
+                        color = FrameColors.Amber,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        "RENDERING",
+                        color = FrameColors.Amber,
+                        fontSize = 8.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
             }
 
-            Text(
-                if (showOriginal) "ORIGINAL" else "HOLD TO COMPARE",
-                color = FrameColors.Cream.copy(alpha = 0.8f),
-                fontSize = 9.sp,
-                fontFamily = FontFamily.Monospace,
-                letterSpacing = 0.8.sp,
+            // Toggle pill for draggable Before/After split slider
+            Row(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
                     .padding(bottom = 6.dp)
-                    .background(FrameColors.OverlayDark, RoundedCornerShape(6.dp))
-                    .padding(horizontal = 8.dp, vertical = 3.dp)
-            )
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(if (splitCompareEnabled) FrameColors.Amber else FrameColors.OverlayDark)
+                    .border(
+                        1.dp,
+                        if (splitCompareEnabled) FrameColors.Amber else FrameColors.Border,
+                        RoundedCornerShape(14.dp)
+                    )
+                    .clickable { splitCompareEnabled = !splitCompareEnabled }
+                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Rounded.Compare,
+                    contentDescription = "Compare before and after",
+                    tint = if (splitCompareEnabled) FrameColors.Bg else FrameColors.Cream,
+                    modifier = Modifier.size(13.dp)
+                )
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (splitCompareEnabled) "SLIDER ON · DRAG" else "BEFORE / AFTER",
+                    color = if (splitCompareEnabled) FrameColors.Bg else FrameColors.Cream,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    letterSpacing = 0.6.sp
+                )
+            }
 
             if (isProcessingStudio) {
                 Box(
@@ -333,20 +411,60 @@ fun DevelopScreen(
             }
         }
 
-        // Export strip
+        // Undo / Redo / Reset + Export strip
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
+                .padding(horizontal = 12.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                if (record.rawDngPath != null) "RAW+JPEG · Non-Destructive" else "Non-Destructive Recipe",
-                color = FrameColors.Muted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace
-            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(
+                    onClick = { performUndo() },
+                    enabled = undoStack.isNotEmpty() && !isProcessingStudio,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.Undo,
+                        contentDescription = "Undo",
+                        tint = if (undoStack.isNotEmpty()) FrameColors.Cream else FrameColors.Muted.copy(alpha = 0.35f),
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                IconButton(
+                    onClick = { performRedo() },
+                    enabled = redoStack.isNotEmpty() && !isProcessingStudio,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        Icons.AutoMirrored.Rounded.Redo,
+                        contentDescription = "Redo",
+                        tint = if (redoStack.isNotEmpty()) FrameColors.Cream else FrameColors.Muted.copy(alpha = 0.35f),
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
+                IconButton(
+                    onClick = { performReset() },
+                    enabled = !isProcessingStudio,
+                    modifier = Modifier.size(34.dp)
+                ) {
+                    Icon(
+                        Icons.Rounded.RestartAlt,
+                        contentDescription = "Reset edits",
+                        tint = FrameColors.Muted,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+                Spacer(Modifier.width(4.dp))
+                Text(
+                    if (undoStack.isNotEmpty()) "${undoStack.size} edit${if (undoStack.size == 1) "" else "s"}"
+                    else if (record.rawDngPath != null) "RAW+JPEG" else "Original safe",
+                    color = FrameColors.Muted,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
             Row(
                 modifier = Modifier
                     .background(FrameColors.Amber, RoundedCornerShape(20.dp))
@@ -442,11 +560,13 @@ fun DevelopScreen(
                                         shape = RoundedCornerShape(12.dp)
                                     )
                                     .clickable {
-                                        recipe = look.recipe.copy(
-                                            frameStyle = recipe.frameStyle,
-                                            showDateStamp = recipe.showDateStamp,
-                                            aspectCrop = recipe.aspectCrop,
-                                            seed = recipe.seed
+                                        applyRecipeDiscrete(
+                                            look.recipe.copy(
+                                                frameStyle = recipe.frameStyle,
+                                                showDateStamp = recipe.showDateStamp,
+                                                aspectCrop = recipe.aspectCrop,
+                                                seed = recipe.seed
+                                            )
                                         )
                                     }
                                     .padding(10.dp),
@@ -482,15 +602,15 @@ fun DevelopScreen(
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 16.dp, vertical = 4.dp)
                     ) {
-                        LabSlider("Exposure", recipe.exposure, -1f..1f) { recipe = recipe.copy(exposure = it) }
-                        LabSlider("Contrast", recipe.contrast, -1f..1f) { recipe = recipe.copy(contrast = it) }
-                        LabSlider("Highlights", recipe.highlights, -1f..1f) { recipe = recipe.copy(highlights = it) }
-                        LabSlider("Shadows", recipe.shadows, -1f..1f) { recipe = recipe.copy(shadows = it) }
-                        LabSlider("Whites", recipe.whites, -1f..1f) { recipe = recipe.copy(whites = it) }
-                        LabSlider("Blacks", recipe.blacks, -1f..1f) { recipe = recipe.copy(blacks = it) }
-                        LabSlider("Fade", recipe.fade, 0f..1f) { recipe = recipe.copy(fade = it) }
-                        LabSlider("Temperature", recipe.temperature, -1f..1f) { recipe = recipe.copy(temperature = it) }
-                        LabSlider("Tint", recipe.tint, -1f..1f) { recipe = recipe.copy(tint = it) }
+                        LabSlider("Exposure", recipe.exposure, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(exposure = it)) }
+                        LabSlider("Contrast", recipe.contrast, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(contrast = it)) }
+                        LabSlider("Highlights", recipe.highlights, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(highlights = it)) }
+                        LabSlider("Shadows", recipe.shadows, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(shadows = it)) }
+                        LabSlider("Whites", recipe.whites, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(whites = it)) }
+                        LabSlider("Blacks", recipe.blacks, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(blacks = it)) }
+                        LabSlider("Fade", recipe.fade, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(fade = it)) }
+                        LabSlider("Temperature", recipe.temperature, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(temperature = it)) }
+                        LabSlider("Tint", recipe.tint, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(tint = it)) }
                     }
                 }
 
@@ -501,10 +621,10 @@ fun DevelopScreen(
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 16.dp, vertical = 4.dp)
                     ) {
-                        LabSlider("Saturation", recipe.saturation, -1f..1f) { recipe = recipe.copy(saturation = it) }
-                        LabSlider("Vibrance", recipe.vibrance, -1f..1f) { recipe = recipe.copy(vibrance = it) }
-                        LabSlider("Shadow Tone", recipe.shadowTint, -1f..1f) { recipe = recipe.copy(shadowTint = it) }
-                        LabSlider("Highlight Tone", recipe.highlightTint, -1f..1f) { recipe = recipe.copy(highlightTint = it) }
+                        LabSlider("Saturation", recipe.saturation, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(saturation = it)) }
+                        LabSlider("Vibrance", recipe.vibrance, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(vibrance = it)) }
+                        LabSlider("Shadow Tone", recipe.shadowTint, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(shadowTint = it)) }
+                        LabSlider("Highlight Tone", recipe.highlightTint, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(highlightTint = it)) }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -523,7 +643,7 @@ fun DevelopScreen(
                                         if (recipe.isMonochrome) FrameColors.Amber else FrameColors.SurfaceHigh,
                                         RoundedCornerShape(8.dp)
                                     )
-                                    .clickable { recipe = recipe.copy(isMonochrome = !recipe.isMonochrome) }
+                                    .clickable { applyRecipeDiscrete(recipe.copy(isMonochrome = !recipe.isMonochrome)) }
                                     .padding(horizontal = 14.dp, vertical = 5.dp)
                             )
                         }
@@ -537,12 +657,12 @@ fun DevelopScreen(
                             .verticalScroll(rememberScrollState())
                             .padding(horizontal = 16.dp, vertical = 4.dp)
                     ) {
-                        LabSlider("Halation (Red Bloom)", recipe.halation, 0f..1f) { recipe = recipe.copy(halation = it) }
-                        LabSlider("Film Grain", recipe.grain, 0f..1f) { recipe = recipe.copy(grain = it) }
-                        LabSlider("Glow", recipe.glow, 0f..1f) { recipe = recipe.copy(glow = it) }
-                        LabSlider("Light Leak", recipe.lightLeak, 0f..1f) { recipe = recipe.copy(lightLeak = it) }
-                        LabSlider("Vignette", recipe.vignette, 0f..1f) { recipe = recipe.copy(vignette = it) }
-                        LabSlider("Dust Specks", recipe.dust, 0f..1f) { recipe = recipe.copy(dust = it) }
+                        LabSlider("Halation (Red Bloom)", recipe.halation, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(halation = it)) }
+                        LabSlider("Film Grain", recipe.grain, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(grain = it)) }
+                        LabSlider("Glow", recipe.glow, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(glow = it)) }
+                        LabSlider("Light Leak", recipe.lightLeak, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(lightLeak = it)) }
+                        LabSlider("Vignette", recipe.vignette, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(vignette = it)) }
+                        LabSlider("Dust Specks", recipe.dust, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(dust = it)) }
                     }
                 }
 
@@ -564,7 +684,7 @@ fun DevelopScreen(
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(if (active) FrameColors.Amber else FrameColors.SurfaceHigh)
-                                        .clickable { recipe = recipe.copy(frameStyle = style) }
+                                        .clickable { applyRecipeDiscrete(recipe.copy(frameStyle = style)) }
                                         .padding(horizontal = 14.dp, vertical = 9.dp)
                                 )
                             }
@@ -584,7 +704,7 @@ fun DevelopScreen(
                                         if (recipe.showDateStamp) FrameColors.Amber else FrameColors.Border,
                                         RoundedCornerShape(8.dp)
                                     )
-                                    .clickable { recipe = recipe.copy(showDateStamp = !recipe.showDateStamp) }
+                                    .clickable { applyRecipeDiscrete(recipe.copy(showDateStamp = !recipe.showDateStamp)) }
                                     .padding(horizontal = 12.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
@@ -618,7 +738,7 @@ fun DevelopScreen(
                                                 RoundedCornerShape(6.dp)
                                             )
                                             .clickable {
-                                                recipe = recipe.copy(aspectCrop = if (active) null else mode)
+                                                applyRecipeDiscrete(recipe.copy(aspectCrop = if (active) null else mode))
                                             }
                                             .padding(horizontal = 8.dp, vertical = 6.dp)
                                     )
@@ -942,6 +1062,7 @@ private fun LabSlider(
     label: String,
     value: Float,
     range: ClosedFloatingPointRange<Float>,
+    onFinished: (() -> Unit)? = null,
     onChange: (Float) -> Unit
 ) {
     Row(
@@ -957,6 +1078,7 @@ private fun LabSlider(
         Slider(
             value = value,
             onValueChange = onChange,
+            onValueChangeFinished = onFinished,
             valueRange = range,
             colors = SliderDefaults.colors(
                 thumbColor = FrameColors.Amber,
