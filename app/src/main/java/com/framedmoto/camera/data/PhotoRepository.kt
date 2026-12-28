@@ -447,6 +447,44 @@ class PhotoRepository(private val context: Context) {
         record
     }
 
+    suspend fun updateBurstRanking(
+        record: CapturedPhotoRecord,
+        rankedFrames: List<BurstSavedFrame>
+    ): CapturedPhotoRecord = withContext(Dispatchers.IO) {
+        if (rankedFrames.isEmpty()) return@withContext record
+        val dir = File(capturesDir, record.id)
+        val best = rankedFrames.first()
+        val originalFile = File(dir, "original.jpg")
+        File(best.filePath).copyTo(originalFile, overwrite = true)
+        createThumbnail(originalFile, File(dir, "thumb.jpg"), maxEdge = 480)
+        val updatedSpecs = record.specs.copy(iso = best.iso, shutterLabel = best.shutterLabel)
+        val updated = record.copy(
+            specs = updatedSpecs,
+            burstFrames = rankedFrames
+        )
+        writeJsonFiles(dir, updated)
+        writeBurstFramesJson(dir, rankedFrames)
+        updated
+    }
+
+    suspend fun selectBurstFrame(
+        record: CapturedPhotoRecord,
+        chosenFrame: BurstSavedFrame
+    ): CapturedPhotoRecord = withContext(Dispatchers.IO) {
+        val dir = File(capturesDir, record.id)
+        val originalFile = File(dir, "original.jpg")
+        File(chosenFrame.filePath).copyTo(originalFile, overwrite = true)
+        val thumbFile = File(dir, "thumb.jpg")
+        createThumbnail(originalFile, thumbFile, maxEdge = 480)
+        val updatedSpecs = record.specs.copy(
+            iso = chosenFrame.iso,
+            shutterLabel = chosenFrame.shutterLabel
+        )
+        val updated = record.copy(specs = updatedSpecs)
+        writeJsonFiles(dir, updated)
+        updated
+    }
+
     private fun bakeExifRotationIfNeeded(file: File) {
         val rot = readExifRotation(file.absolutePath)
         if (rot == 0) return

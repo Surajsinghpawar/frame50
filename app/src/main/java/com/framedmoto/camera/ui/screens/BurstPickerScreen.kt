@@ -1,0 +1,317 @@
+package com.framedmoto.camera.ui.screens
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.framedmoto.camera.data.BurstSavedFrame
+import com.framedmoto.camera.data.CapturedPhotoRecord
+import com.framedmoto.camera.data.PhotoRepository
+import com.framedmoto.camera.ui.theme.FrameColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+@Composable
+fun BurstPickerScreen(
+    record: CapturedPhotoRecord,
+    repository: PhotoRepository,
+    onSelectFrame: (BurstSavedFrame) -> Unit,
+    onBack: () -> Unit
+) {
+    val frames = record.burstFrames
+    var selectedIdx by remember(record.id) { mutableIntStateOf(0) }
+    val activeFrame = frames.getOrNull(selectedIdx) ?: frames.firstOrNull()
+
+    var previewBmp by remember(activeFrame?.filePath) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(activeFrame?.filePath) {
+        val path = activeFrame?.filePath ?: return@LaunchedEffect
+        previewBmp = withContext(Dispatchers.IO) {
+            repository.loadScaledBitmap(path, maxEdge = 1280)
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(FrameColors.Bg)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        // Header
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack) {
+                Icon(
+                    Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back",
+                    tint = FrameColors.Cream
+                )
+            }
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "BEST FRAME PICKER",
+                    color = FrameColors.Cream,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.2.sp
+                )
+                Text(
+                    "Top ${frames.size} full-size · Ranked by sharpness, blur & faces",
+                    color = FrameColors.Amber,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+
+        // Large Selected Frame Preview
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color.Black),
+            contentAlignment = Alignment.Center
+        ) {
+            val bmp = previewBmp
+            if (bmp != null) {
+                Image(
+                    bitmap = bmp.asImageBitmap(),
+                    contentDescription = "Candidate frame ${selectedIdx + 1}",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            } else {
+                CircularProgressIndicator(color = FrameColors.Amber)
+            }
+
+            if (activeFrame != null) {
+                val isBest = selectedIdx == 0
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                        .background(
+                            if (isBest) FrameColors.Mint else FrameColors.OverlayDark,
+                            RoundedCornerShape(8.dp)
+                        )
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (isBest) {
+                        Icon(
+                            Icons.Rounded.AutoAwesome,
+                            contentDescription = null,
+                            tint = FrameColors.Bg,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(
+                        if (isBest) "BEST FRAME · ${activeFrame.score.totalScore.toInt()}"
+                        else "#${selectedIdx + 1} · SCORE ${activeFrame.score.totalScore.toInt()}",
+                        color = if (isBest) FrameColors.Bg else FrameColors.Cream,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+
+                Text(
+                    "${activeFrame.shutterLabel} · ISO ${activeFrame.iso}",
+                    color = FrameColors.Cream,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .background(FrameColors.OverlayDark, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        // Score Breakdown Panel
+        if (activeFrame != null) {
+            val s = activeFrame.score
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+                    .background(FrameColors.Surface, RoundedCornerShape(12.dp))
+                    .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
+                    .padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    MetricChip("Sharp", "${(s.sharpnessScore * 100).toInt()}%", s.sharpnessScore)
+                    MetricChip("Expose", "${(s.exposureScore * 100).toInt()}%", s.exposureScore)
+                    MetricChip("Stable", "${(s.motionStabilityScore * 100).toInt()}%", s.motionStabilityScore)
+                    if (s.faceCount > 0 && s.eyesOpenScore != null) {
+                        MetricChip("Eyes", "${(s.eyesOpenScore * 100).toInt()}%", s.eyesOpenScore)
+                    } else {
+                        MetricChip("Faces", "0", 0.5f, muted = true)
+                    }
+                    if (s.faceCount > 0 && s.smileScore != null) {
+                        MetricChip("Smile", "${(s.smileScore * 100).toInt()}%", s.smileScore)
+                    }
+                }
+            }
+        }
+
+        // Top-5 Filmstrip Picker
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            itemsIndexed(frames) { idx, frame ->
+                val selected = idx == selectedIdx
+                val thumb = remember(frame.thumbPath) {
+                    runCatching { BitmapFactory.decodeFile(frame.thumbPath)?.asImageBitmap() }.getOrNull()
+                }
+                Box(
+                    modifier = Modifier
+                        .width(74.dp)
+                        .aspectRatio(0.8f)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(FrameColors.Surface)
+                        .border(
+                            width = if (selected) 2.5.dp else 1.dp,
+                            color = when {
+                                selected && idx == 0 -> FrameColors.Mint
+                                selected -> FrameColors.Amber
+                                else -> FrameColors.Border
+                            },
+                            shape = RoundedCornerShape(10.dp)
+                        )
+                        .clickable { selectedIdx = idx }
+                ) {
+                    if (thumb != null) {
+                        Image(
+                            bitmap = thumb,
+                            contentDescription = "Frame ${idx + 1}",
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                    Text(
+                        if (idx == 0) "★ ${frame.score.totalScore.toInt()}" else "${frame.score.totalScore.toInt()}",
+                        color = if (idx == 0) FrameColors.Bg else FrameColors.Cream,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .background(if (idx == 0) FrameColors.Mint else FrameColors.OverlayDark)
+                            .padding(vertical = 2.dp, horizontal = 4.dp)
+                    )
+                }
+            }
+        }
+
+        // Confirm CTA
+        Button(
+            onClick = { activeFrame?.let(onSelectFrame) },
+            enabled = activeFrame != null,
+            colors = ButtonDefaults.buttonColors(
+                containerColor = if (selectedIdx == 0) FrameColors.Mint else FrameColors.Amber,
+                contentColor = FrameColors.Bg
+            ),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp)
+                .height(48.dp)
+        ) {
+            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+            Spacer(Modifier.width(8.dp))
+            Text(
+                if (selectedIdx == 0) "USE BEST FRAME → FILM LAB" else "USE FRAME #${selectedIdx + 1} → FILM LAB",
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.8.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun MetricChip(label: String, value: String, score: Float, muted: Boolean = false) {
+    val valueColor = when {
+        muted -> FrameColors.Muted
+        score >= 0.72f -> FrameColors.Mint
+        score >= 0.45f -> FrameColors.Amber
+        else -> FrameColors.Danger
+    }
+    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(
+            value,
+            color = valueColor,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace
+        )
+        Text(
+            label.uppercase(),
+            color = FrameColors.Muted,
+            fontSize = 9.sp,
+            fontFamily = FontFamily.Monospace
+        )
+    }
+}

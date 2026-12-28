@@ -41,6 +41,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.framedmoto.camera.ui.AppScreen
 import com.framedmoto.camera.ui.CameraViewModel
+import com.framedmoto.camera.ui.screens.BurstPickerScreen
 import com.framedmoto.camera.ui.screens.CameraScreen
 import com.framedmoto.camera.ui.screens.DevelopScreen
 import com.framedmoto.camera.ui.screens.InspectorScreen
@@ -149,6 +150,20 @@ private fun Frame50App(viewModel: CameraViewModel) {
             }
         }
 
+        AppScreen.BURST_PICKER -> {
+            val rec = state.activeRecord
+            if (rec != null && rec.burstFrames.isNotEmpty()) {
+                BurstPickerScreen(
+                    record = rec,
+                    repository = viewModel.photoRepository,
+                    onSelectFrame = { frame -> viewModel.selectBurstFrame(frame) },
+                    onBack = { viewModel.navigateTo(AppScreen.CAMERA) }
+                )
+            } else {
+                LaunchedEffect(Unit) { viewModel.navigateTo(AppScreen.CAMERA) }
+            }
+        }
+
         AppScreen.DEVELOP -> {
             val rec = state.activeRecord
             if (rec != null) {
@@ -157,6 +172,7 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     repository = viewModel.photoRepository,
                     onSaveRecipe = { recipe -> viewModel.saveRecipe(rec, recipe) },
                     onExport = { recipe, done -> viewModel.exportPhoto(rec, recipe, done) },
+                    onOpenBurstPicker = viewModel::openBurstPicker,
                     onDelete = { viewModel.deletePhoto(rec) },
                     onBack = { viewModel.navigateTo(AppScreen.CAMERA) }
                 )

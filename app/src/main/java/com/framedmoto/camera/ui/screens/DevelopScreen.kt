@@ -87,6 +87,7 @@ fun DevelopScreen(
     repository: PhotoRepository,
     onSaveRecipe: (EditRecipe) -> Unit,
     onExport: (EditRecipe, (Boolean) -> Unit) -> Unit,
+    onOpenBurstPicker: () -> Unit = {},
     onDelete: () -> Unit,
     onBack: () -> Unit
 ) {
@@ -98,12 +99,13 @@ fun DevelopScreen(
     var showOriginal by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
 
-    var sourceBitmap by remember(record.id) { mutableStateOf<Bitmap?>(null) }
-    var previewBitmap by remember(record.id) { mutableStateOf<Bitmap?>(null) }
+    val originalVersion = java.io.File(record.originalPath).lastModified()
+    var sourceBitmap by remember(record.id, originalVersion) { mutableStateOf<Bitmap?>(null) }
+    var previewBitmap by remember(record.id, originalVersion) { mutableStateOf<Bitmap?>(null) }
     var isRendering by remember { mutableStateOf(false) }
 
-    // Load original photo once per record
-    LaunchedEffect(record.id) {
+    // Load original photo once per record / chosen burst frame
+    LaunchedEffect(record.id, originalVersion) {
         sourceBitmap = withContext(Dispatchers.IO) {
             repository.loadScaledBitmap(record.originalPath, maxEdge = 1120)
         }
@@ -152,6 +154,20 @@ fun DevelopScreen(
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1
+                )
+            }
+            if (record.burstFrames.size > 1) {
+                Text(
+                    "TOP ${record.burstFrames.size}",
+                    color = FrameColors.Bg,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(FrameColors.Amber)
+                        .clickable(onClick = onOpenBurstPicker)
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
                 )
             }
             IconButton(onClick = { onSaveRecipe(recipe) }) {

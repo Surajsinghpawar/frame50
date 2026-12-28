@@ -12,11 +12,14 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.3.0-burst"
+        versionCode = 5
+        versionName = "1.4.0-bestframe"
 
         vectorDrawables {
             useSupportLibrary = true
+        }
+        ndk {
+            abiFilters += "arm64-v8a"
         }
     }
 
@@ -70,4 +73,5 @@ dependencies {
 
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
+    implementation("com.google.mlkit:face-detection:16.1.7")
 }

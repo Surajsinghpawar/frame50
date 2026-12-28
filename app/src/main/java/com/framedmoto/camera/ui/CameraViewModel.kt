@@ -44,6 +44,7 @@ import java.lang.ref.WeakReference
 
 enum class AppScreen {
     CAMERA,
+    BURST_PICKER,
     DEVELOP,
     LIBRARY,
     INSPECTOR,
@@ -527,18 +528,37 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             showDateStamp = _state.value.settings.defaultDateStamp,
                             seed = (System.currentTimeMillis() and 0xFFFF).toInt()
                         )
-                        val record = photoRepository.saveBurstCapture(burstResult, defaultRecipe)
-                        val bestScore = burstResult.topCandidates.firstOrNull()?.score?.totalScore?.toInt() ?: 0
+                        val savedRecord = photoRepository.saveBurstCapture(burstResult, defaultRecipe)
+                        // Step 2: Re-rank top 5 with Laplacian, directional motion blur & ML Kit face detection
+                        val rankedFrames = com.framedmoto.camera.vision.BestFrameScorer.rankTopFrames(
+                            savedRecord.burstFrames
+                        ) { done, total ->
+                            _state.update {
+                                it.copy(
+                                    burstProgress = com.framedmoto.camera.data.BurstProgress(
+                                        captured = done,
+                                        total = total,
+                                        keptTopCount = total,
+                                        statusText = "Scoring faces & sharpness $done/$total…"
+                                    )
+                                )
+                            }
+                        }
+                        val record = photoRepository.updateBurstRanking(savedRecord, rankedFrames)
+                        val best = rankedFrames.firstOrNull()
+                        val bestScore = best?.score?.totalScore?.toInt() ?: 0
+                        val faceNote = if ((best?.score?.faceCount ?: 0) > 0) " · ${best?.score?.faceCount} face(s)" else ""
                         _state.update {
                             it.copy(
                                 isCapturing = false,
                                 burstProgress = null,
                                 activeRecord = record,
-                                screen = if (it.settings.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
+                                screen = if (rankedFrames.size > 1) AppScreen.BURST_PICKER
+                                else if (it.settings.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
                             )
                         }
                         refreshLibrary()
-                        showBanner("Burst ${burstResult.totalCaptured}/${burstResult.totalRequested} · Kept top ${burstResult.topCandidates.size} · Best $bestScore")
+                        showBanner("Burst ${burstResult.totalCaptured}/${burstResult.totalRequested} · Best $bestScore$faceNote")
                     }.onFailure { err ->
                         _state.update { it.copy(isCapturing = false, burstProgress = null) }
                         showBanner("Burst failed: ${err.message}")
@@ -546,6 +566,26 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
         )
+    }
+
+    fun selectBurstFrame(frame: com.framedmoto.camera.data.BurstSavedFrame) {
+        val rec = _state.value.activeRecord ?: return
+        viewModelScope.launch {
+            val updated = photoRepository.selectBurstFrame(rec, frame)
+            _state.update {
+                it.copy(
+                    activeRecord = updated,
+                    screen = AppScreen.DEVELOP
+                )
+            }
+            refreshLibrary()
+        }
+    }
+
+    fun openBurstPicker() {
+        if ((_state.value.activeRecord?.burstFrames?.size ?: 0) > 1) {
+            _state.update { it.copy(screen = AppScreen.BURST_PICKER) }
+        }
     }
 
     fun openInDevelop(record: CapturedPhotoRecord) {
