@@ -63,11 +63,15 @@ fun BurstPickerScreen(
     record: CapturedPhotoRecord,
     repository: PhotoRepository,
     onSelectFrame: (BurstSavedFrame) -> Unit,
+    onMergeTopFrames: ((String, Float) -> Unit, (Boolean, String?) -> Unit) -> Unit = { _, done -> done(false, null) },
     onBack: () -> Unit
 ) {
     val frames = record.burstFrames
     var selectedIdx by remember(record.id) { mutableIntStateOf(0) }
     val activeFrame = frames.getOrNull(selectedIdx) ?: frames.firstOrNull()
+    var isMerging by remember { mutableStateOf(false) }
+    var mergeLabel by remember { mutableStateOf("") }
+    var mergeProgress by remember { mutableStateOf(0f) }
 
     var previewBmp by remember(activeFrame?.filePath) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(activeFrame?.filePath) {
@@ -181,6 +185,26 @@ fun BurstPickerScreen(
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 )
             }
+
+            if (isMerging) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .background(FrameColors.OverlayDark, RoundedCornerShape(14.dp))
+                        .border(1.dp, FrameColors.Amber, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 20.dp, vertical = 14.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(mergeLabel, color = FrameColors.Cream, fontSize = 12.sp, fontFamily = FontFamily.Monospace)
+                    Spacer(Modifier.height(8.dp))
+                    androidx.compose.material3.LinearProgressIndicator(
+                        progress = { mergeProgress },
+                        color = FrameColors.Amber,
+                        trackColor = FrameColors.SurfaceHigh,
+                        modifier = Modifier.width(180.dp).height(5.dp).clip(RoundedCornerShape(3.dp))
+                    )
+                }
+            }
         }
 
         // Score Breakdown Panel
@@ -266,27 +290,67 @@ fun BurstPickerScreen(
             }
         }
 
-        // Confirm CTA
-        Button(
-            onClick = { activeFrame?.let(onSelectFrame) },
-            enabled = activeFrame != null,
-            colors = ButtonDefaults.buttonColors(
-                containerColor = if (selectedIdx == 0) FrameColors.Mint else FrameColors.Amber,
-                contentColor = FrameColors.Bg
-            ),
-            shape = RoundedCornerShape(12.dp),
+        // Confirm + Merge HDR Actions
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp)
-                .height(48.dp)
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.width(8.dp))
-            Text(
-                if (selectedIdx == 0) "USE BEST FRAME → FILM LAB" else "USE FRAME #${selectedIdx + 1} → FILM LAB",
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.8.sp
-            )
+            if (frames.size >= 2) {
+                Button(
+                    onClick = {
+                        isMerging = true
+                        mergeLabel = "Aligning frames…"
+                        mergeProgress = 0.05f
+                        onMergeTopFrames(
+                            { label, frac ->
+                                mergeLabel = label
+                                mergeProgress = frac
+                            },
+                            { _, _ -> isMerging = false }
+                        )
+                    },
+                    enabled = !isMerging,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = FrameColors.SurfaceHigh,
+                        contentColor = FrameColors.Amber
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(48.dp)
+                        .border(1.dp, FrameColors.Amber.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                ) {
+                    Text(
+                        "MERGE HDR",
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.6.sp
+                    )
+                }
+            }
+            Button(
+                onClick = { activeFrame?.let(onSelectFrame) },
+                enabled = activeFrame != null && !isMerging,
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = if (selectedIdx == 0) FrameColors.Mint else FrameColors.Amber,
+                    contentColor = FrameColors.Bg
+                ),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1.4f)
+                    .height(48.dp)
+            ) {
+                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    if (selectedIdx == 0) "USE BEST" else "USE #${selectedIdx + 1}",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp
+                )
+            }
         }
     }
 }

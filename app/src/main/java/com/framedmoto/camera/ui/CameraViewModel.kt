@@ -588,6 +588,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun onDerivedRecordCreated(newRecord: CapturedPhotoRecord, toastLabel: String) {
+        _state.update { it.copy(activeRecord = newRecord, screen = AppScreen.DEVELOP) }
+        refreshLibrary()
+        showBanner(toastLabel)
+    }
+
+    fun mergeTopBurstFrames(
+        record: CapturedPhotoRecord,
+        onProgress: (String, Float) -> Unit,
+        onComplete: (Boolean, String?) -> Unit
+    ) {
+        val paths = record.burstFrames.map { it.filePath }
+        if (paths.size < 2) {
+            onComplete(false, "Need at least 2 burst frames to merge")
+            return
+        }
+        viewModelScope.launch {
+            val merged = com.framedmoto.camera.editor.OpenCvMergeEngine.alignAndMergeFrames(
+                framePaths = paths,
+                maxEdge = 2200,
+                onProgress = onProgress
+            )
+            if (merged == null) {
+                onComplete(false, "OpenCV align/merge failed")
+                return@launch
+            }
+            val newRec = try {
+                photoRepository.saveDerivedEditAsNewRecord(record, merged, "HDR")
+            } finally {
+                merged.recycle()
+            }
+            _state.update { it.copy(activeRecord = newRec, screen = AppScreen.DEVELOP) }
+            refreshLibrary()
+            onComplete(true, "Saved merged HDR+Denoise as new file")
+        }
+    }
+
     fun openInDevelop(record: CapturedPhotoRecord) {
         _state.update { it.copy(activeRecord = record, screen = AppScreen.DEVELOP) }
     }

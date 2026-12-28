@@ -485,6 +485,49 @@ class PhotoRepository(private val context: Context) {
         updated
     }
 
+    /**
+     * Always preserves the original capture untouched by saving every computational edit
+     * (Merge HDR/Denoise, Auto+Sharpen, Portrait Blur, LiteRT AI Enhance) as a new record/file.
+     */
+    suspend fun saveDerivedEditAsNewRecord(
+        sourceRecord: CapturedPhotoRecord,
+        editedBitmap: Bitmap,
+        tagLabel: String,
+        keepRecipe: Boolean = false
+    ): CapturedPhotoRecord = withContext(Dispatchers.IO) {
+        val id = "f50_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val dir = File(capturesDir, id).apply { mkdirs() }
+        val originalFile = File(dir, "original.jpg")
+        FileOutputStream(originalFile).use { out ->
+            editedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        }
+        val thumbFile = File(dir, "thumb.jpg")
+        createThumbnail(originalFile, thumbFile, maxEdge = 480)
+
+        val cleanBaseName = sourceRecord.specs.lensName.substringBefore(" · ")
+        val updatedSpecs = sourceRecord.specs.copy(
+            lensName = "$cleanBaseName · $tagLabel",
+            captureTimeMillis = System.currentTimeMillis(),
+            isRawCaptured = false
+        )
+        val recipe = if (keepRecipe) sourceRecord.recipe else EditRecipe(
+            aspectCrop = sourceRecord.recipe.aspectCrop,
+            seed = sourceRecord.recipe.seed
+        )
+        val newRecord = CapturedPhotoRecord(
+            id = id,
+            originalPath = originalFile.absolutePath,
+            rawDngPath = null,
+            thumbPath = thumbFile.absolutePath,
+            recipe = recipe,
+            specs = updatedSpecs,
+            createdAt = System.currentTimeMillis(),
+            burstFrames = emptyList()
+        )
+        writeJsonFiles(dir, newRecord)
+        newRecord
+    }
+
     private fun bakeExifRotationIfNeeded(file: File) {
         val rot = readExifRotation(file.absolutePath)
         if (rot == 0) return

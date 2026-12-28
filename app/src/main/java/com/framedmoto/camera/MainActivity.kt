@@ -157,6 +157,7 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     record = rec,
                     repository = viewModel.photoRepository,
                     onSelectFrame = { frame -> viewModel.selectBurstFrame(frame) },
+                    onMergeTopFrames = { onProg, onDone -> viewModel.mergeTopBurstFrames(rec, onProg, onDone) },
                     onBack = { viewModel.navigateTo(AppScreen.CAMERA) }
                 )
             } else {
@@ -173,6 +174,8 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     onSaveRecipe = { recipe -> viewModel.saveRecipe(rec, recipe) },
                     onExport = { recipe, done -> viewModel.exportPhoto(rec, recipe, done) },
                     onOpenBurstPicker = viewModel::openBurstPicker,
+                    onMergeTopFrames = { onProg, onDone -> viewModel.mergeTopBurstFrames(rec, onProg, onDone) },
+                    onDerivedRecordCreated = { newRec, msg -> viewModel.onDerivedRecordCreated(newRec, msg) },
                     onDelete = { viewModel.deletePhoto(rec) },
                     onBack = { viewModel.navigateTo(AppScreen.CAMERA) }
                 )

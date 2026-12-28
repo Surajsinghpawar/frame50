@@ -12,8 +12,8 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 5
-        versionName = "1.4.0-bestframe"
+        versionCode = 6
+        versionName = "1.5.0-ondevice"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -47,9 +47,16 @@ android {
         buildConfig = true
     }
 
+    androidResources {
+        noCompress += "tflite"
+    }
+
     packaging {
         resources {
             excludes += "/META-INF/{AL2.0,LGPL2.1}"
+        }
+        jniLibs {
+            useLegacyPackaging = true
         }
     }
 }
@@ -74,4 +81,7 @@ dependencies {
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.google.mlkit:face-detection:16.1.7")
+    implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    implementation("org.opencv:opencv:4.13.0")
+    implementation("com.google.ai.edge.litert:litert:2.0.3")
 }
