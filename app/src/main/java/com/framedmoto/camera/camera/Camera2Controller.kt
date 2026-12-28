@@ -3,7 +3,9 @@ package com.framedmoto.camera.camera
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.graphics.Rect
+import android.graphics.RectF
 import android.graphics.SurfaceTexture
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
@@ -17,6 +19,8 @@ import android.hardware.camera2.TotalCaptureResult
 import android.hardware.camera2.params.MeteringRectangle
 import android.hardware.camera2.params.OutputConfiguration
 import android.hardware.camera2.params.SessionConfiguration
+import android.media.ExifInterface
+import android.media.Image
 import android.media.ImageReader
 import android.os.Build
 import android.os.Handler
@@ -24,6 +28,7 @@ import android.os.HandlerThread
 import android.util.Log
 import android.util.Size
 import android.view.Surface
+import android.view.TextureView
 import com.framedmoto.camera.data.CameraCapabilityInfo
 import com.framedmoto.camera.data.Edge50UltraProfile
 import com.framedmoto.camera.data.FlashMode
@@ -35,6 +40,7 @@ import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.math.abs
+import kotlin.math.max
 
 class Camera2Controller(private val context: Context) {
 
@@ -55,6 +61,9 @@ class Camera2Controller(private val context: Context) {
     private var activeLens: ResolvedLens? = null
     private var activeCharacteristics: CameraCharacteristics? = null
     private var previewRequestBuilder: CaptureRequest.Builder? = null
+
+    var previewBufferSize: Size = Size(1440, 1080)
+        private set
 
     var resolvedLenses: List<ResolvedLens> = emptyList()
         private set
@@ -77,16 +86,19 @@ class Camera2Controller(private val context: Context) {
     @Volatile var lastObservedShutterNs: Long = 1_000_000_000L / 125L
         private set
 
-    // Pending capture callback state
+    // Pending capture callback state (holds raw Image until CaptureResult arrives to prevent race drops)
     private var pendingCaptureCallback: ((Result<CapturedFrame>) -> Unit)? = null
     private var pendingJpegBytes: ByteArray? = null
     private var pendingRawBytes: ByteArray? = null
+    private var pendingRawImage: Image? = null
     private var pendingExpectRaw: Boolean = false
     private var pendingCaptureResult: TotalCaptureResult? = null
     private var pendingLens: ResolvedLens? = null
     private var pendingOrientationDeg: Int = 90
+    private var pendingCaptureZoom: Float = 1.0f
 
     var onLensChanged: ((ResolvedLens) -> Unit)? = null
+    var onZoomChanged: ((Float) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
 
     data class CapturedFrame(
@@ -178,9 +190,9 @@ class Camera2Controller(private val context: Context) {
                 supportsRaw = hasRaw && maxRaw != null,
                 supportsManualSensor = hasManual,
                 supportsOis = hasOis,
-                isoMin = isoRange?.lower ?: 50,
-                isoMax = isoRange?.upper ?: 3200,
-                exposureMinNs = expRange?.lower ?: (1_000_000_000L / 6000L),
+                isoMin = isoRange?.lower ?: 100,
+                isoMax = isoRange?.upper ?: 25500,
+                exposureMinNs = expRange?.lower ?: (1_000_000_000L / 15000L),
                 exposureMaxNs = expRange?.upper ?: (1_000_000_000L / 4L),
                 evMin = aeCompRange?.lower ?: -6,
                 evMax = aeCompRange?.upper ?: 6,
@@ -192,11 +204,14 @@ class Camera2Controller(private val context: Context) {
                 maxRawHeight = maxRaw?.height ?: 0,
                 physicalFocalMm = firstFocal,
                 aperture = firstAperture,
+                minZoomRatio = zMin,
+                maxZoomRatio = zMax,
                 hardwareLevel = hwLevel
             )
 
             var mappedLabel = "Unmapped"
             val notes = StringBuilder()
+            val subCamReports = mutableListOf<CameraCapabilityInfo>()
 
             if (facingInt == CameraCharacteristics.LENS_FACING_FRONT) {
                 if (frontLens == null) {
@@ -212,19 +227,28 @@ class Camera2Controller(private val context: Context) {
                     if (physicalIds.isNotEmpty()) {
                         notes.append(" (${physicalIds.joinToString(",")})")
                     }
-                    // Also inspect physical sub-cameras behind this logical ID
+                    // Also inspect physical sub-cameras behind this logical ID (e.g. [2, 3, 5] on ctwo)
                     for (pid in physicalIds) {
                         val pChars = runCatching { cameraManager.getCameraCharacteristics(pid) }.getOrNull() ?: continue
                         val pFocals = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.toList().orEmpty()
+                        val pApertures = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.toList().orEmpty()
                         val pSensor = pChars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
                         val pFocal = pFocals.firstOrNull() ?: continue
+                        val pAperture = pApertures.firstOrNull() ?: firstAperture
                         val pFov = pSensor?.let { Edge50UltraProfile.horizontalFovDegrees(it.width, pFocal) }
                         val kind = Edge50UltraProfile.classifyRearLensByFocal(pFocal, pFov)
                         val pCaps = pChars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES) ?: IntArray(0)
                         val pRaw = pCaps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_RAW)
+                        val pManual = pCaps.contains(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR)
+                        val pOis = (pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION) ?: IntArray(0))
+                            .contains(CameraCharacteristics.LENS_OPTICAL_STABILIZATION_MODE_ON)
+                        val pIso = pChars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+                        val pExp = pChars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+                        val pActive = pChars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+                        val pMinFocus = pChars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
                         val pMap = pChars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                        val pMaxRaw = if (pRaw) pMap?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width * it.height } else null
-                        val pMaxJpeg = pMap?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width * it.height } ?: maxJpeg
+                        val pMaxRaw = if (pRaw) pMap?.getOutputSizes(ImageFormat.RAW_SENSOR)?.maxByOrNull { it.width.toLong() * it.height.toLong() } else null
+                        val pMaxJpeg = pMap?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height.toLong() } ?: maxJpeg
                         val pZoom = when (kind) {
                             LensKind.ULTRAWIDE -> zMin.coerceAtMost(0.55f).coerceAtLeast(0.5f)
                             LensKind.WIDE -> 1.0f
@@ -237,16 +261,54 @@ class Camera2Controller(private val context: Context) {
                                 cameraId = id,
                                 physicalCameraId = pid,
                                 zoomRatio = pZoom,
-                                isVirtualZoomFallback = true, // Smooth zoom-ratio switch works reliably across Moto HAL
+                                isVirtualZoomFallback = true,
                                 supportsRaw = hasRaw || (pRaw && pMaxRaw != null),
+                                minFocusDistance = if (pMinFocus > 0f) pMinFocus else minFocusDist,
                                 maxJpegWidth = pMaxJpeg.width,
                                 maxJpegHeight = pMaxJpeg.height,
                                 maxRawWidth = pMaxRaw?.width ?: (maxRaw?.width ?: 0),
                                 maxRawHeight = pMaxRaw?.height ?: (maxRaw?.height ?: 0),
                                 physicalFocalMm = pFocal,
-                                aperture = pChars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_APERTURES)?.firstOrNull() ?: firstAperture
+                                aperture = pAperture,
+                                minZoomRatio = zMin,
+                                maxZoomRatio = zMax
                             )
                         }
+                        subCamReports.add(
+                            CameraCapabilityInfo(
+                                cameraId = pid,
+                                facing = "REAR SUB",
+                                hardwareLevel = hardwareLevelLabel(pChars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)),
+                                isLogicalMultiCam = false,
+                                physicalIds = emptyList(),
+                                focalLengthsMm = pFocals,
+                                apertures = pApertures,
+                                zoomRange = "via ID $id @ ${String.format(Locale.US, "%.2f×", pZoom)}",
+                                hasRawDng = pRaw && pMaxRaw != null,
+                                hasManualSensor = pManual,
+                                hasOis = pOis,
+                                isoRange = pIso?.let { "${it.lower} – ${it.upper}" } ?: "Inherit ID $id",
+                                shutterRange = pExp?.let {
+                                    "${Edge50UltraProfile.formatShutter(it.lower)} – ${Edge50UltraProfile.formatShutter(it.upper)}"
+                                } ?: "Inherit ID $id",
+                                evRange = aeCompRange?.let {
+                                    String.format(Locale.US, "%+.1f to %+.1f EV", it.lower * aeCompStep, it.upper * aeCompStep)
+                                } ?: "N/A",
+                                maxJpegSize = "${pMaxJpeg.width}×${pMaxJpeg.height}",
+                                maxRawSize = pMaxRaw?.let { "${it.width}×${it.height}" } ?: "Not exposed",
+                                activeArraySize = pActive?.let { "${it.width()}×${it.height()}" } ?: "Unknown",
+                                mappedLensLabel = "${kind.focalEqMm}mm ${kind.zoomLabel} (${kind.sensorName})",
+                                notes = buildString {
+                                    pFov?.let { append("hFOV ${String.format(Locale.US, "%.0f°", it)}") }
+                                    if (pMinFocus > 0f) {
+                                        if (isNotEmpty()) append(" · ")
+                                        append("Min focus ${String.format(Locale.US, "%.1fcm", 100f / pMinFocus)}")
+                                    }
+                                },
+                                isPhysicalSubCam = true,
+                                parentLogicalId = id
+                            )
+                        )
                     }
                     if (!discoveredRear.containsKey(LensKind.WIDE)) {
                         discoveredRear[LensKind.WIDE] = resolvedBase.copy(kind = LensKind.WIDE, zoomRatio = 1.0f)
@@ -293,6 +355,7 @@ class Camera2Controller(private val context: Context) {
                     notes = notes.toString()
                 )
             )
+            reportList.addAll(subCamReports)
         }
 
         // Guarantee 0.5x / 1x / 3x buttons exist via logical zoom ratio fallback if Moto HAL hides individual IDs
@@ -373,11 +436,12 @@ class Camera2Controller(private val context: Context) {
             previewWidth,
             previewHeight
         )
+        previewBufferSize = previewSize
         surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
         previewSurface = Surface(surfaceTexture)
 
         val jpegSizes = map?.getOutputSizes(ImageFormat.JPEG)?.toList().orEmpty()
-        val targetJpeg = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() } ?: Size(4080, 3072)
+        val targetJpeg = jpegSizes.maxByOrNull { it.width.toLong() * it.height.toLong() } ?: Size(4096, 3072)
         jpegReader?.close()
         jpegReader = ImageReader.newInstance(targetJpeg.width, targetJpeg.height, ImageFormat.JPEG, 2).apply {
             setOnImageAvailableListener({ reader ->
@@ -403,26 +467,10 @@ class Camera2Controller(private val context: Context) {
                 rawReader = ImageReader.newInstance(targetRaw.width, targetRaw.height, ImageFormat.RAW_SENSOR, 2).apply {
                     setOnImageAvailableListener({ reader ->
                         val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                        try {
-                            val res = pendingCaptureResult
-                            val ch = activeCharacteristics
-                            if (res != null && ch != null) {
-                                val out = ByteArrayOutputStream()
-                                DngCreator(ch, res).use { creator ->
-                                    creator.writeImage(out, img)
-                                }
-                                pendingRawBytes = out.toByteArray()
-                            } else {
-                                pendingRawBytes = ByteArray(0)
-                            }
-                            maybeFinalizeCapture()
-                        } catch (t: Throwable) {
-                            Log.w(tag, "DNG write failed", t)
-                            pendingRawBytes = ByteArray(0)
-                            maybeFinalizeCapture()
-                        } finally {
-                            img.close()
-                        }
+                        pendingRawImage?.close()
+                        pendingRawImage = img
+                        maybeWritePendingDng()
+                        maybeFinalizeCapture()
                     }, bgHandler)
                 }
             }
@@ -517,10 +565,34 @@ class Camera2Controller(private val context: Context) {
     fun setZoom(zoom: Float) {
         val chars = activeCharacteristics
         val range = chars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
-        val minZ = range?.lower ?: 1.0f
-        val maxZ = range?.upper ?: 10.0f
+        val minZ = range?.lower ?: 0.5f
+        val maxZ = range?.upper ?: 20.0f
         digitalZoomRatio = zoom.coerceIn(minZ, maxZ)
         applyRepeatingRequest()
+        onZoomChanged?.invoke(digitalZoomRatio)
+    }
+
+    /**
+     * Applies a center-crop matrix onto TextureView so 4:3 sensor frames never stretch
+     * inside 4:5, 1:1, or 9:16 viewfinder aspect ratios on Edge 50 Ultra's 1.5K pOLED.
+     */
+    fun applyCenterCropTransform(textureView: TextureView) {
+        val viewW = textureView.width.toFloat()
+        val viewH = textureView.height.toFloat()
+        if (viewW <= 0f || viewH <= 0f) return
+
+        // Camera2 preview buffers on portrait phones arrive landscape (width > height)
+        val bufW = previewBufferSize.height.toFloat()
+        val bufH = previewBufferSize.width.toFloat()
+        if (bufW <= 0f || bufH <= 0f) return
+
+        val scale = max(viewW / bufW, viewH / bufH)
+        val sx = (bufW * scale) / viewW
+        val sy = (bufH * scale) / viewH
+        val matrix = Matrix().apply {
+            setScale(sx, sy, viewW * 0.5f, viewH * 0.5f)
+        }
+        textureView.setTransform(matrix)
     }
 
     fun triggerTapToFocus(normX: Float, normY: Float) {
@@ -564,12 +636,15 @@ class Camera2Controller(private val context: Context) {
         }
 
         val useRaw = rawEnabled && rawReader != null && lens.supportsRaw
+        pendingRawImage?.close()
+        pendingRawImage = null
         pendingCaptureCallback = onComplete
         pendingJpegBytes = null
         pendingRawBytes = null
         pendingCaptureResult = null
         pendingExpectRaw = useRaw
         pendingLens = lens
+        pendingCaptureZoom = digitalZoomRatio
         pendingOrientationDeg = computeJpegOrientation(lens, deviceRotationDeg)
 
         try {
@@ -591,12 +666,39 @@ class Camera2Controller(private val context: Context) {
                     pendingCaptureResult = result
                     result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastObservedIso = it }
                     result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastObservedShutterNs = it }
+                    maybeWritePendingDng()
                     maybeFinalizeCapture()
                 }
             }, bgHandler)
         } catch (t: Throwable) {
             pendingCaptureCallback = null
             onComplete(Result.failure(t))
+        }
+    }
+
+    private fun maybeWritePendingDng() {
+        val img = pendingRawImage ?: return
+        val res = pendingCaptureResult ?: return
+        val ch = activeCharacteristics ?: return
+        pendingRawImage = null
+        try {
+            val out = ByteArrayOutputStream()
+            val exifOrient = when (pendingOrientationDeg) {
+                90 -> ExifInterface.ORIENTATION_ROTATE_90
+                180 -> ExifInterface.ORIENTATION_ROTATE_180
+                270 -> ExifInterface.ORIENTATION_ROTATE_270
+                else -> ExifInterface.ORIENTATION_NORMAL
+            }
+            DngCreator(ch, res).use { creator ->
+                creator.setOrientation(exifOrient)
+                creator.writeImage(out, img)
+            }
+            pendingRawBytes = out.toByteArray()
+        } catch (t: Throwable) {
+            Log.w(tag, "DNG write failed", t)
+            pendingRawBytes = ByteArray(0)
+        } finally {
+            img.close()
         }
     }
 
@@ -612,17 +714,23 @@ class Camera2Controller(private val context: Context) {
         val iso = res?.get(CaptureResult.SENSOR_SENSITIVITY) ?: isoManual ?: lastObservedIso
         val expNs = res?.get(CaptureResult.SENSOR_EXPOSURE_TIME) ?: shutterNsManual ?: lastObservedShutterNs
         val evVal = evSteps * lens.evStep
+        val eqMm = Edge50UltraProfile.equivalentFocalMm(pendingCaptureZoom, lens.kind.isFront)
 
         val specs = ShotExifSpecs(
             deviceLabel = if (Edge50UltraProfile.isEdge50UltraDevice()) "EDGE 50 ULTRA" else (Build.MODEL ?: "ANDROID").uppercase().take(16),
-            lensName = when (lens.kind) {
-                LensKind.WIDE -> "OV50H"
-                LensKind.ULTRAWIDE -> "UW 122°"
-                LensKind.TELEPHOTO -> "PERI 3×"
-                LensKind.SELFIE -> "SELFIE AF"
+            lensName = when {
+                lens.kind.isFront -> "SELFIE AF"
+                pendingCaptureZoom <= 0.6f -> "UW 122°"
+                pendingCaptureZoom >= 2.7f -> "PERI 3×"
+                else -> "OV50H"
             },
-            focalEqMm = lens.kind.focalEqMm,
-            aperture = lens.kind.apertureLabel,
+            focalEqMm = eqMm,
+            aperture = when {
+                lens.kind.isFront -> "f/1.9"
+                pendingCaptureZoom <= 0.6f -> "f/2.0"
+                pendingCaptureZoom >= 2.7f -> "f/2.4"
+                else -> "f/1.6"
+            },
             shutterLabel = Edge50UltraProfile.formatShutter(expNs),
             iso = iso,
             evLabel = String.format(Locale.US, "EV %+.1f", evVal),

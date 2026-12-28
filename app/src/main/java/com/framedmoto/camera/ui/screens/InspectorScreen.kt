@@ -20,7 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
@@ -59,7 +59,7 @@ fun InspectorScreen(
             verticalAlignment = Alignment.CenterVertically
         ) {
             IconButton(onClick = onBack) {
-                Icon(Icons.Rounded.ArrowBack, contentDescription = "Back", tint = FrameColors.Cream)
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = FrameColors.Cream)
             }
             Column(modifier = Modifier.weight(1f)) {
                 Text(
@@ -149,8 +149,16 @@ fun InspectorScreen(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(FrameColors.Surface, RoundedCornerShape(14.dp))
-                        .border(1.dp, FrameColors.Border, RoundedCornerShape(14.dp))
+                        .padding(start = if (cap.isPhysicalSubCam) 16.dp else 0.dp)
+                        .background(
+                            if (cap.isPhysicalSubCam) FrameColors.SurfaceHigh else FrameColors.Surface,
+                            RoundedCornerShape(14.dp)
+                        )
+                        .border(
+                            1.dp,
+                            if (cap.isPhysicalSubCam) FrameColors.Amber.copy(alpha = 0.45f) else FrameColors.Border,
+                            RoundedCornerShape(14.dp)
+                        )
                         .padding(14.dp)
                 ) {
                     Row(

@@ -59,21 +59,25 @@ object Edge50UltraProfile {
         val product = (Build.PRODUCT ?: "").lowercase()
         return model.contains("edge 50 ultra") ||
             model.contains("xt2401") ||
+            device.contains("ctwo") ||
+            product.contains("ctwo") ||
             device.contains("eqe") ||
             product.contains("eqe")
     }
 
     fun deviceBannerLabel(): String {
         return if (isEdge50UltraDevice()) {
-            "Edge 50 Ultra Tuned"
+            "Edge 50 Ultra (ctwo) · API ${Build.VERSION.SDK_INT}"
         } else {
             "Edge 50 Ultra Profile (${Build.MODEL ?: "Android"})"
         }
     }
 
-    /** Standard manual shutter stops clamped at runtime to device exposure range. */
+    /** Full candidate shutter stops; filtered dynamically to active lens HAL exposureTimeRange. */
     val SHUTTER_STOPS_NS: List<Pair<String, Long>> = listOf(
         "Auto" to -1L,
+        "1/15000" to 1_000_000_000L / 15000L,
+        "1/8000" to 1_000_000_000L / 8000L,
         "1/4000" to 1_000_000_000L / 4000L,
         "1/2000" to 1_000_000_000L / 2000L,
         "1/1000" to 1_000_000_000L / 1000L,
@@ -98,6 +102,32 @@ object Edge50UltraProfile {
         "800" to 800,
         "1600" to 1600,
         "3200" to 3200,
-        "6400" to 6400
+        "6400" to 6400,
+        "12800" to 12800,
+        "25500" to 25500
     )
+
+    fun isoStopsFor(lens: ResolvedLens?): List<Pair<String, Int>> {
+        if (lens == null) return ISO_STOPS.filter { it.second == -1 || it.second in 100..6400 }
+        return ISO_STOPS.filter { (_, iso) ->
+            iso == -1 || iso in lens.isoMin..lens.isoMax
+        }
+    }
+
+    fun shutterStopsFor(lens: ResolvedLens?): List<Pair<String, Long>> {
+        if (lens == null) return SHUTTER_STOPS_NS.filter { it.second == -1L || it.second in (1_000_000_000L / 8000L)..(1_000_000_000L / 4L) }
+        return SHUTTER_STOPS_NS.filter { (_, ns) ->
+            ns == -1L || ns in lens.exposureMinNs..lens.exposureMaxNs
+        }
+    }
+
+    /** Approximate 35mm-equivalent focal length for a given logical zoom ratio. */
+    fun equivalentFocalMm(zoomRatio: Float, isFront: Boolean): Int {
+        if (isFront) return (21f * zoomRatio).toInt().coerceAtLeast(21)
+        return when {
+            zoomRatio <= 0.52f -> 12
+            zoomRatio in 2.85f..3.15f -> 72
+            else -> (23f * zoomRatio).toInt().coerceIn(12, 460)
+        }
+    }
 }

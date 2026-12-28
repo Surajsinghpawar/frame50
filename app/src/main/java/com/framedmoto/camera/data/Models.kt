@@ -66,6 +66,8 @@ data class ResolvedLens(
     val maxRawHeight: Int = 0,
     val physicalFocalMm: Float = 0f,
     val aperture: Float = 0f,
+    val minZoomRatio: Float = 1.0f,
+    val maxZoomRatio: Float = 10.0f,
     val hardwareLevel: String = "UNKNOWN"
 )
 
@@ -88,7 +90,9 @@ data class CameraCapabilityInfo(
     val maxRawSize: String,
     val activeArraySize: String,
     val mappedLensLabel: String,
-    val notes: String = ""
+    val notes: String = "",
+    val isPhysicalSubCam: Boolean = false,
+    val parentLogicalId: String? = null
 )
 
 enum class AspectRatioMode(val label: String, val ratioWidth: Float, val ratioHeight: Float) {

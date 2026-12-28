@@ -96,7 +96,9 @@ import kotlin.math.min
 fun CameraScreen(
     state: CameraUiState,
     onTextureAttached: (TextureView) -> Unit,
+    onTextureSizeChanged: (TextureView) -> Unit,
     onSelectLens: (LensKind) -> Unit,
+    onSetZoomRatio: (Float) -> Unit,
     onFlipCamera: () -> Unit,
     onCycleAspect: () -> Unit,
     onCycleGrid: () -> Unit,
@@ -292,7 +294,9 @@ fun CameraScreen(
                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
                                     onTextureAttached(this@apply)
                                 }
-                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                    onTextureSizeChanged(this@apply)
+                                }
                                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
                                 override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
                             }
@@ -422,10 +426,19 @@ fun CameraScreen(
                     }
                 }
 
-                // Optical spec chip at top-left of viewfinder
+                // Optical spec chip at top-left of viewfinder (live zoom + 35mm eq focal length)
                 activeLens?.let { lens ->
+                    val z = state.currentZoomRatio
+                    val eqMm = Edge50UltraProfile.equivalentFocalMm(z, lens.kind.isFront)
+                    val zStr = if (z < 1f) String.format(Locale.US, "%.2f×", z) else String.format(Locale.US, "%.1f×", z)
+                    val ap = when {
+                        lens.kind.isFront -> "f/1.9"
+                        z <= 0.6f -> "f/2.0"
+                        z >= 2.7f -> "f/2.4"
+                        else -> "f/1.6"
+                    }
                     Text(
-                        "${lens.kind.focalEqMm}mm · ${lens.kind.apertureLabel} · ${lens.kind.mpLabel}",
+                        "$zStr · ${eqMm}mm · $ap · ${if (lens.supportsRaw) "RAW" else lens.kind.mpLabel}",
                         color = FrameColors.Cream,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
@@ -661,21 +674,21 @@ fun CameraScreen(
                     .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                // ISO Stops
+                // ISO Stops (filtered dynamically to Edge 50 Ultra HAL range: 100–25500 rear, 100–6400 front)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("ISO", color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(Edge50UltraProfile.ISO_STOPS) { (label, value) ->
+                        items(Edge50UltraProfile.isoStopsFor(activeLens)) { (label, value) ->
                             val selected = (value == -1 && state.isoManual == null) || state.isoManual == value
                             Chip(label, selected) { onSetIso(if (value == -1) null else value) }
                         }
                     }
                 }
-                // Shutter Speed Stops
+                // Shutter Speed Stops (filtered dynamically to real HAL limits: 1/15384s–1/4s rear)
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("SS", color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))
                     LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                        items(Edge50UltraProfile.SHUTTER_STOPS_NS) { (label, value) ->
+                        items(Edge50UltraProfile.shutterStopsFor(activeLens)) { (label, value) ->
                             val selected = (value == -1L && state.shutterNsManual == null) || state.shutterNsManual == value
                             Chip(label, selected) { onSetShutter(if (value == -1L) null else value) }
                         }
@@ -745,11 +758,11 @@ fun CameraScreen(
             }
         }
 
-        // Optical Lens Switcher Row (0.5x 12mm · 1x 23mm · 3x 72mm) + Scan Button
+        // Optical Lens Switcher Row (0.5x 12mm · 1x 23mm · 3x 72mm · 6x 144mm) + Scan Button
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -759,20 +772,27 @@ fun CameraScreen(
                     .padding(3.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
+                val z = state.currentZoomRatio
+                val isFront = activeLens?.kind?.isFront == true
                 listOf(LensKind.ULTRAWIDE, LensKind.WIDE, LensKind.TELEPHOTO).forEach { kind ->
-                    val selected = activeLens?.kind == kind
+                    val selected = !isFront && when (kind) {
+                        LensKind.ULTRAWIDE -> z < 0.75f
+                        LensKind.WIDE -> z in 0.75f..2.3f
+                        LensKind.TELEPHOTO -> z in 2.3f..4.8f
+                        LensKind.SELFIE -> false
+                    }
                     Column(
                         modifier = Modifier
                             .clip(RoundedCornerShape(18.dp))
                             .background(if (selected) FrameColors.Amber else Color.Transparent)
                             .clickable { onSelectLens(kind) }
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
                             kind.zoomLabel,
                             color = if (selected) FrameColors.Bg else FrameColors.Cream,
-                            fontSize = 12.sp,
+                            fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace
                         )
@@ -783,6 +803,29 @@ fun CameraScreen(
                             fontFamily = FontFamily.Monospace
                         )
                     }
+                }
+                val is6x = !isFront && z > 4.8f
+                Column(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(18.dp))
+                        .background(if (is6x) FrameColors.Amber else Color.Transparent)
+                        .clickable { onSetZoomRatio(6.0f) }
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        "6×",
+                        color = if (is6x) FrameColors.Bg else FrameColors.Cream,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Text(
+                        "144mm",
+                        color = if (is6x) FrameColors.Bg.copy(alpha = 0.8f) else FrameColors.Muted,
+                        fontSize = 8.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
                 }
             }
 

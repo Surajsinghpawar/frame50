@@ -54,6 +54,7 @@ data class CameraUiState(
     val screen: AppScreen = AppScreen.CAMERA,
     val settings: AppSettings = AppSettings(),
     val activeLens: ResolvedLens? = null,
+    val currentZoomRatio: Float = 1.0f,
     val availableLenses: List<ResolvedLens> = emptyList(),
     val capabilityReport: List<CameraCapabilityInfo> = emptyList(),
     val aspectRatio: AspectRatioMode = AspectRatioMode.R4_5,
@@ -110,7 +111,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     init {
         cameraController.onLensChanged = { lens ->
-            _state.update { it.copy(activeLens = lens, cameraError = null) }
+            _state.update {
+                it.copy(
+                    activeLens = lens,
+                    currentZoomRatio = cameraController.digitalZoomRatio,
+                    cameraError = null
+                )
+            }
+            textureViewRef?.get()?.let { tv ->
+                tv.post { cameraController.applyCenterCropTransform(tv) }
+            }
+        }
+        cameraController.onZoomChanged = { zoom ->
+            _state.update { it.copy(currentZoomRatio = zoom) }
         }
         cameraController.onError = { msg ->
             _state.update { it.copy(cameraError = msg) }
@@ -134,6 +147,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val lens = _state.value.activeLens ?: cameraController.lensForKind(LensKind.WIDE) ?: return
         cameraController.rawEnabled = _state.value.rawEnabled
         cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
+        tv.post { cameraController.applyCenterCropTransform(tv) }
+    }
+
+    fun onPreviewSizeChanged(tv: TextureView) {
+        cameraController.applyCenterCropTransform(tv)
     }
 
     fun navigateTo(screen: AppScreen) {
@@ -150,9 +168,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val target = cameraController.lensForKind(kind) ?: return
         val tv = textureViewRef?.get()
         val st = tv?.surfaceTexture
-        _state.update { it.copy(activeLens = target, cameraError = null) }
-        if (st != null && tv != null) {
+        _state.update { it.copy(activeLens = target, currentZoomRatio = target.zoomRatio, cameraError = null) }
+        if (tv != null && st != null) {
             cameraController.openLens(target, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
+            tv.post { cameraController.applyCenterCropTransform(tv) }
         }
         // Reset scan lock when lens switches optics
         clearScan()
@@ -171,6 +190,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val values = AspectRatioMode.entries
         val next = values[(values.indexOf(_state.value.aspectRatio) + 1) % values.size]
         _state.update { it.copy(aspectRatio = next) }
+        textureViewRef?.get()?.let { tv ->
+            tv.post { cameraController.applyCenterCropTransform(tv) }
+        }
         showBanner("Aspect ${next.label}")
     }
 
@@ -240,8 +262,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun onPinchZoom(scaleFactor: Float) {
-        val next = (cameraController.digitalZoomRatio * scaleFactor).coerceIn(0.5f, 12.0f)
+        val lens = _state.value.activeLens
+        val minZ = lens?.minZoomRatio ?: 0.5f
+        val maxZ = lens?.maxZoomRatio ?: 20.0f
+        val next = (cameraController.digitalZoomRatio * scaleFactor).coerceIn(minZ, maxZ)
         cameraController.setZoom(next)
+    }
+
+    fun setZoomRatio(zoom: Float) {
+        val lens = _state.value.activeLens
+        val minZ = lens?.minZoomRatio ?: 0.5f
+        val maxZ = lens?.maxZoomRatio ?: 20.0f
+        cameraController.setZoom(zoom.coerceIn(minZ, maxZ))
     }
 
     fun toggleDrawFrameMode() {

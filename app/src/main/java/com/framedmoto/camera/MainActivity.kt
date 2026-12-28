@@ -118,7 +118,9 @@ private fun Frame50App(viewModel: CameraViewModel) {
                 CameraScreen(
                     state = state,
                     onTextureAttached = viewModel::attachTextureView,
+                    onTextureSizeChanged = viewModel::onPreviewSizeChanged,
                     onSelectLens = viewModel::selectLens,
+                    onSetZoomRatio = viewModel::setZoomRatio,
                     onFlipCamera = viewModel::flipFrontRear,
                     onCycleAspect = viewModel::cycleAspectRatio,
                     onCycleGrid = viewModel::cycleGrid,
