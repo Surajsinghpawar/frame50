@@ -186,7 +186,10 @@ object CompositionScanner {
             else -> 0.0f
         }
 
-        // Recommend actual optical focal length for Motorola Edge 50 Ultra
+        // Recommend actual optical focal length for Motorola Edge 50 Ultra (ctwo real HAL physics):
+        // ID 2 (1x OV50H): f/1.6, OIS, ISO 100-25500, 12cm min focus
+        // ID 3 (0.5x UW): f/2.0, 107° hFOV, NO OIS, ISO 100-6400, 2.5cm Super Macro
+        // ID 5 (3x Peri): f/2.4, 27° hFOV, OIS, ISO 100-1594, 25cm Telemacro, 16MP native
         val (recLens, recZoom, subject, tip) = when {
             currentLens == LensKind.SELFIE -> {
                 Quad(
@@ -196,12 +199,25 @@ object CompositionScanner {
                     buildTip(bestBox, "Hold slightly above eye level · 21mm PDAF locked")
                 )
             }
+            lowLight -> {
+                Quad(
+                    LensKind.WIDE,
+                    1.0f,
+                    "Low-Light Scene",
+                    if (currentLens == LensKind.TELEPHOTO)
+                        "Switch to 1× OV50H (f/1.6 · ISO 25500 vs 1594 on 3×)"
+                    else if (currentLens == LensKind.ULTRAWIDE)
+                        "Switch to 1× OV50H (OIS + f/1.6) — UW has no OIS"
+                    else
+                        "1× OV50H f/1.6 + OIS · Keep shutter ≥ 1/30s for crisp shadows"
+                )
+            }
             bestScale <= 0.45f && currentLens != LensKind.TELEPHOTO -> {
                 Quad(
                     LensKind.TELEPHOTO,
                     3.0f,
                     "Distant Subject",
-                    "Switch to 3× (72mm f/2.4) for optical compression"
+                    "Switch to 3× (27° hFOV · 72mm f/2.4 OIS) for compression"
                 )
             }
             brightSky && bestBox.width > 0.62f -> {
@@ -209,15 +225,15 @@ object CompositionScanner {
                     LensKind.ULTRAWIDE,
                     0.5f,
                     "Wide Horizon",
-                    "Try 0.5× (12mm f/2.0) · Lower EV to protect sky highlights"
+                    "Try 0.5× (107° hFOV · 12mm f/2.0) · Lower EV for sky highlights"
                 )
             }
-            lowLight -> {
+            currentLens == LensKind.ULTRAWIDE && meanLuma < 0.36f -> {
                 Quad(
-                    LensKind.WIDE,
-                    1.0f,
-                    "Low-Light Scene",
-                    "Use 1× OV50H f/1.6 + OIS · Hold steady for crisp shadows"
+                    LensKind.ULTRAWIDE,
+                    0.5f,
+                    "UW Dim Light",
+                    "ID 3 has no OIS · Hold steady or tap Macro (2.5cm close-up)"
                 )
             }
             else -> {

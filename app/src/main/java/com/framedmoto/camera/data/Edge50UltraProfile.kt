@@ -76,6 +76,8 @@ object Edge50UltraProfile {
     /** Full candidate shutter stops; filtered dynamically to active lens HAL exposureTimeRange. */
     val SHUTTER_STOPS_NS: List<Pair<String, Long>> = listOf(
         "Auto" to -1L,
+        "1/60000" to 1_000_000_000L / 60000L,
+        "1/24000" to 1_000_000_000L / 24000L,
         "1/15000" to 1_000_000_000L / 15000L,
         "1/8000" to 1_000_000_000L / 8000L,
         "1/4000" to 1_000_000_000L / 4000L,
@@ -89,6 +91,7 @@ object Edge50UltraProfile {
         "1/15" to 1_000_000_000L / 15L,
         "1/8" to 1_000_000_000L / 8L,
         "1/4" to 1_000_000_000L / 4L,
+        "1/3" to 1_000_000_000L / 3L,
         "1/2" to 1_000_000_000L / 2L,
         "1s" to 1_000_000_000L
     )
@@ -109,15 +112,33 @@ object Edge50UltraProfile {
 
     fun isoStopsFor(lens: ResolvedLens?): List<Pair<String, Int>> {
         if (lens == null) return ISO_STOPS.filter { it.second == -1 || it.second in 100..6400 }
-        return ISO_STOPS.filter { (_, iso) ->
+        val filtered = ISO_STOPS.filter { (_, iso) ->
             iso == -1 || iso in lens.isoMin..lens.isoMax
+        }.toMutableList()
+        // Include exact hardware ceiling (e.g. ISO 1594 on ctwo ID 5 periscope)
+        if (lens.isoMax > 0 && filtered.none { it.second == lens.isoMax }) {
+            filtered.add(lens.isoMax.toString() to lens.isoMax)
         }
+        return filtered
     }
 
     fun shutterStopsFor(lens: ResolvedLens?): List<Pair<String, Long>> {
         if (lens == null) return SHUTTER_STOPS_NS.filter { it.second == -1L || it.second in (1_000_000_000L / 8000L)..(1_000_000_000L / 4L) }
         return SHUTTER_STOPS_NS.filter { (_, ns) ->
             ns == -1L || ns in lens.exposureMinNs..lens.exposureMaxNs
+        }
+    }
+
+    /** Formats normalized manual focus slider (0=infinity, 1=minFocusDistance) into cm/m. */
+    fun formatFocusDistance(normalized: Float?, minFocusDiopters: Float): String {
+        if (normalized == null) return "AF"
+        if (minFocusDiopters <= 0f || normalized <= 0.02f) return "∞"
+        val diopters = normalized * minFocusDiopters
+        val cm = 100f / diopters
+        return when {
+            cm < 10f -> String.format("%.1fcm", cm)
+            cm < 100f -> "${cm.toInt()}cm"
+            else -> String.format("%.1fm", cm / 100f)
         }
     }
 

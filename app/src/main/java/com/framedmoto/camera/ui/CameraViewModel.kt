@@ -166,15 +166,61 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun selectLens(kind: LensKind) {
         val target = cameraController.lensForKind(kind) ?: return
+        // Clamp manual ISO & shutter to the selected physical sub-camera's true HAL limits
+        val clampedIso = cameraController.isoManual?.coerceIn(target.isoMin, target.isoMax)
+        val clampedShutter = cameraController.shutterNsManual?.coerceIn(target.exposureMinNs, target.exposureMaxNs)
+        cameraController.isoManual = clampedIso
+        cameraController.shutterNsManual = clampedShutter
+        cameraController.focusDistanceManual = null
+
         val tv = textureViewRef?.get()
         val st = tv?.surfaceTexture
-        _state.update { it.copy(activeLens = target, currentZoomRatio = target.zoomRatio, cameraError = null) }
+        _state.update {
+            it.copy(
+                activeLens = target,
+                currentZoomRatio = target.zoomRatio,
+                isoManual = clampedIso,
+                shutterNsManual = clampedShutter,
+                manualFocusNormalized = null,
+                cameraError = null
+            )
+        }
         if (tv != null && st != null) {
             cameraController.openLens(target, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
             tv.post { cameraController.applyCenterCropTransform(tv) }
         }
         // Reset scan lock when lens switches optics
         clearScan()
+    }
+
+    /**
+     * 1-tap Macro / Telemacro toggle tuned to Motorola Edge 50 Ultra real min focus distances:
+     * - ID 3 (0.5x 12mm UW): 2.5cm Super Macro
+     * - ID 5 (3x 72mm Periscope): 25cm Telemacro
+     * - ID 2 (1x 23mm OV50H): jumps straight to 0.5x Super Macro
+     */
+    fun toggleMacroMode() {
+        val cur = _state.value.activeLens
+        if (_state.value.manualFocusNormalized != null) {
+            setManualFocusNormalized(null)
+            showBanner("Autofocus restored")
+            return
+        }
+        when (cur?.kind) {
+            LensKind.ULTRAWIDE -> {
+                setManualFocusNormalized(0.86f) // ~2.9cm on 2.5cm-min UW lens
+                showBanner("Super Macro · ~2.9cm locked (ID 3)")
+            }
+            LensKind.TELEPHOTO -> {
+                setManualFocusNormalized(0.92f) // ~27cm on 25cm-min periscope
+                showBanner("Telemacro · ~27cm locked (ID 5)")
+            }
+            else -> {
+                selectLens(LensKind.ULTRAWIDE)
+                setManualFocusNormalized(0.86f)
+                showBanner("Switched to 0.5× Super Macro (~2.9cm)")
+            }
+        }
     }
 
     fun flipFrontRear() {

@@ -44,6 +44,7 @@ import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.FlipCameraAndroid
 import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.LocalFlorist
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Settings
@@ -99,6 +100,7 @@ fun CameraScreen(
     onTextureSizeChanged: (TextureView) -> Unit,
     onSelectLens: (LensKind) -> Unit,
     onSetZoomRatio: (Float) -> Unit,
+    onToggleMacro: () -> Unit,
     onFlipCamera: () -> Unit,
     onCycleAspect: () -> Unit,
     onCycleGrid: () -> Unit,
@@ -489,6 +491,22 @@ fun CameraScreen(
                             modifier = Modifier.size(18.dp)
                         )
                     }
+                    IconButton(
+                        onClick = onToggleMacro,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .background(
+                                if (state.manualFocusNormalized != null) FrameColors.Mint else FrameColors.OverlayDark,
+                                CircleShape
+                            )
+                    ) {
+                        Icon(
+                            Icons.Rounded.LocalFlorist,
+                            contentDescription = "Macro / Telemacro focus lock",
+                            tint = if (state.manualFocusNormalized != null) FrameColors.Bg else FrameColors.Cream,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
 
                 // Active AI Scan coaching card inside bottom of viewfinder
@@ -735,8 +753,11 @@ fun CameraScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            if (state.manualFocusNormalized == null) "AF" else "MF",
-                            color = FrameColors.Amber,
+                            Edge50UltraProfile.formatFocusDistance(
+                                state.manualFocusNormalized,
+                                activeLens?.minFocusDistance ?: 0f
+                            ),
+                            color = if (state.manualFocusNormalized == null) FrameColors.Amber else FrameColors.Mint,
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier
