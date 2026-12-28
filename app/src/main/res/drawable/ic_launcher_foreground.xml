@@ -1,0 +1,39 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Viewfinder corner brackets -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#E89D3C"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M28,42 L28,31 C28,29.3 29.3,28 31,28 L42,28" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#E89D3C"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M66,28 L77,28 C78.7,28 80,29.3 80,31 L80,42" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#E89D3C"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M80,66 L80,77 C80,78.7 78.7,80 77,80 L66,80" />
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#E89D3C"
+        android:strokeWidth="4"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:pathData="M42,80 L31,80 C29.3,80 28,78.7 28,77 L28,66" />
+    <!-- Center composition star / aperture dot -->
+    <path
+        android:fillColor="#F5F1E8"
+        android:pathData="M54,43 L56.8,51.2 L65,54 L56.8,56.8 L54,65 L51.2,56.8 L43,54 L51.2,51.2 Z" />
+</vector>

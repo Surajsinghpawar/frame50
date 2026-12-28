@@ -1,0 +1,495 @@
+package com.framedmoto.camera.ui
+
+import android.app.Application
+import android.graphics.Bitmap
+import android.net.Uri
+import android.view.Surface
+import android.view.TextureView
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.framedmoto.camera.camera.Camera2Controller
+import com.framedmoto.camera.camera.LevelSensorManager
+import com.framedmoto.camera.data.AppSettings
+import com.framedmoto.camera.data.AspectRatioMode
+import com.framedmoto.camera.data.CameraCapabilityInfo
+import com.framedmoto.camera.data.CapturedPhotoRecord
+import com.framedmoto.camera.data.EditRecipe
+import com.framedmoto.camera.data.FlashMode
+import com.framedmoto.camera.data.GridMode
+import com.framedmoto.camera.data.LensKind
+import com.framedmoto.camera.data.NormalizedBox
+import com.framedmoto.camera.data.PhotoRepository
+import com.framedmoto.camera.data.ResolvedLens
+import com.framedmoto.camera.data.ScanResult
+import com.framedmoto.camera.data.ScanSource
+import com.framedmoto.camera.data.SettingsStore
+import com.framedmoto.camera.data.TrackingState
+import com.framedmoto.camera.data.WhiteBalancePreset
+import com.framedmoto.camera.editor.FilmPresets
+import com.framedmoto.camera.vision.CompositionScanner
+import com.framedmoto.camera.vision.PoseGuide
+import com.framedmoto.camera.vision.PoseLibrary
+import com.framedmoto.camera.vision.SubjectTracker
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.lang.ref.WeakReference
+
+enum class AppScreen {
+    CAMERA,
+    DEVELOP,
+    LIBRARY,
+    INSPECTOR,
+    SETTINGS
+}
+
+data class CameraUiState(
+    val screen: AppScreen = AppScreen.CAMERA,
+    val settings: AppSettings = AppSettings(),
+    val activeLens: ResolvedLens? = null,
+    val availableLenses: List<ResolvedLens> = emptyList(),
+    val capabilityReport: List<CameraCapabilityInfo> = emptyList(),
+    val aspectRatio: AspectRatioMode = AspectRatioMode.R4_5,
+    val gridMode: GridMode = GridMode.THIRDS,
+    val flashMode: FlashMode = FlashMode.OFF,
+    val wbPreset: WhiteBalancePreset = WhiteBalancePreset.AUTO,
+    val isoManual: Int? = null,
+    val shutterNsManual: Long? = null,
+    val evSteps: Int = 0,
+    val rawEnabled: Boolean = false,
+    val manualFocusNormalized: Float? = null,
+    val isScanning: Boolean = false,
+    val scanResult: ScanResult? = null,
+    val trackingState: TrackingState? = null,
+    val drawFrameMode: Boolean = false,
+    val activePose: PoseGuide? = null,
+    val poseOpacity: Float = 0.55f,
+    val rollDeg: Float = 0f,
+    val isLevel: Boolean = true,
+    val isCapturing: Boolean = false,
+    val activeRecord: CapturedPhotoRecord? = null,
+    val libraryRecords: List<CapturedPhotoRecord> = emptyList(),
+    val statusBanner: String? = null,
+    val cameraError: String? = null
+)
+
+class CameraViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val settingsStore = SettingsStore(application)
+    val photoRepository = PhotoRepository(application)
+    val cameraController = Camera2Controller(application)
+    private val tracker = SubjectTracker()
+    private val initialSettings = settingsStore.load()
+
+    private val _state = MutableStateFlow(
+        CameraUiState(
+            settings = initialSettings,
+            aspectRatio = initialSettings.defaultAspect,
+            rawEnabled = initialSettings.captureRawWhenSupported,
+            availableLenses = cameraController.resolvedLenses,
+            capabilityReport = cameraController.capabilityReport,
+            activeLens = cameraController.lensForKind(LensKind.WIDE)
+        )
+    )
+    val state: StateFlow<CameraUiState> = _state.asStateFlow()
+
+    private var textureViewRef: WeakReference<TextureView>? = null
+    private var trackingJob: Job? = null
+    private var bannerJob: Job? = null
+
+    private val levelSensor = LevelSensorManager(application) { roll, _, level ->
+        _state.update { it.copy(rollDeg = roll, isLevel = level) }
+    }
+
+    init {
+        cameraController.onLensChanged = { lens ->
+            _state.update { it.copy(activeLens = lens, cameraError = null) }
+        }
+        cameraController.onError = { msg ->
+            _state.update { it.copy(cameraError = msg) }
+        }
+        refreshLibrary()
+    }
+
+    fun startSensors() {
+        levelSensor.start()
+    }
+
+    fun stopSensors() {
+        levelSensor.stop()
+        stopTrackingLoop()
+        cameraController.closeCamera()
+    }
+
+    fun attachTextureView(tv: TextureView) {
+        textureViewRef = WeakReference(tv)
+        val st = tv.surfaceTexture ?: return
+        val lens = _state.value.activeLens ?: cameraController.lensForKind(LensKind.WIDE) ?: return
+        cameraController.rawEnabled = _state.value.rawEnabled
+        cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
+    }
+
+    fun navigateTo(screen: AppScreen) {
+        _state.update { it.copy(screen = screen) }
+        if (screen == AppScreen.LIBRARY) {
+            refreshLibrary()
+        }
+        if (screen != AppScreen.CAMERA) {
+            stopTrackingLoop()
+        }
+    }
+
+    fun selectLens(kind: LensKind) {
+        val target = cameraController.lensForKind(kind) ?: return
+        val tv = textureViewRef?.get()
+        val st = tv?.surfaceTexture
+        _state.update { it.copy(activeLens = target, cameraError = null) }
+        if (st != null && tv != null) {
+            cameraController.openLens(target, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
+        }
+        // Reset scan lock when lens switches optics
+        clearScan()
+    }
+
+    fun flipFrontRear() {
+        val cur = _state.value.activeLens?.kind ?: LensKind.WIDE
+        if (cur.isFront) {
+            selectLens(LensKind.WIDE)
+        } else {
+            selectLens(LensKind.SELFIE)
+        }
+    }
+
+    fun cycleAspectRatio() {
+        val values = AspectRatioMode.entries
+        val next = values[(values.indexOf(_state.value.aspectRatio) + 1) % values.size]
+        _state.update { it.copy(aspectRatio = next) }
+        showBanner("Aspect ${next.label}")
+    }
+
+    fun setAspectRatio(mode: AspectRatioMode) {
+        _state.update { it.copy(aspectRatio = mode) }
+    }
+
+    fun cycleGrid() {
+        val values = GridMode.entries
+        val next = values[(values.indexOf(_state.value.gridMode) + 1) % values.size]
+        _state.update { it.copy(gridMode = next) }
+    }
+
+    fun cycleFlash() {
+        val values = FlashMode.entries
+        val next = values[(values.indexOf(_state.value.flashMode) + 1) % values.size]
+        cameraController.flashMode = next
+        cameraController.applyRepeatingRequest()
+        _state.update { it.copy(flashMode = next) }
+    }
+
+    fun setWhiteBalance(wb: WhiteBalancePreset) {
+        cameraController.wbPreset = wb
+        cameraController.applyRepeatingRequest()
+        _state.update { it.copy(wbPreset = wb) }
+    }
+
+    fun setIso(iso: Int?) {
+        cameraController.isoManual = iso
+        cameraController.applyRepeatingRequest()
+        _state.update { it.copy(isoManual = iso) }
+    }
+
+    fun setShutter(shutterNs: Long?) {
+        cameraController.shutterNsManual = shutterNs
+        cameraController.applyRepeatingRequest()
+        _state.update { it.copy(shutterNsManual = shutterNs) }
+    }
+
+    fun setEvSteps(steps: Int) {
+        cameraController.evSteps = steps
+        cameraController.applyRepeatingRequest()
+        _state.update { it.copy(evSteps = steps) }
+    }
+
+    fun setManualFocusNormalized(value: Float?) {
+        val maxDist = _state.value.activeLens?.minFocusDistance ?: 0f
+        cameraController.focusDistanceManual = value?.let { it * maxDist }
+        cameraController.applyRepeatingRequest()
+        _state.update { it.copy(manualFocusNormalized = value) }
+    }
+
+    fun toggleRaw() {
+        val lens = _state.value.activeLens
+        if (lens != null && !lens.supportsRaw) {
+            showBanner("HAL did not expose RAW_SENSOR on ${lens.kind.shortSpec}")
+            return
+        }
+        val next = !_state.value.rawEnabled
+        cameraController.rawEnabled = next
+        _state.update { it.copy(rawEnabled = next) }
+        showBanner(if (next) "RAW+JPEG enabled" else "JPEG mode")
+    }
+
+    fun triggerTapToFocus(normX: Float, normY: Float) {
+        cameraController.triggerTapToFocus(normX, normY)
+    }
+
+    fun onPinchZoom(scaleFactor: Float) {
+        val next = (cameraController.digitalZoomRatio * scaleFactor).coerceIn(0.5f, 12.0f)
+        cameraController.setZoom(next)
+    }
+
+    fun toggleDrawFrameMode() {
+        val next = !_state.value.drawFrameMode
+        _state.update { it.copy(drawFrameMode = next) }
+        if (next) showBanner("Drag on viewfinder to draw your frame")
+    }
+
+    fun setManualFrame(box: NormalizedBox) {
+        val clamped = box.clamped()
+        val lens = _state.value.activeLens?.kind ?: LensKind.WIDE
+        val result = ScanResult(
+            targetBox = clamped,
+            recommendedLens = lens,
+            recommendedZoomRatio = cameraController.digitalZoomRatio,
+            recommendedEv = 0f,
+            recommendedAspect = _state.value.aspectRatio,
+            instruction = "Tracking your frame · align & shoot",
+            subjectLabel = "Custom Frame",
+            confidence = 1f,
+            source = ScanSource.MANUAL,
+            compositionRule = "Your Frame"
+        )
+        _state.update { it.copy(scanResult = result, drawFrameMode = false) }
+        lockTrackerOnCurrentFrame(clamped)
+    }
+
+    fun triggerAiScan() {
+        val tv = textureViewRef?.get() ?: return
+        val frame = tv.getBitmap(360, 480) ?: return
+        val curLens = _state.value.activeLens?.kind ?: LensKind.WIDE
+        val s = _state.value.settings
+
+        _state.update { it.copy(isScanning = true, drawFrameMode = false) }
+        viewModelScope.launch {
+            val result = CompositionScanner.scan(
+                frame = frame,
+                currentLens = curLens,
+                useCloudAi = s.useCloudAiWhenAvailable,
+                geminiApiKey = s.geminiApiKey
+            )
+            frame.recycle()
+
+            _state.update {
+                it.copy(
+                    isScanning = false,
+                    scanResult = result
+                )
+            }
+            // Start real-time tracking locked on the scanned composition box
+            lockTrackerOnCurrentFrame(result.targetBox)
+            showBanner("${result.source.label}: ${result.subjectLabel}")
+        }
+    }
+
+    fun applyScanLensSuggestion() {
+        val scan = _state.value.scanResult ?: return
+        selectLens(scan.recommendedLens)
+        val step = _state.value.activeLens?.evStep ?: (1f / 3f)
+        if (scan.recommendedEv != 0f) {
+            setEvSteps((scan.recommendedEv / step).toInt())
+        }
+        showBanner("Switched to ${scan.recommendedLens.zoomLabel} ${scan.recommendedLens.shortSpec}")
+    }
+
+    fun clearScan() {
+        stopTrackingLoop()
+        tracker.reset()
+        _state.update { it.copy(scanResult = null, trackingState = null) }
+    }
+
+    fun selectPose(pose: PoseGuide?) {
+        _state.update { it.copy(activePose = pose) }
+        if (pose != null) {
+            showBanner("Pose: ${pose.title} · Best on ${pose.bestLens.shortSpec}")
+        }
+    }
+
+    fun setPoseOpacity(opacity: Float) {
+        _state.update { it.copy(poseOpacity = opacity.coerceIn(0.2f, 0.9f)) }
+    }
+
+    private fun lockTrackerOnCurrentFrame(box: NormalizedBox) {
+        val tv = textureViewRef?.get() ?: return
+        val snap = tv.getBitmap(192, 256) ?: return
+        tracker.lock(snap, box)
+        snap.recycle()
+        startTrackingLoop()
+    }
+
+    private fun startTrackingLoop() {
+        trackingJob?.cancel()
+        trackingJob = viewModelScope.launch {
+            while (isActive && _state.value.scanResult != null && _state.value.screen == AppScreen.CAMERA) {
+                val tv = textureViewRef?.get()
+                if (tv != null && tv.isAvailable) {
+                    val bmp: Bitmap? = runCatching { tv.getBitmap(144, 192) }.getOrNull()
+                    if (bmp != null) {
+                        val tState = withContext(Dispatchers.Default) {
+                            tracker.update(bmp, _state.value.isLevel)
+                        }
+                        bmp.recycle()
+                        if (tState != null) {
+                            _state.update { it.copy(trackingState = tState) }
+                        }
+                    }
+                }
+                delay(120L)
+            }
+        }
+    }
+
+    private fun stopTrackingLoop() {
+        trackingJob?.cancel()
+        trackingJob = null
+    }
+
+    fun capturePhoto() {
+        if (_state.value.isCapturing) return
+        _state.update { it.copy(isCapturing = true) }
+
+        cameraController.capturePhoto(deviceRotationDeg = 0) { result ->
+            viewModelScope.launch {
+                result.onSuccess { frame ->
+                    val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                        aspectCrop = _state.value.aspectRatio,
+                        showDateStamp = _state.value.settings.defaultDateStamp,
+                        seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                    )
+                    val record = photoRepository.saveCapture(
+                        jpegBytes = frame.jpegBytes,
+                        specs = frame.specs,
+                        initialRecipe = defaultRecipe,
+                        rawDngBytes = frame.rawDngBytes,
+                        rotationCorrectionDeg = frame.orientationDeg
+                    )
+                    _state.update {
+                        it.copy(
+                            isCapturing = false,
+                            activeRecord = record,
+                            screen = if (it.settings.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
+                        )
+                    }
+                    refreshLibrary()
+                    if (!_state.value.settings.autoOpenDevelop) {
+                        showBanner("Saved ${frame.specs.lensName} ${frame.specs.focalEqMm}mm")
+                    }
+                }.onFailure { err ->
+                    _state.update { it.copy(isCapturing = false) }
+                    showBanner("Capture failed: ${err.message}")
+                }
+            }
+        }
+    }
+
+    fun openInDevelop(record: CapturedPhotoRecord) {
+        _state.update { it.copy(activeRecord = record, screen = AppScreen.DEVELOP) }
+    }
+
+    fun saveRecipe(record: CapturedPhotoRecord, recipe: EditRecipe) {
+        viewModelScope.launch {
+            val updated = photoRepository.updateRecipe(record, recipe)
+            _state.update { it.copy(activeRecord = updated) }
+            refreshLibrary()
+            showBanner("Recipe saved non-destructively")
+        }
+    }
+
+    fun exportPhoto(record: CapturedPhotoRecord, recipe: EditRecipe, onDone: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            val saved = photoRepository.updateRecipe(record, recipe)
+            val uri = photoRepository.exportToGallery(saved, recipe)
+            _state.update { it.copy(activeRecord = saved) }
+            refreshLibrary()
+            onDone(uri != null)
+        }
+    }
+
+    fun deletePhoto(record: CapturedPhotoRecord) {
+        viewModelScope.launch {
+            photoRepository.deleteRecord(record)
+            _state.update {
+                if (it.activeRecord?.id == record.id) {
+                    it.copy(activeRecord = null, screen = AppScreen.LIBRARY)
+                } else it
+            }
+            refreshLibrary()
+        }
+    }
+
+    fun importFromGallery(uri: Uri) {
+        viewModelScope.launch {
+            val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                showDateStamp = _state.value.settings.defaultDateStamp
+            )
+            val record = photoRepository.importFromUri(uri, defaultRecipe)
+            if (record != null) {
+                refreshLibrary()
+                _state.update { it.copy(activeRecord = record, screen = AppScreen.DEVELOP) }
+            } else {
+                showBanner("Could not import selected photo")
+            }
+        }
+    }
+
+    fun updateSettings(settings: AppSettings) {
+        settingsStore.save(settings)
+        cameraController.rawEnabled = settings.captureRawWhenSupported
+        _state.update {
+            it.copy(
+                settings = settings,
+                rawEnabled = settings.captureRawWhenSupported,
+                aspectRatio = settings.defaultAspect
+            )
+        }
+        showBanner("Settings saved")
+    }
+
+    fun refreshCapabilities() {
+        cameraController.probeAllCameras()
+        _state.update {
+            it.copy(
+                availableLenses = cameraController.resolvedLenses,
+                capabilityReport = cameraController.capabilityReport
+            )
+        }
+    }
+
+    fun refreshLibrary() {
+        viewModelScope.launch {
+            val all = photoRepository.loadAll()
+            _state.update { it.copy(libraryRecords = all) }
+        }
+    }
+
+    fun showBanner(message: String) {
+        bannerJob?.cancel()
+        _state.update { it.copy(statusBanner = message) }
+        bannerJob = viewModelScope.launch {
+            delay(2600L)
+            _state.update { it.copy(statusBanner = null) }
+        }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        levelSensor.stop()
+        stopTrackingLoop()
+        cameraController.release()
+    }
+}

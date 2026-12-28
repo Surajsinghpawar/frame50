@@ -1,0 +1,953 @@
+package com.framedmoto.camera.ui.screens
+
+import android.graphics.BitmapFactory
+import android.graphics.SurfaceTexture
+import android.view.TextureView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.AccessibilityNew
+import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.CropFree
+import androidx.compose.material.icons.rounded.FlashAuto
+import androidx.compose.material.icons.rounded.FlashOff
+import androidx.compose.material.icons.rounded.FlashOn
+import androidx.compose.material.icons.rounded.FlashlightOn
+import androidx.compose.material.icons.rounded.FlipCameraAndroid
+import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.framedmoto.camera.data.Edge50UltraProfile
+import com.framedmoto.camera.data.FlashMode
+import com.framedmoto.camera.data.GridMode
+import com.framedmoto.camera.data.LensKind
+import com.framedmoto.camera.data.NormalizedBox
+import com.framedmoto.camera.data.WhiteBalancePreset
+import com.framedmoto.camera.ui.CameraUiState
+import com.framedmoto.camera.ui.theme.FrameColors
+import com.framedmoto.camera.vision.PoseGuide
+import com.framedmoto.camera.vision.PoseLibrary
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+@Composable
+fun CameraScreen(
+    state: CameraUiState,
+    onTextureAttached: (TextureView) -> Unit,
+    onSelectLens: (LensKind) -> Unit,
+    onFlipCamera: () -> Unit,
+    onCycleAspect: () -> Unit,
+    onCycleGrid: () -> Unit,
+    onCycleFlash: () -> Unit,
+    onTapFocus: (Float, Float) -> Unit,
+    onPinchZoom: (Float) -> Unit,
+    onScanClick: () -> Unit,
+    onClearScan: () -> Unit,
+    onApplyLensSuggestion: () -> Unit,
+    onToggleDrawFrame: () -> Unit,
+    onManualFrameDrawn: (NormalizedBox) -> Unit,
+    onSelectPose: (PoseGuide?) -> Unit,
+    onPoseOpacityChange: (Float) -> Unit,
+    onSetIso: (Int?) -> Unit,
+    onSetShutter: (Long?) -> Unit,
+    onSetEvSteps: (Int) -> Unit,
+    onSetManualFocus: (Float?) -> Unit,
+    onSetWhiteBalance: (WhiteBalancePreset) -> Unit,
+    onToggleRaw: () -> Unit,
+    onCapture: () -> Unit,
+    onOpenLibrary: () -> Unit,
+    onOpenInspector: () -> Unit,
+    onOpenSettings: () -> Unit
+) {
+    var showProDrawer by remember { mutableStateOf(false) }
+    var showPoseDrawer by remember { mutableStateOf(false) }
+    var focusIndicator by remember { mutableStateOf<Offset?>(null) }
+    var dragStart by remember { mutableStateOf<Offset?>(null) }
+    var dragCurrent by remember { mutableStateOf<Offset?>(null) }
+
+    val activeLens = state.activeLens
+    val isAligned = state.trackingState?.isAligned == true
+    val shutterGlowColor = when {
+        isAligned -> FrameColors.Mint
+        state.scanResult != null -> FrameColors.Amber
+        else -> FrameColors.Cream
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(FrameColors.Bg)
+            .statusBarsPadding()
+            .navigationBarsPadding()
+    ) {
+        // Top minimal telemetry bar
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onCycleFlash) {
+                    Icon(
+                        when (state.flashMode) {
+                            FlashMode.OFF -> Icons.Rounded.FlashOff
+                            FlashMode.AUTO -> Icons.Rounded.FlashAuto
+                            FlashMode.ON -> Icons.Rounded.FlashOn
+                            FlashMode.TORCH -> Icons.Rounded.FlashlightOn
+                        },
+                        contentDescription = "Flash",
+                        tint = if (state.flashMode == FlashMode.OFF) FrameColors.Cream else FrameColors.Amber,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                Text(
+                    state.aspectRatio.label,
+                    color = FrameColors.Cream,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(FrameColors.SurfaceHigh)
+                        .clickable(onClick = onCycleAspect)
+                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    if (state.rawEnabled) "DNG" else "JPG",
+                    color = if (state.rawEnabled) FrameColors.Bg else FrameColors.Muted,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (state.rawEnabled) FrameColors.Mint else FrameColors.SurfaceHigh)
+                        .clickable(onClick = onToggleRaw)
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                )
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconButton(onClick = onCycleGrid) {
+                    Icon(
+                        Icons.Rounded.GridOn,
+                        contentDescription = "Grid",
+                        tint = if (state.gridMode == GridMode.OFF) FrameColors.Muted else FrameColors.Amber,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(onClick = onOpenInspector) {
+                    Icon(
+                        Icons.Rounded.Memory,
+                        contentDescription = "Camera2 Inspector",
+                        tint = FrameColors.Cream,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                IconButton(onClick = onOpenSettings) {
+                    Icon(
+                        Icons.Rounded.Settings,
+                        contentDescription = "Settings",
+                        tint = FrameColors.Cream,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+            }
+        }
+
+        // Viewfinder Container
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth(),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .aspectRatio(state.aspectRatio.portraitAspect.coerceIn(0.56f, 1.0f))
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.Black)
+                    .pointerInput(state.drawFrameMode) {
+                        if (state.drawFrameMode) {
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    dragStart = start
+                                    dragCurrent = start
+                                },
+                                onDrag = { change, _ ->
+                                    change.consume()
+                                    dragCurrent = change.position
+                                },
+                                onDragEnd = {
+                                    val s = dragStart
+                                    val e = dragCurrent
+                                    if (s != null && e != null && size.width > 0 && size.height > 0) {
+                                        val box = NormalizedBox(
+                                            left = min(s.x, e.x) / size.width,
+                                            top = min(s.y, e.y) / size.height,
+                                            right = max(s.x, e.x) / size.width,
+                                            bottom = max(s.y, e.y) / size.height
+                                        )
+                                        if (box.width > 0.08f && box.height > 0.08f) {
+                                            onManualFrameDrawn(box)
+                                        }
+                                    }
+                                    dragStart = null
+                                    dragCurrent = null
+                                },
+                                onDragCancel = {
+                                    dragStart = null
+                                    dragCurrent = null
+                                }
+                            )
+                        } else {
+                            detectTapGestures { pos ->
+                                if (size.width > 0 && size.height > 0) {
+                                    focusIndicator = Offset(pos.x / size.width, pos.y / size.height)
+                                    onTapFocus(pos.x / size.width, pos.y / size.height)
+                                }
+                            }
+                        }
+                    }
+                    .pointerInput(state.drawFrameMode) {
+                        if (!state.drawFrameMode) {
+                            detectTransformGestures { _, _, zoom, _ ->
+                                if (abs(zoom - 1f) > 0.02f) {
+                                    onPinchZoom(zoom)
+                                }
+                            }
+                        }
+                    }
+            ) {
+                // Live Camera2 TextureView Preview
+                AndroidView(
+                    factory = { ctx ->
+                        TextureView(ctx).apply {
+                            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                                override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                    onTextureAttached(this@apply)
+                                }
+                                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) = Unit
+                                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean = true
+                                override fun onSurfaceTextureUpdated(st: SurfaceTexture) = Unit
+                            }
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
+
+                // Viewfinder Canvas Overlay: Grid + Horizon Level + Pose Silhouette + AI Tracking Brackets
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+
+                    // Composition Grid
+                    val gridColor = Color.White.copy(alpha = 0.24f)
+                    when (state.gridMode) {
+                        GridMode.THIRDS -> {
+                            drawLine(gridColor, Offset(w / 3f, 0f), Offset(w / 3f, h), 1f)
+                            drawLine(gridColor, Offset(2f * w / 3f, 0f), Offset(2f * w / 3f, h), 1f)
+                            drawLine(gridColor, Offset(0f, h / 3f), Offset(w, h / 3f), 1f)
+                            drawLine(gridColor, Offset(0f, 2f * h / 3f), Offset(w, 2f * h / 3f), 1f)
+                        }
+                        GridMode.GOLDEN -> {
+                            val g1 = 0.382f
+                            val g2 = 0.618f
+                            drawLine(gridColor, Offset(w * g1, 0f), Offset(w * g1, h), 1f)
+                            drawLine(gridColor, Offset(w * g2, 0f), Offset(w * g2, h), 1f)
+                            drawLine(gridColor, Offset(0f, h * g1), Offset(w, h * g1), 1f)
+                            drawLine(gridColor, Offset(0f, h * g2), Offset(w, h * g2), 1f)
+                        }
+                        GridMode.DIAGONAL -> {
+                            drawLine(gridColor, Offset(0f, 0f), Offset(w, h), 1f)
+                            drawLine(gridColor, Offset(w, 0f), Offset(0f, h), 1f)
+                        }
+                        GridMode.OFF -> Unit
+                    }
+
+                    // Horizon Level Indicator
+                    val levelColor = if (state.isLevel) FrameColors.Mint.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.45f)
+                    rotate(degrees = state.rollDeg.coerceIn(-25f, 25f), pivot = Offset(w / 2f, h / 2f)) {
+                        val half = w * 0.10f
+                        drawLine(levelColor, Offset(w / 2f - half, h / 2f), Offset(w / 2f - 14f, h / 2f), 2.5f, StrokeCap.Round)
+                        drawLine(levelColor, Offset(w / 2f + 14f, h / 2f), Offset(w / 2f + half, h / 2f), 2.5f, StrokeCap.Round)
+                    }
+                    drawCircle(levelColor, radius = 3.5f, center = Offset(w / 2f, h / 2f))
+
+                    // Pose Silhouette Overlay
+                    state.activePose?.let { pose ->
+                        val pColor = FrameColors.Cream.copy(alpha = state.poseOpacity)
+                        val stroke = Stroke(width = 5f, cap = StrokeCap.Round, pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f)))
+                        drawCircle(
+                            color = pColor,
+                            radius = pose.headRadius * w,
+                            center = Offset(pose.headCenter.x * w, pose.headCenter.y * h),
+                            style = stroke
+                        )
+                        pose.joints.forEach { (a, b) ->
+                            drawLine(
+                                color = pColor,
+                                start = Offset(a.x * w, a.y * h),
+                                end = Offset(b.x * w, b.y * h),
+                                strokeWidth = 5f,
+                                cap = StrokeCap.Round,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f))
+                            )
+                        }
+                    }
+
+                    // Active Drag-to-Draw Frame
+                    val ds = dragStart
+                    val dc = dragCurrent
+                    if (ds != null && dc != null) {
+                        val l = min(ds.x, dc.x)
+                        val t = min(ds.y, dc.y)
+                        val r = max(ds.x, dc.x)
+                        val b = max(ds.y, dc.y)
+                        drawRect(
+                            color = FrameColors.Amber.copy(alpha = 0.14f),
+                            topLeft = Offset(l, t),
+                            size = Size(r - l, b - t)
+                        )
+                        drawRect(
+                            color = FrameColors.Amber,
+                            topLeft = Offset(l, t),
+                            size = Size(r - l, b - t),
+                            style = Stroke(width = 3f)
+                        )
+                    }
+
+                    // Scanned / Tracked Composition Frame Reticle
+                    val box = state.trackingState?.activeBox ?: state.scanResult?.targetBox
+                    if (box != null) {
+                        val l = box.left * w
+                        val t = box.top * h
+                        val r = box.right * w
+                        val b = box.bottom * h
+                        val corner = min(r - l, b - t) * 0.18f
+                        val c = if (isAligned) FrameColors.Mint else FrameColors.Amber
+
+                        // Subtle translucent inner mask border
+                        drawRect(
+                            color = c.copy(alpha = 0.08f),
+                            topLeft = Offset(l, t),
+                            size = Size(r - l, b - t)
+                        )
+                        // Corner brackets
+                        val sw = if (isAligned) 7f else 5.5f
+                        drawLine(c, Offset(l, t), Offset(l + corner, t), sw, StrokeCap.Round)
+                        drawLine(c, Offset(l, t), Offset(l, t + corner), sw, StrokeCap.Round)
+                        drawLine(c, Offset(r, t), Offset(r - corner, t), sw, StrokeCap.Round)
+                        drawLine(c, Offset(r, t), Offset(r, t + corner), sw, StrokeCap.Round)
+                        drawLine(c, Offset(l, b), Offset(l + corner, b), sw, StrokeCap.Round)
+                        drawLine(c, Offset(l, b), Offset(l, b - corner), sw, StrokeCap.Round)
+                        drawLine(c, Offset(r, b), Offset(r - corner, b), sw, StrokeCap.Round)
+                        drawLine(c, Offset(r, b), Offset(r, b - corner), sw, StrokeCap.Round)
+                        drawCircle(c, radius = 5f, center = Offset((l + r) / 2f, (t + b) / 2f))
+                    }
+
+                    // Tap-to-focus ring
+                    focusIndicator?.let { f ->
+                        drawCircle(
+                            color = FrameColors.Amber.copy(alpha = 0.85f),
+                            radius = 36f,
+                            center = Offset(f.x * w, f.y * h),
+                            style = Stroke(width = 2.5f)
+                        )
+                    }
+                }
+
+                // Optical spec chip at top-left of viewfinder
+                activeLens?.let { lens ->
+                    Text(
+                        "${lens.kind.focalEqMm}mm · ${lens.kind.apertureLabel} · ${lens.kind.mpLabel}",
+                        color = FrameColors.Cream,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                            .background(FrameColors.OverlayDark, RoundedCornerShape(6.dp))
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+
+                // Draw-Frame toggle & Pose toggle quick pills on right edge
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    IconButton(
+                        onClick = onToggleDrawFrame,
+                        modifier = Modifier
+                            .size(34.dp)
+                            .background(
+                                if (state.drawFrameMode) FrameColors.Amber else FrameColors.OverlayDark,
+                                CircleShape
+                            )
+                    ) {
+                        Icon(
+                            Icons.Rounded.CropFree,
+                            contentDescription = "Draw custom frame",
+                            tint = if (state.drawFrameMode) FrameColors.Bg else FrameColors.Cream,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    IconButton(
+                        onClick = { showPoseDrawer = !showPoseDrawer; if (showPoseDrawer) showProDrawer = false },
+                        modifier = Modifier
+                            .size(34.dp)
+                            .background(
+                                if (state.activePose != null || showPoseDrawer) FrameColors.Amber else FrameColors.OverlayDark,
+                                CircleShape
+                            )
+                    ) {
+                        Icon(
+                            Icons.Rounded.AccessibilityNew,
+                            contentDescription = "Pose guides",
+                            tint = if (state.activePose != null || showPoseDrawer) FrameColors.Bg else FrameColors.Cream,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                }
+
+                // Active AI Scan coaching card inside bottom of viewfinder
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.scanResult != null,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(10.dp)
+                ) {
+                    state.scanResult?.let { scan ->
+                        val curLens = state.activeLens?.kind
+                        val needsLensSwitch = curLens != null && curLens != scan.recommendedLens
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(FrameColors.OverlayDark, RoundedCornerShape(12.dp))
+                                .border(
+                                    1.dp,
+                                    if (isAligned) FrameColors.Mint else FrameColors.Amber.copy(alpha = 0.7f),
+                                    RoundedCornerShape(12.dp)
+                                )
+                                .padding(horizontal = 12.dp, vertical = 9.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    state.trackingState?.nudgeText ?: scan.subjectLabel.uppercase(),
+                                    color = if (isAligned) FrameColors.Mint else FrameColors.Amber,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    letterSpacing = 0.6.sp
+                                )
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        "${scan.source.label} · ${(scan.confidence * 100).toInt()}%",
+                                        color = FrameColors.Muted,
+                                        fontSize = 9.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                    Spacer(Modifier.width(6.dp))
+                                    Icon(
+                                        Icons.Rounded.Close,
+                                        contentDescription = "Clear scan",
+                                        tint = FrameColors.Muted,
+                                        modifier = Modifier
+                                            .size(16.dp)
+                                            .clickable(onClick = onClearScan)
+                                    )
+                                }
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            Text(scan.instruction, color = FrameColors.Cream, fontSize = 12.sp)
+                            if (needsLensSwitch) {
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    "TAP TO SWITCH → ${scan.recommendedLens.zoomLabel} (${scan.recommendedLens.shortSpec})",
+                                    color = FrameColors.Bg,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier
+                                        .background(FrameColors.Amber, RoundedCornerShape(6.dp))
+                                        .clickable(onClick = onApplyLensSuggestion)
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Ephemeral status banner or camera error
+                val msg = state.cameraError ?: state.statusBanner
+                if (msg != null && state.scanResult == null) {
+                    Text(
+                        msg,
+                        color = if (state.cameraError != null) FrameColors.Danger else FrameColors.Cream,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 12.dp)
+                            .background(FrameColors.OverlayDark, RoundedCornerShape(8.dp))
+                            .padding(horizontal = 10.dp, vertical = 5.dp)
+                    )
+                }
+            }
+        }
+
+        // Optional Slide-Up Pose Library Drawer
+        AnimatedVisibility(visible = showPoseDrawer) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(FrameColors.Surface)
+                    .padding(vertical = 8.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        "POSE GUIDES",
+                        color = FrameColors.Amber,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 1.sp
+                    )
+                    Text(
+                        "OFF",
+                        color = FrameColors.Muted,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.clickable { onSelectPose(null) }
+                    )
+                }
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(PoseLibrary.poses) { pose ->
+                        val active = state.activePose?.id == pose.id
+                        Column(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (active) FrameColors.Amber else FrameColors.SurfaceHigh)
+                                .clickable { onSelectPose(if (active) null else pose) }
+                                .padding(horizontal = 12.dp, vertical = 7.dp)
+                        ) {
+                            Text(
+                                pose.title,
+                                color = if (active) FrameColors.Bg else FrameColors.Cream,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                "${pose.category} · ${pose.bestLens.focalEqMm}mm",
+                                color = if (active) FrameColors.Bg.copy(alpha = 0.8f) else FrameColors.Muted,
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace
+                            )
+                        }
+                    }
+                }
+                if (state.activePose != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Opacity", color = FrameColors.Muted, fontSize = 10.sp)
+                        Slider(
+                            value = state.poseOpacity,
+                            onValueChange = onPoseOpacityChange,
+                            valueRange = 0.2f..0.9f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = FrameColors.Amber,
+                                activeTrackColor = FrameColors.Amber
+                            ),
+                            modifier = Modifier.weight(1f).padding(horizontal = 8.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Optional Slide-Up Pro Manual Control Drawer
+        AnimatedVisibility(visible = showProDrawer) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(FrameColors.Surface)
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                // ISO Stops
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("ISO", color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(Edge50UltraProfile.ISO_STOPS) { (label, value) ->
+                            val selected = (value == -1 && state.isoManual == null) || state.isoManual == value
+                            Chip(label, selected) { onSetIso(if (value == -1) null else value) }
+                        }
+                    }
+                }
+                // Shutter Speed Stops
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("SS", color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(Edge50UltraProfile.SHUTTER_STOPS_NS) { (label, value) ->
+                            val selected = (value == -1L && state.shutterNsManual == null) || state.shutterNsManual == value
+                            Chip(label, selected) { onSetShutter(if (value == -1L) null else value) }
+                        }
+                    }
+                }
+                // White Balance Presets
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("WB", color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        items(WhiteBalancePreset.entries) { wb ->
+                            Chip(wb.label, state.wbPreset == wb) { onSetWhiteBalance(wb) }
+                        }
+                    }
+                }
+                // EV Exposure Bias + Manual Focus
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    val evMin = activeLens?.evMin ?: -6
+                    val evMax = activeLens?.evMax ?: 6
+                    val evStep = activeLens?.evStep ?: (1f / 3f)
+                    Text(
+                        String.format(Locale.US, "EV %+.1f", state.evSteps * evStep),
+                        color = FrameColors.Cream,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        modifier = Modifier.width(56.dp)
+                    )
+                    Slider(
+                        value = state.evSteps.toFloat(),
+                        onValueChange = { onSetEvSteps(it.toInt()) },
+                        valueRange = evMin.toFloat()..evMax.toFloat(),
+                        colors = SliderDefaults.colors(
+                            thumbColor = FrameColors.Amber,
+                            activeTrackColor = FrameColors.Amber
+                        ),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if ((activeLens?.minFocusDistance ?: 0f) > 0f) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            if (state.manualFocusNormalized == null) "AF" else "MF",
+                            color = FrameColors.Amber,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier
+                                .width(56.dp)
+                                .clickable { onSetManualFocus(null) }
+                        )
+                        Slider(
+                            value = state.manualFocusNormalized ?: 0f,
+                            onValueChange = { onSetManualFocus(it) },
+                            valueRange = 0f..1f,
+                            colors = SliderDefaults.colors(
+                                thumbColor = FrameColors.Cream,
+                                activeTrackColor = FrameColors.Cream
+                            ),
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Optical Lens Switcher Row (0.5x 12mm · 1x 23mm · 3x 72mm) + Scan Button
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .background(FrameColors.SurfaceHigh, RoundedCornerShape(22.dp))
+                    .padding(3.dp),
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                listOf(LensKind.ULTRAWIDE, LensKind.WIDE, LensKind.TELEPHOTO).forEach { kind ->
+                    val selected = activeLens?.kind == kind
+                    Column(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(18.dp))
+                            .background(if (selected) FrameColors.Amber else Color.Transparent)
+                            .clickable { onSelectLens(kind) }
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            kind.zoomLabel,
+                            color = if (selected) FrameColors.Bg else FrameColors.Cream,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                        Text(
+                            "${kind.focalEqMm}mm",
+                            color = if (selected) FrameColors.Bg.copy(alpha = 0.8f) else FrameColors.Muted,
+                            fontSize = 8.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
+                }
+            }
+
+            // ✦ SCAN Button (Hybrid On-Device CV / Gemini Vision)
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(22.dp))
+                    .background(FrameColors.SurfaceHigh)
+                    .border(
+                        1.5.dp,
+                        if (state.scanResult != null) FrameColors.Mint else FrameColors.Amber,
+                        RoundedCornerShape(22.dp)
+                    )
+                    .clickable(enabled = !state.isScanning, onClick = onScanClick)
+                    .padding(horizontal = 14.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                if (state.isScanning) {
+                    CircularProgressIndicator(
+                        color = FrameColors.Amber,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp)
+                    )
+                } else {
+                    Icon(
+                        Icons.Rounded.AutoAwesome,
+                        contentDescription = "Scan composition",
+                        tint = if (state.scanResult != null) FrameColors.Mint else FrameColors.Amber,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    if (state.isScanning) "SCAN..." else "SCAN",
+                    color = FrameColors.Cream,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.8.sp
+                )
+            }
+        }
+
+        // Bottom Shutter Deck
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 24.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Library thumbnail button
+            val latest = state.libraryRecords.firstOrNull()
+            val thumbBmp = remember(latest?.thumbPath) {
+                latest?.let { runCatching { BitmapFactory.decodeFile(it.thumbPath)?.asImageBitmap() }.getOrNull() }
+            }
+            Box(
+                modifier = Modifier
+                    .size(48.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(FrameColors.SurfaceHigh)
+                    .border(1.dp, FrameColors.Border, RoundedCornerShape(10.dp))
+                    .clickable(onClick = onOpenLibrary),
+                contentAlignment = Alignment.Center
+            ) {
+                if (thumbBmp != null) {
+                    Image(
+                        bitmap = thumbBmp,
+                        contentDescription = "Library",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Library", tint = FrameColors.Cream)
+                }
+            }
+
+            // Pro Manual Drawer toggle
+            IconButton(
+                onClick = { showProDrawer = !showProDrawer; if (showProDrawer) showPoseDrawer = false },
+                modifier = Modifier
+                    .size(44.dp)
+                    .background(
+                        if (showProDrawer) FrameColors.Amber else FrameColors.SurfaceHigh,
+                        CircleShape
+                    )
+            ) {
+                Icon(
+                    Icons.Rounded.Tune,
+                    contentDescription = "Manual Pro controls",
+                    tint = if (showProDrawer) FrameColors.Bg else FrameColors.Cream
+                )
+            }
+
+            // Shutter Button (lights up Mint when aligned + level)
+            Box(
+                modifier = Modifier
+                    .size(74.dp)
+                    .clip(CircleShape)
+                    .border(3.5.dp, shutterGlowColor, CircleShape)
+                    .clickable(enabled = !state.isCapturing, onClick = onCapture)
+                    .padding(6.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(
+                            if (state.isCapturing) FrameColors.Amber else shutterGlowColor,
+                            CircleShape
+                        )
+                )
+            }
+
+            // Front 21mm PDAF Selfie flip
+            IconButton(
+                onClick = onFlipCamera,
+                modifier = Modifier
+                    .size(44.dp)
+                    .background(
+                        if (activeLens?.kind?.isFront == true) FrameColors.Amber else FrameColors.SurfaceHigh,
+                        CircleShape
+                    )
+            ) {
+                Icon(
+                    Icons.Rounded.FlipCameraAndroid,
+                    contentDescription = "Flip front/rear camera",
+                    tint = if (activeLens?.kind?.isFront == true) FrameColors.Bg else FrameColors.Cream
+                )
+            }
+
+            // Quick spacer balance / count indicator
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.width(48.dp)
+            ) {
+                Text(
+                    "${state.libraryRecords.size}",
+                    color = FrameColors.Cream,
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    "SHOTS",
+                    color = FrameColors.Muted,
+                    fontSize = 8.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
+    Text(
+        label,
+        color = if (selected) FrameColors.Bg else FrameColors.Cream,
+        fontSize = 10.sp,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(if (selected) FrameColors.Amber else FrameColors.SurfaceHigh)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 5.dp)
+    )
+}

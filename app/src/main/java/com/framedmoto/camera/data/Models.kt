@@ -1,0 +1,261 @@
+package com.framedmoto.camera.data
+
+import android.graphics.RectF
+
+enum class LensKind(
+    val zoomLabel: String,
+    val focalEqMm: Int,
+    val apertureLabel: String,
+    val sensorName: String,
+    val mpLabel: String,
+    val isFront: Boolean = false
+) {
+    ULTRAWIDE(
+        zoomLabel = "0.5×",
+        focalEqMm = 12,
+        apertureLabel = "f/2.0",
+        sensorName = "50MP UW · 122° Macro",
+        mpLabel = "50MP"
+    ),
+    WIDE(
+        zoomLabel = "1×",
+        focalEqMm = 23,
+        apertureLabel = "f/1.6",
+        sensorName = "OV50H · 1/1.3\" OIS",
+        mpLabel = "50MP"
+    ),
+    TELEPHOTO(
+        zoomLabel = "3×",
+        focalEqMm = 72,
+        apertureLabel = "f/2.4",
+        sensorName = "64MP Periscope OIS",
+        mpLabel = "64MP"
+    ),
+    SELFIE(
+        zoomLabel = "1×",
+        focalEqMm = 21,
+        apertureLabel = "f/1.9",
+        sensorName = "50MP Front PDAF",
+        mpLabel = "50MP",
+        isFront = true
+    );
+
+    val shortSpec: String get() = "${focalEqMm}mm $apertureLabel"
+}
+
+data class ResolvedLens(
+    val kind: LensKind,
+    val cameraId: String,
+    val physicalCameraId: String? = null,
+    val zoomRatio: Float = 1.0f,
+    val isVirtualZoomFallback: Boolean = false,
+    val supportsRaw: Boolean = false,
+    val supportsManualSensor: Boolean = false,
+    val supportsOis: Boolean = false,
+    val isoMin: Int = 50,
+    val isoMax: Int = 3200,
+    val exposureMinNs: Long = 1_000_000L / 6000L,
+    val exposureMaxNs: Long = 1_000_000_000L / 4L,
+    val evMin: Int = -6,
+    val evMax: Int = 6,
+    val evStep: Float = 1f / 3f,
+    val minFocusDistance: Float = 0f,
+    val maxJpegWidth: Int = 4080,
+    val maxJpegHeight: Int = 3072,
+    val maxRawWidth: Int = 0,
+    val maxRawHeight: Int = 0,
+    val physicalFocalMm: Float = 0f,
+    val aperture: Float = 0f,
+    val hardwareLevel: String = "UNKNOWN"
+)
+
+data class CameraCapabilityInfo(
+    val cameraId: String,
+    val facing: String,
+    val hardwareLevel: String,
+    val isLogicalMultiCam: Boolean,
+    val physicalIds: List<String>,
+    val focalLengthsMm: List<Float>,
+    val apertures: List<Float>,
+    val zoomRange: String,
+    val hasRawDng: Boolean,
+    val hasManualSensor: Boolean,
+    val hasOis: Boolean,
+    val isoRange: String,
+    val shutterRange: String,
+    val evRange: String,
+    val maxJpegSize: String,
+    val maxRawSize: String,
+    val activeArraySize: String,
+    val mappedLensLabel: String,
+    val notes: String = ""
+)
+
+enum class AspectRatioMode(val label: String, val ratioWidth: Float, val ratioHeight: Float) {
+    R3_4("3:4", 3f, 4f),
+    R4_5("4:5", 4f, 5f),
+    R1_1("1:1", 1f, 1f),
+    R9_16("9:16", 9f, 16f);
+
+    /** Width / Height when held in portrait */
+    val portraitAspect: Float get() = ratioWidth / ratioHeight
+}
+
+enum class GridMode(val label: String) {
+    OFF("Off"),
+    THIRDS("3×3"),
+    GOLDEN("Φ"),
+    DIAGONAL("╳")
+}
+
+enum class FlashMode(val label: String) {
+    OFF("Off"),
+    AUTO("Auto"),
+    ON("On"),
+    TORCH("Torch")
+}
+
+enum class WhiteBalancePreset(val label: String, val awbModeName: String) {
+    AUTO("AWB", "AUTO"),
+    DAYLIGHT("Day", "DAYLIGHT"),
+    CLOUDY("Cloud", "CLOUDY_DAYLIGHT"),
+    TUNGSTEN("Tung", "INCANDESCENT"),
+    FLUORESCENT("Fluor", "FLUORESCENT"),
+    SHADE("Shade", "SHADE")
+}
+
+data class NormalizedBox(
+    val left: Float,
+    val top: Float,
+    val right: Float,
+    val bottom: Float
+) {
+    val width: Float get() = (right - left).coerceAtLeast(0.05f)
+    val height: Float get() = (bottom - top).coerceAtLeast(0.05f)
+    val centerX: Float get() = (left + right) * 0.5f
+    val centerY: Float get() = (top + bottom) * 0.5f
+
+    fun toRectF(): RectF = RectF(left, top, right, bottom)
+
+    fun clamped(): NormalizedBox {
+        val l = left.coerceIn(0.02f, 0.90f)
+        val t = top.coerceIn(0.02f, 0.90f)
+        val r = right.coerceIn(l + 0.08f, 0.98f)
+        val b = bottom.coerceIn(t + 0.08f, 0.98f)
+        return NormalizedBox(l, t, r, b)
+    }
+}
+
+enum class ScanSource(val label: String) {
+    ON_DEVICE("On-Device CV"),
+    GEMINI_AI("Gemini Vision"),
+    MANUAL("Your Frame")
+}
+
+data class ScanResult(
+    val targetBox: NormalizedBox,
+    val recommendedLens: LensKind,
+    val recommendedZoomRatio: Float,
+    val recommendedEv: Float,
+    val recommendedAspect: AspectRatioMode,
+    val instruction: String,
+    val subjectLabel: String,
+    val confidence: Float,
+    val source: ScanSource,
+    val compositionRule: String = "Rule of Thirds"
+)
+
+data class TrackingState(
+    val activeBox: NormalizedBox,
+    val alignmentScore: Float, // 0..1
+    val isAligned: Boolean,
+    val nudgeText: String,
+    val deltaX: Float, // negative = move left, positive = move right
+    val deltaY: Float, // negative = move up, positive = move down
+    val isLevel: Boolean
+)
+
+enum class FrameStyle(val label: String) {
+    PLAIN("Plain"),
+    WHITE("White"),
+    PAPER("Paper"),
+    BLACK("Black"),
+    NEGATIVE("Negative"),
+    SPECS("Specs")
+}
+
+data class EditRecipe(
+    val lookId: String = "natural",
+    // Light (-1f..1f unless noted)
+    val exposure: Float = 0f,     // -1..1 (~ ±2 stops)
+    val contrast: Float = 0f,     // -1..1
+    val highlights: Float = 0f,   // -1..1
+    val shadows: Float = 0f,      // -1..1
+    val whites: Float = 0f,       // -1..1
+    val blacks: Float = 0f,       // -1..1
+    val fade: Float = 0f,         // 0..1
+    val temperature: Float = 0f,  // -1..1 (cool..warm)
+    val tint: Float = 0f,         // -1..1 (green..magenta)
+    // Color
+    val saturation: Float = 0f,   // -1..1
+    val vibrance: Float = 0f,     // -1..1
+    val shadowTint: Float = 0f,   // -1..1 (cool teal .. warm amber)
+    val highlightTint: Float = 0f,// -1..1 (cool .. golden)
+    val isMonochrome: Boolean = false,
+    // Film Effects (0f..1f)
+    val grain: Float = 0f,
+    val halation: Float = 0f,
+    val glow: Float = 0f,
+    val lightLeak: Float = 0f,
+    val vignette: Float = 0f,
+    val dust: Float = 0f,
+    // Finishing
+    val frameStyle: FrameStyle = FrameStyle.PLAIN,
+    val showDateStamp: Boolean = false,
+    val aspectCrop: AspectRatioMode? = null,
+    val seed: Int = 42
+)
+
+data class FilmLook(
+    val id: String,
+    val name: String,
+    val subtitle: String,
+    val accentHex: Long,
+    val recipe: EditRecipe
+)
+
+data class ShotExifSpecs(
+    val deviceLabel: String = "EDGE 50 ULTRA",
+    val lensName: String = "OV50H",
+    val focalEqMm: Int = 23,
+    val aperture: String = "f/1.6",
+    val shutterLabel: String = "1/125s",
+    val iso: Int = 100,
+    val evLabel: String = "EV 0.0",
+    val captureTimeMillis: Long = System.currentTimeMillis(),
+    val isRawCaptured: Boolean = false,
+    val isImported: Boolean = false
+) {
+    val compactSpecLine: String
+        get() = "$lensName · ${focalEqMm}mm · $aperture · $shutterLabel · ISO $iso · $evLabel"
+}
+
+data class CapturedPhotoRecord(
+    val id: String,
+    val originalPath: String,
+    val rawDngPath: String? = null,
+    val thumbPath: String,
+    val recipe: EditRecipe,
+    val specs: ShotExifSpecs,
+    val createdAt: Long
+)
+
+data class AppSettings(
+    val geminiApiKey: String = "",
+    val useCloudAiWhenAvailable: Boolean = false,
+    val defaultAspect: AspectRatioMode = AspectRatioMode.R4_5,
+    val captureRawWhenSupported: Boolean = false,
+    val defaultDateStamp: Boolean = false,
+    val autoOpenDevelop: Boolean = true,
+    val hapticsEnabled: Boolean = true
+)

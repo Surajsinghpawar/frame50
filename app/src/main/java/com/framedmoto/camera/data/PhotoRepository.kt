@@ -1,0 +1,392 @@
+package com.framedmoto.camera.data
+
+import android.content.ContentValues
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.MediaStore
+import androidx.core.content.FileProvider
+import androidx.exifinterface.media.ExifInterface
+import com.framedmoto.camera.editor.FilmLabEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+
+class PhotoRepository(private val context: Context) {
+
+    private val capturesDir: File
+        get() = File(context.filesDir, "captures").apply { mkdirs() }
+
+    private val exportsCacheDir: File
+        get() = File(context.cacheDir, "exports").apply { mkdirs() }
+
+    suspend fun saveCapture(
+        jpegBytes: ByteArray,
+        specs: ShotExifSpecs,
+        initialRecipe: EditRecipe,
+        rawDngBytes: ByteArray? = null,
+        rotationCorrectionDeg: Int = 0
+    ): CapturedPhotoRecord = withContext(Dispatchers.IO) {
+        val id = "f50_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        val dir = File(capturesDir, id).apply { mkdirs() }
+        val originalFile = File(dir, "original.jpg")
+
+        // Write JPEG, applying orientation baking only if needed for consistent editing
+        originalFile.writeBytes(jpegBytes)
+        val exifOrientation = readExifRotation(originalFile.absolutePath)
+        val totalRotation = (exifOrientation + rotationCorrectionDeg) % 360
+        if (totalRotation != 0) {
+            val decoded = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size)
+            if (decoded != null) {
+                val matrix = Matrix().apply { postRotate(totalRotation.toFloat()) }
+                val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+                FileOutputStream(originalFile).use { out ->
+                    rotated.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                }
+                if (rotated != decoded) decoded.recycle()
+                rotated.recycle()
+            }
+        }
+
+        val rawFile: File? = if (rawDngBytes != null && rawDngBytes.isNotEmpty()) {
+            File(dir, "original.dng").also { it.writeBytes(rawDngBytes) }
+        } else null
+
+        val thumbFile = File(dir, "thumb.jpg")
+        createThumbnail(originalFile, thumbFile, maxEdge = 480)
+
+        val record = CapturedPhotoRecord(
+            id = id,
+            originalPath = originalFile.absolutePath,
+            rawDngPath = rawFile?.absolutePath,
+            thumbPath = thumbFile.absolutePath,
+            recipe = initialRecipe,
+            specs = specs,
+            createdAt = System.currentTimeMillis()
+        )
+        writeJsonFiles(dir, record)
+        record
+    }
+
+    suspend fun importFromUri(uri: Uri, defaultRecipe: EditRecipe): CapturedPhotoRecord? =
+        withContext(Dispatchers.IO) {
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                ?: return@withContext null
+            val tmpFile = File.createTempFile("import_", ".jpg", context.cacheDir)
+            try {
+                tmpFile.writeBytes(bytes)
+                val exif = runCatching { ExifInterface(tmpFile.absolutePath) }.getOrNull()
+                val focal35 = exif?.getAttributeInt(ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM, 0) ?: 0
+                val fNumber = exif?.getAttributeDouble(ExifInterface.TAG_F_NUMBER, 0.0) ?: 0.0
+                val iso = exif?.getAttributeInt(ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY, 0) ?: 0
+                val exposure = exif?.getAttributeDouble(ExifInterface.TAG_EXPOSURE_TIME, 0.0) ?: 0.0
+                val model = exif?.getAttribute(ExifInterface.TAG_MODEL)?.take(18)?.uppercase() ?: "IMPORTED"
+                val shutterStr = if (exposure > 0) {
+                    Edge50UltraProfile.formatShutter((exposure * 1_000_000_000.0).toLong())
+                } else "Auto"
+                val specs = ShotExifSpecs(
+                    deviceLabel = model,
+                    lensName = "GALLERY",
+                    focalEqMm = if (focal35 > 0) focal35 else 23,
+                    aperture = if (fNumber > 0) String.format(Locale.US, "f/%.1f", fNumber) else "f/1.6",
+                    shutterLabel = shutterStr,
+                    iso = if (iso > 0) iso else 100,
+                    evLabel = "EV 0.0",
+                    captureTimeMillis = System.currentTimeMillis(),
+                    isImported = true
+                )
+                saveCapture(bytes, specs, defaultRecipe)
+            } finally {
+                tmpFile.delete()
+            }
+        }
+
+    suspend fun updateRecipe(record: CapturedPhotoRecord, newRecipe: EditRecipe): CapturedPhotoRecord =
+        withContext(Dispatchers.IO) {
+            val updated = record.copy(recipe = newRecipe)
+            val dir = File(capturesDir, record.id)
+            if (dir.exists()) {
+                writeJsonFiles(dir, updated)
+                // Re-render lightweight thumbnail reflecting the saved film look
+                val src = loadScaledBitmap(record.originalPath, maxEdge = 480)
+                if (src != null) {
+                    val edited = FilmLabEngine.render(src, newRecipe, record.specs, isPreview = true)
+                    FileOutputStream(File(record.thumbPath)).use { out ->
+                        edited.compress(Bitmap.CompressFormat.JPEG, 86, out)
+                    }
+                    if (edited != src) src.recycle()
+                    edited.recycle()
+                }
+            }
+            updated
+        }
+
+    suspend fun loadAll(): List<CapturedPhotoRecord> = withContext(Dispatchers.IO) {
+        val dirs = capturesDir.listFiles()?.filter { it.isDirectory } ?: return@withContext emptyList()
+        dirs.mapNotNull { dir -> readRecord(dir) }.sortedByDescending { it.createdAt }
+    }
+
+    suspend fun deleteRecord(record: CapturedPhotoRecord) = withContext(Dispatchers.IO) {
+        File(capturesDir, record.id).deleteRecursively()
+    }
+
+    suspend fun exportToGallery(record: CapturedPhotoRecord, recipe: EditRecipe): Uri? =
+        withContext(Dispatchers.IO) {
+            val src = loadScaledBitmap(record.originalPath, maxEdge = 3200) ?: return@withContext null
+            val rendered = FilmLabEngine.render(src, recipe, record.specs, isPreview = false)
+            if (rendered != src) src.recycle()
+
+            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+            val filename = "FRAME50_${stamp}_${recipe.lookId.uppercase()}.jpg"
+
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Frame50")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+
+            val resolver = context.contentResolver
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+            if (uri != null) {
+                resolver.openOutputStream(uri)?.use { out ->
+                    rendered.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    resolver.update(uri, values, null, null)
+                }
+            }
+            rendered.recycle()
+
+            // Also copy DNG sidecar if present
+            if (record.rawDngPath != null) {
+                val dngFile = File(record.rawDngPath)
+                if (dngFile.exists()) {
+                    val dngValues = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, "FRAME50_${stamp}.dng")
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/x-adobe-dng")
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Frame50")
+                            put(MediaStore.Images.Media.IS_PENDING, 1)
+                        }
+                    }
+                    val dngUri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, dngValues)
+                    if (dngUri != null) {
+                        resolver.openOutputStream(dngUri)?.use { out ->
+                            dngFile.inputStream().use { it.copyTo(out) }
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                            dngValues.clear()
+                            dngValues.put(MediaStore.Images.Media.IS_PENDING, 0)
+                            resolver.update(dngUri, dngValues, null, null)
+                        }
+                    }
+                }
+            }
+            uri
+        }
+
+    suspend fun createShareIntent(record: CapturedPhotoRecord, recipe: EditRecipe): Intent? =
+        withContext(Dispatchers.IO) {
+            val src = loadScaledBitmap(record.originalPath, maxEdge = 2048) ?: return@withContext null
+            val rendered = FilmLabEngine.render(src, recipe, record.specs, isPreview = false)
+            if (rendered != src) src.recycle()
+
+            val outFile = File(exportsCacheDir, "share_${record.id}.jpg")
+            FileOutputStream(outFile).use { out ->
+                rendered.compress(Bitmap.CompressFormat.JPEG, 92, out)
+            }
+            rendered.recycle()
+
+            val uri = FileProvider.getUriForFile(
+                context,
+                "${context.packageName}.fileprovider",
+                outFile
+            )
+            Intent(Intent.ACTION_SEND).apply {
+                type = "image/jpeg"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+
+    fun loadScaledBitmap(path: String, maxEdge: Int): Bitmap? {
+        val file = File(path)
+        if (!file.exists()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, bounds)
+        var sample = 1
+        val largest = maxOf(bounds.outWidth, bounds.outHeight)
+        while (largest / sample > maxEdge * 1.4f) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.ARGB_8888
+        }
+        val raw = BitmapFactory.decodeFile(path, opts) ?: return null
+        val maxSide = maxOf(raw.width, raw.height)
+        if (maxSide <= maxEdge) return raw
+        val scale = maxEdge.toFloat() / maxSide
+        val w = (raw.width * scale).toInt().coerceAtLeast(1)
+        val h = (raw.height * scale).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(raw, w, h, true)
+        if (scaled != raw) raw.recycle()
+        return scaled
+    }
+
+    private fun createThumbnail(source: File, target: File, maxEdge: Int) {
+        val bmp = loadScaledBitmap(source.absolutePath, maxEdge) ?: return
+        FileOutputStream(target).use { out ->
+            bmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+        }
+        bmp.recycle()
+    }
+
+    private fun readExifRotation(path: String): Int {
+        return runCatching {
+            when (ExifInterface(path).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                else -> 0
+            }
+        }.getOrDefault(0)
+    }
+
+    private fun writeJsonFiles(dir: File, record: CapturedPhotoRecord) {
+        val r = record.recipe
+        val recipeJson = JSONObject().apply {
+            put("lookId", r.lookId)
+            put("exposure", r.exposure)
+            put("contrast", r.contrast)
+            put("highlights", r.highlights)
+            put("shadows", r.shadows)
+            put("whites", r.whites)
+            put("blacks", r.blacks)
+            put("fade", r.fade)
+            put("temperature", r.temperature)
+            put("tint", r.tint)
+            put("saturation", r.saturation)
+            put("vibrance", r.vibrance)
+            put("shadowTint", r.shadowTint)
+            put("highlightTint", r.highlightTint)
+            put("isMonochrome", r.isMonochrome)
+            put("grain", r.grain)
+            put("halation", r.halation)
+            put("glow", r.glow)
+            put("lightLeak", r.lightLeak)
+            put("vignette", r.vignette)
+            put("dust", r.dust)
+            put("frameStyle", r.frameStyle.name)
+            put("showDateStamp", r.showDateStamp)
+            put("aspectCrop", r.aspectCrop?.name ?: "")
+            put("seed", r.seed)
+        }
+        File(dir, "recipe.json").writeText(recipeJson.toString(2))
+
+        val s = record.specs
+        val metaJson = JSONObject().apply {
+            put("id", record.id)
+            put("createdAt", record.createdAt)
+            put("hasRaw", record.rawDngPath != null)
+            put("deviceLabel", s.deviceLabel)
+            put("lensName", s.lensName)
+            put("focalEqMm", s.focalEqMm)
+            put("aperture", s.aperture)
+            put("shutterLabel", s.shutterLabel)
+            put("iso", s.iso)
+            put("evLabel", s.evLabel)
+            put("captureTimeMillis", s.captureTimeMillis)
+            put("isRawCaptured", s.isRawCaptured)
+            put("isImported", s.isImported)
+        }
+        File(dir, "metadata.json").writeText(metaJson.toString(2))
+    }
+
+    private fun readRecord(dir: File): CapturedPhotoRecord? = runCatching {
+        val original = File(dir, "original.jpg")
+        val thumb = File(dir, "thumb.jpg")
+        val metaFile = File(dir, "metadata.json")
+        if (!original.exists() || !metaFile.exists()) return null
+
+        val m = JSONObject(metaFile.readText())
+        val specs = ShotExifSpecs(
+            deviceLabel = m.optString("deviceLabel", "EDGE 50 ULTRA"),
+            lensName = m.optString("lensName", "OV50H"),
+            focalEqMm = m.optInt("focalEqMm", 23),
+            aperture = m.optString("aperture", "f/1.6"),
+            shutterLabel = m.optString("shutterLabel", "1/125s"),
+            iso = m.optInt("iso", 100),
+            evLabel = m.optString("evLabel", "EV 0.0"),
+            captureTimeMillis = m.optLong("captureTimeMillis", m.optLong("createdAt")),
+            isRawCaptured = m.optBoolean("isRawCaptured", false),
+            isImported = m.optBoolean("isImported", false)
+        )
+
+        val recipeFile = File(dir, "recipe.json")
+        val recipe = if (recipeFile.exists()) {
+            val j = JSONObject(recipeFile.readText())
+            EditRecipe(
+                lookId = j.optString("lookId", "natural"),
+                exposure = j.optDouble("exposure", 0.0).toFloat(),
+                contrast = j.optDouble("contrast", 0.0).toFloat(),
+                highlights = j.optDouble("highlights", 0.0).toFloat(),
+                shadows = j.optDouble("shadows", 0.0).toFloat(),
+                whites = j.optDouble("whites", 0.0).toFloat(),
+                blacks = j.optDouble("blacks", 0.0).toFloat(),
+                fade = j.optDouble("fade", 0.0).toFloat(),
+                temperature = j.optDouble("temperature", 0.0).toFloat(),
+                tint = j.optDouble("tint", 0.0).toFloat(),
+                saturation = j.optDouble("saturation", 0.0).toFloat(),
+                vibrance = j.optDouble("vibrance", 0.0).toFloat(),
+                shadowTint = j.optDouble("shadowTint", 0.0).toFloat(),
+                highlightTint = j.optDouble("highlightTint", 0.0).toFloat(),
+                isMonochrome = j.optBoolean("isMonochrome", false),
+                grain = j.optDouble("grain", 0.0).toFloat(),
+                halation = j.optDouble("halation", 0.0).toFloat(),
+                glow = j.optDouble("glow", 0.0).toFloat(),
+                lightLeak = j.optDouble("lightLeak", 0.0).toFloat(),
+                vignette = j.optDouble("vignette", 0.0).toFloat(),
+                dust = j.optDouble("dust", 0.0).toFloat(),
+                frameStyle = runCatching {
+                    FrameStyle.valueOf(j.optString("frameStyle", FrameStyle.PLAIN.name))
+                }.getOrDefault(FrameStyle.PLAIN),
+                showDateStamp = j.optBoolean("showDateStamp", false),
+                aspectCrop = j.optString("aspectCrop", "").takeIf { it.isNotEmpty() }?.let {
+                    runCatching { AspectRatioMode.valueOf(it) }.getOrNull()
+                },
+                seed = j.optInt("seed", 42)
+            )
+        } else EditRecipe()
+
+        val rawDng = File(dir, "original.dng").takeIf { it.exists() }?.absolutePath
+        CapturedPhotoRecord(
+            id = m.optString("id", dir.name),
+            originalPath = original.absolutePath,
+            rawDngPath = rawDng,
+            thumbPath = if (thumb.exists()) thumb.absolutePath else original.absolutePath,
+            recipe = recipe,
+            specs = specs,
+            createdAt = m.optLong("createdAt", System.currentTimeMillis())
+        )
+    }.getOrNull()
+}
