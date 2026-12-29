@@ -228,13 +228,25 @@ object NightStackEngine {
             Core.LUT(ch[0], lut, lumaLifted)
             lut.release()
 
-            // Mild CLAHE for crisp local micro-contrast in dark rooms
-            val clahe = Imgproc.createCLAHE(1.8, Size(8.0, 8.0))
-            val lClahe = Mat()
-            clahe.apply(lumaLifted, lClahe)
-            Core.addWeighted(lumaLifted, 0.58, lClahe, 0.42, 0.0, ch[0])
+            // Mild CLAHE at half-resolution for fast, halo-free local micro-contrast in dark rooms
+            val lSmall = Mat()
+            val lClaheSmall = Mat()
+            val lDeltaSmall = Mat()
+            val lDeltaFull = Mat()
+            Imgproc.resize(lumaLifted, lSmall, halfSize, 0.0, 0.0, Imgproc.INTER_AREA)
+            val clahe = Imgproc.createCLAHE(1.8, Size(6.0, 6.0))
+            clahe.apply(lSmall, lClaheSmall)
+            // Compute signed delta at 0.5× and upscale cleanly onto full-res luma
+            lSmall.convertTo(lSmall, CvType.CV_16SC1)
+            lClaheSmall.convertTo(lClaheSmall, CvType.CV_16SC1)
+            Core.subtract(lClaheSmall, lSmall, lDeltaSmall)
+            Imgproc.resize(lDeltaSmall, lDeltaFull, Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            val luma16 = Mat()
+            lumaLifted.convertTo(luma16, CvType.CV_16SC1)
+            Core.addWeighted(luma16, 1.0, lDeltaFull, 0.42, 0.0, luma16)
+            luma16.convertTo(ch[0], CvType.CV_8UC1)
+            lSmall.release(); lClaheSmall.release(); lDeltaSmall.release(); lDeltaFull.release(); luma16.release()
             lumaLifted.release()
-            lClahe.release()
 
             Core.merge(ch, ycc)
             ch.forEach { it.release() }
@@ -289,10 +301,21 @@ object NightStackEngine {
     private fun buildAdaptiveNightLut(yMat: Mat): Mat {
         val hist = IntArray(256)
         val total = yMat.rows() * yMat.cols()
-        val data = ByteArray(total)
-        yMat.get(0, 0, data)
-        for (b in data) {
-            hist[b.toInt() and 0xFF]++
+        val histMat = Mat()
+        try {
+            Imgproc.calcHist(
+                listOf(yMat),
+                org.opencv.core.MatOfInt(0),
+                Mat(),
+                histMat,
+                org.opencv.core.MatOfInt(256),
+                org.opencv.core.MatOfFloat(0f, 256f)
+            )
+            val fArr = FloatArray(256)
+            histMat.get(0, 0, fArr)
+            for (i in 0..255) hist[i] = fArr[i].toInt()
+        } finally {
+            histMat.release()
         }
         val p50 = percentileFromHist(hist, total, 0.50)
         val p95 = percentileFromHist(hist, total, 0.95).coerceAtLeast(1)

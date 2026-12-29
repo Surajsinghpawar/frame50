@@ -1,23 +1,43 @@
 # Frame50 — Motorola Edge 50 Ultra Camera & Film Lab
 
-Native Android camera app (Kotlin, Jetpack Compose, Camera2 API) tailored specifically to the **Motorola Edge 50 Ultra** optical system (`12mm f/2.0`, `23mm f/1.6 OV50H`, `72mm f/2.4 3× Periscope`, `21mm f/1.9 PDAF Selfie`).
+Native Android camera app (Kotlin, Jetpack Compose, Camera2 API) engineered specifically for the **Motorola Edge 50 Ultra (`ctwo`)** optical system (`12mm f/2.0 UW`, `23mm f/1.6 OV50H`, `72mm f/2.4 3× Periscope OV64B`, `21mm f/1.9 PDAF Selfie`).
 
 ## Download APK
-Tap **[Download Frame50-debug.apk (52 MB)](https://github.com/Surajsinghpawar/frame50/raw/main/apk/Frame50-debug.apk)** directly in your phone browser and install it (Android 12+ / API 31+).
+Tap **[Download Frame50-debug.apk (~60 MB)](https://github.com/Surajsinghpawar/frame50/raw/main/apk/Frame50-debug.apk)** directly in your phone browser and install it (Android 12+ / API 31+).
 
-## Features
-- **Edge 50 Ultra Camera2 Engine**: Runtime probing of logical & physical camera IDs, optical `0.5× (12mm)` / `1× (23mm)` / `3× (72mm)` + front `21mm PDAF`, manual ISO/shutter/EV/WB/focus, OIS, tap-to-focus, flash/torch, and `RAW_SENSOR` DNG+JPEG capture where exposed by HAL.
-- **Hybrid AI Composition Scan (`✦ SCAN`)**:
-  - Offline on-device saliency + edge energy + Rule-of-Thirds/Golden-Ratio optimizer (free, zero API key needed).
-  - Optional Gemini Vision (`gemini-2.0-flash`) BYO API key in Settings with automatic offline fallback.
-- **Live Tracking & Framing**: Drag-to-draw *Your Frame*, real-time luma patch tracker with directional nudges and mint alignment glow, horizon roll level, and minimalist pose guide overlays.
-- **Non-Destructive Film Lab**: 8 film presets (`Natural`, `P400`, `N1600`, `RELIC`, `MONO`, `G200`, `CINE`, `VELV`), Light/Color sliders, bright-pass red/orange Halation, luminance-weighted Grain, Glow, Light Leak, Vignette, Dust, and press-and-hold Before/After.
-- **Finishing Frames**: `Plain`, `White`, `Paper`, `Black`, `Negative` (35mm sprockets), and `Specs` border printing exact lens/EXIF metadata + optional retro amber date stamp.
-- **Camera2 Hardware Inspector**: Built-in diagnostic screen showing every exposed camera ID, physical sub-camera, hardware level, RAW/DNG size, ISO, and shutter range — with one-tap report copy.
+## Highlights (`v2.11.0-haptics-lut-speed`)
+- **Stitch Analog Camera Design System**: Machined OLED dark UI (`#0D0D0F`, Amber `#E89D3C`, Mint `#3AD29F`, Cream `#F5F1E8`) across all 9 screens — Photo, Portrait, Video, Pro Manual Drawer, Film Lab, Contact Sheet, Burst Picker, Settings, and Hardware Inspector.
+- **Fast Zero-Stall Camera2 Engine**:
+  - Single-shot `FAST` ZSL (`TEMPLATE_ZERO_SHUTTER_LAG` fallback-safe), pipelined 10-frame bursts (~33 fps on `ctwo`), `RAW_SENSOR` DNG+JPEG, and **Ultra HDR (`JPEG_R`) 10-bit Gainmap** preservation on uncropped exports.
+  - Sub-lens ISO/shutter clamping (e.g. `OV64B` 3× periscope `1594` ISO cap) and zero-copy `YUV_420_888` live analysis stream.
+- **Telephoto Portrait Mode (`24–100mm`)**:
+  - Defaults to optical **`72mm` (3× OV64B Periscope)** with 9-stop aperture bokeh (`f/1.4–f/16`), **5 lighting styles**, and haptic stop ticks.
+  - **ML Kit + OpenCV edge refinement**: upright `0°/90°/270°` face detection + face-protection oval + connected-component island cleanup + Joint Guided Filter + halo-free normalized-convolution blur.
+- **Pro Video (`HLG10` / `SDR`)**:
+  - `4K / 1080p`, `30 / 60` *(HAL note: rear logical `ID 0` caps regular video at `30fps`; front `ID 1` supports `60fps` natively)*, `HLG10` 10-bit HEVC, **Pause/Resume**, and **live Snapshot** while recording.
+- **Film Lab (`DevelopScreen`)**:
+  - 8 built-in film looks + **custom Adobe/DaVinci `.cube` 3D LUT import** (`0–100%` blend + non-destructive `SAVE` copy).
+  - **Live RGB Histogram (`HIST`)**, **Focus Peaking (`PEAK`)**, **pinch-zoom (`1×–5×`) & double-tap zoom (`1× ↔ 2.5×`)**, Before/After split slider, finishing frames, and retro date stamp.
+- **Multi-Select Contact Sheet & Burst Picker**:
+  - Long-press or checklist icon for **`ALL/NONE`**, batch **`SAVE`**, **`SHARE`** (`ACTION_SEND_MULTIPLE`), and **`DELETE`** (with confirmation).
+  - Burst Picker adds **`SAVE ALL TOP N`**, **`SAVE SELECTED`**, **`DROP`**, and **`MERGE HDR`**.
+- **Offline AI Frame & Focus Coach**:
+  - On-device ML Kit Face + Image Labeling with directional alignment arrows (`← / → / ↑ / ↓ / ↻`), close-up & mm-aware Portrait suggestions, and double-tap / 2-finger pinch zoom.
+
+## Changelog Summary
+- `v2.11.0-haptics-lut-speed`: `.cube` 3D LUT import, Film Lab `HIST` & `PEAK`, haptic ticks, faster `NightStackEngine` (`calcHist` + half-res CLAHE) & downscaled Portrait face probe, updated README.
+- `v2.10.0-stitch-complete`: Completed Stitch redesign across `ProDrawer`, `BurstPickerScreen`, `SettingsScreen`, and `InspectorScreen`.
+- `v2.9.0-stitch-redesign`: Implemented Stitch redesign across `CameraScreen`, `DevelopScreen`, and `LibraryScreen`.
+- `v2.8.0-portrait-tele-lab`: `72mm` / `100mm` Portrait modes, rotated face protection, directional framing arrows, Film Lab pinch/double-tap zoom.
+- `v2.7.0-multiselect-portrait-pro`: Multi-select Contact Sheet & Burst Picker, OpenCV `Mat.ones` color fix across Portrait/Night/HDR merge, viewfinder zoom gestures & UI fixes.
+- `v2.6.0-pro-suite`: Half-res Night chroma denoise (`merge 527ms → 243ms`), Video selector bar + Pause/Resume + Snapshot, ZSL opt-in, Ultra HDR Gainmap preservation, Burst batch export.
+- `v2.5.0-video-hlg10-fast`: Native `4K30 HLG10` video recording, fast 1× continuous shooting, singleton `Segmenter`.
+- `v2.4.0-yuv-burst-pro`: Split `DevelopScreen` (0 ART warnings), vendor key probes, Y-plane burst scorer, unit tests.
+- `v2.3.1`–`v2.3.2`: Singleton ML Kit clients (`PSS 960 MB → 329 MB`), parallel burst save, `YUV_420_888` live analysis (`jank 4.74% → 2.03%`).
 
 ## Build from Source
-Requires Android SDK 35, Gradle 8.8+, and JDK 17+.
+Requires Android SDK 35, Gradle 8.9+, and JDK 17/21.
 ```bash
-gradle assembleDebug
+gradle testDebugUnitTest assembleDebug --no-daemon
 ```
 Output: `app/build/outputs/apk/debug/app-debug.apk`

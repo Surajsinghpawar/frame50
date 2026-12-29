@@ -555,27 +555,41 @@ object PortraitBlurEngine {
 
     private suspend fun detectFacesAnyOrientation(bmp: Bitmap): Pair<Int, List<Rect>> {
         val det = faceDetector()
-        val w = bmp.width
-        val h = bmp.height
-        val faces0 = runFaceDetect(det, bmp, 0)
-        if (faces0.isNotEmpty()) return 0 to faces0
-        val faces90 = runFaceDetect(det, bmp, 90)
-        if (faces90.isNotEmpty()) {
-            val mapped = faces90.map { r ->
-                // Map coords from 90°-CW rotated image back to source image
-                Rect(r.top, h - r.right, r.bottom, h - r.left)
+        val origW = bmp.width
+        val origH = bmp.height
+        val maxSide = max(origW, origH)
+        val scale = (960f / maxSide).coerceAtMost(1f)
+        val probe = if (scale < 0.98f) {
+            Bitmap.createScaledBitmap(bmp, (origW * scale).toInt().coerceAtLeast(32), (origH * scale).toInt().coerceAtLeast(32), true)
+        } else bmp
+        val inv = 1f / scale
+        val pw = probe.width
+        val ph = probe.height
+
+        fun upscale(r: Rect): Rect = Rect(
+            (r.left * inv).toInt().coerceIn(0, origW),
+            (r.top * inv).toInt().coerceIn(0, origH),
+            (r.right * inv).toInt().coerceIn(0, origW),
+            (r.bottom * inv).toInt().coerceIn(0, origH)
+        )
+
+        try {
+            val faces0 = runFaceDetect(det, probe, 0)
+            if (faces0.isNotEmpty()) return 0 to faces0.map(::upscale)
+            val faces90 = runFaceDetect(det, probe, 90)
+            if (faces90.isNotEmpty()) {
+                val mapped = faces90.map { r -> upscale(Rect(r.top, ph - r.right, r.bottom, ph - r.left)) }
+                return 90 to mapped
             }
-            return 90 to mapped
-        }
-        val faces270 = runFaceDetect(det, bmp, 270)
-        if (faces270.isNotEmpty()) {
-            val mapped = faces270.map { r ->
-                // Map coords from 270°-CW (90°-CCW) rotated image back to source image
-                Rect(w - r.bottom, r.left, w - r.top, r.right)
+            val faces270 = runFaceDetect(det, probe, 270)
+            if (faces270.isNotEmpty()) {
+                val mapped = faces270.map { r -> upscale(Rect(pw - r.bottom, r.left, pw - r.top, r.right)) }
+                return 270 to mapped
             }
-            return 270 to mapped
+            return 0 to emptyList()
+        } finally {
+            if (probe !== bmp && !probe.isRecycled) probe.recycle()
         }
-        return 0 to emptyList()
     }
 
     private suspend fun runFaceDetect(det: FaceDetector, bmp: Bitmap, rotDeg: Int): List<Rect> =

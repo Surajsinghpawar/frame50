@@ -17,8 +17,8 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 24
-        versionName = "2.10.0-stitch-complete"
+        versionCode = 25
+        versionName = "2.11.0-haptics-lut-speed"
 
         vectorDrawables {
             useSupportLibrary = true

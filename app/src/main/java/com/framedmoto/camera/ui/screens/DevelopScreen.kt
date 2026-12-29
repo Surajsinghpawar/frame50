@@ -4,6 +4,8 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -89,6 +91,7 @@ import com.framedmoto.camera.data.PhotoRepository
 import com.framedmoto.camera.data.PortraitLighting
 import com.framedmoto.camera.data.SceneAnalysis
 import com.framedmoto.camera.data.SceneTag
+import com.framedmoto.camera.editor.CubeLutEngine
 import com.framedmoto.camera.editor.FilmLabEngine
 import com.framedmoto.camera.editor.FilmPresets
 import com.framedmoto.camera.editor.OpenCvMergeEngine
@@ -97,6 +100,9 @@ import com.framedmoto.camera.editor.SceneEnhanceEngine
 import com.framedmoto.camera.editor.SuperResEngine
 import com.framedmoto.camera.ui.components.BeforeAfterSlider
 import com.framedmoto.camera.ui.components.CloudConsentDialog
+import com.framedmoto.camera.ui.components.HistogramData
+import com.framedmoto.camera.ui.components.LiveHistogramCard
+import com.framedmoto.camera.ui.components.ProAnalyzer
 import com.framedmoto.camera.ui.theme.FrameColors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -150,6 +156,37 @@ fun DevelopScreen(
     var activeTab by remember { mutableStateOf(if (autoSceneEnhanceEnabled) LabTab.SCENE else LabTab.LOOKS) }
     var splitCompareEnabled by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
+    var showLabHistogram by remember { mutableStateOf(false) }
+    var showLabPeaking by remember { mutableStateOf(false) }
+    var labHistogram by remember { mutableStateOf<HistogramData?>(null) }
+    var labPeaking by remember { mutableStateOf<Bitmap?>(null) }
+    var activeCubeLut by remember { mutableStateOf<CubeLutEngine.CubeLut?>(null) }
+    var cubeLutStrength by remember { mutableFloatStateOf(0.85f) }
+
+    val lutPickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val text = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }
+                }.getOrNull()
+            }
+            if (text == null) {
+                Toast.makeText(context, "Could not read .cube file", Toast.LENGTH_SHORT).show()
+                return@launch
+            }
+            CubeLutEngine.parse(text, uri.lastPathSegment?.substringAfterLast('/') ?: "Custom LUT")
+                .onSuccess { lut ->
+                    activeCubeLut = lut
+                    Toast.makeText(context, "Loaded LUT: ${lut.title} (${lut.size}³)", Toast.LENGTH_SHORT).show()
+                }
+                .onFailure { err ->
+                    Toast.makeText(context, "Invalid .cube LUT: ${err.message}", Toast.LENGTH_LONG).show()
+                }
+        }
+    }
 
     var isProcessingStudio by remember { mutableStateOf(false) }
     var studioLabel by remember { mutableStateOf("") }
@@ -265,10 +302,12 @@ fun DevelopScreen(
         isAnalyzingScene = false
     }
 
-    LaunchedEffect(sourceBitmap, recipe, sceneAnalysis, selectedSceneTags, sceneStrength, activeTab) {
+    LaunchedEffect(sourceBitmap, recipe, sceneAnalysis, selectedSceneTags, sceneStrength, activeTab, activeCubeLut, cubeLutStrength) {
         val src = sourceBitmap ?: return@LaunchedEffect
         delay(35L)
         isRendering = true
+        val lut = activeCubeLut
+        val lutMix = cubeLutStrength
         val rendered = withContext(Dispatchers.Default) {
             val base = if (activeTab == LabTab.SCENE && sceneAnalysis != null && sceneStrength > 0.01f) {
                 val p = SceneEnhanceEngine.computeAdaptiveParams(sceneAnalysis!!, selectedSceneTags, sceneStrength)
@@ -278,10 +317,42 @@ fun DevelopScreen(
             }
             val filmOut = FilmLabEngine.render(base, recipe, record.specs, isPreview = true)
             if (base !== src && filmOut !== base) base.recycle()
-            filmOut
+            if (lut != null && lutMix > 0.01f) {
+                val lutOut = CubeLutEngine.apply(filmOut, lut, lutMix)
+                if (filmOut !== src && filmOut !== lutOut) filmOut.recycle()
+                lutOut
+            } else filmOut
         }
         previewBitmap = rendered
+        if (showLabHistogram || showLabPeaking) {
+            val hNeed = showLabHistogram
+            val pNeed = showLabPeaking
+            val (hData, pBmp) = withContext(Dispatchers.Default) {
+                val h = if (hNeed) ProAnalyzer.computeHistogram(rendered) else null
+                val p = if (pNeed) ProAnalyzer.computeFocusPeakingOverlay(rendered) else null
+                h to p
+            }
+            labHistogram = hData
+            labPeaking = pBmp
+        }
         isRendering = false
+    }
+
+    LaunchedEffect(showLabHistogram, showLabPeaking, previewBitmap) {
+        val bmp = previewBitmap ?: return@LaunchedEffect
+        if (!showLabHistogram) labHistogram = null
+        if (!showLabPeaking) labPeaking = null
+        if (showLabHistogram || showLabPeaking) {
+            val hNeed = showLabHistogram
+            val pNeed = showLabPeaking
+            val (hData, pBmp) = withContext(Dispatchers.Default) {
+                val h = if (hNeed) ProAnalyzer.computeHistogram(bmp) else null
+                val p = if (pNeed) ProAnalyzer.computeFocusPeakingOverlay(bmp) else null
+                h to p
+            }
+            labHistogram = hData
+            labPeaking = pBmp
+        }
     }
 
     Column(
@@ -315,6 +386,12 @@ fun DevelopScreen(
             isProcessingStudio = isProcessingStudio,
             studioLabel = studioLabel,
             studioProgress = studioProgress,
+            showHistogram = showLabHistogram,
+            histogramData = labHistogram,
+            showPeaking = showLabPeaking,
+            peakingBitmap = labPeaking,
+            onToggleHistogram = { showLabHistogram = !showLabHistogram },
+            onTogglePeaking = { showLabPeaking = !showLabPeaking },
             onToggleSplit = { splitCompareEnabled = !splitCompareEnabled },
             modifier = Modifier
                 .weight(1f)
@@ -396,7 +473,37 @@ fun DevelopScreen(
 
                 LabTab.LOOKS -> LooksTabPanel(
                     recipe = recipe,
-                    onSelectLook = ::applyRecipeDiscrete
+                    activeCubeLut = activeCubeLut,
+                    cubeLutStrength = cubeLutStrength,
+                    onSelectLook = ::applyRecipeDiscrete,
+                    onImportCubeLut = { lutPickerLauncher.launch(arrayOf("*/*")) },
+                    onLutStrengthChange = { cubeLutStrength = it },
+                    onClearLut = { activeCubeLut = null },
+                    onBakeLutCopy = {
+                        val lut = activeCubeLut ?: return@LooksTabPanel
+                        scope.launch {
+                            isProcessingStudio = true
+                            studioLabel = "Applying ${lut.title} LUT…"
+                            studioProgress = -1f
+                            var src: Bitmap? = null
+                            var baked: Bitmap? = null
+                            try {
+                                src = withContext(Dispatchers.IO) { repository.loadScaledBitmap(record.originalPath, maxEdge = 2800) }
+                                if (src != null) {
+                                    baked = CubeLutEngine.apply(src, lut, cubeLutStrength)
+                                    val newRec = repository.saveDerivedEditAsNewRecord(record, baked, "LUT")
+                                    onDerivedRecordCreated(newRec, "Saved ${lut.title} LUT copy")
+                                    activeCubeLut = null
+                                }
+                            } catch (t: Throwable) {
+                                Toast.makeText(context, "LUT export failed: ${t.message}", Toast.LENGTH_SHORT).show()
+                            } finally {
+                                src?.recycle()
+                                baked?.recycle()
+                                isProcessingStudio = false
+                            }
+                        }
+                    }
                 )
 
                 LabTab.LIGHT -> LightTabPanel(
@@ -591,6 +698,12 @@ private fun DevelopPreviewArea(
     isProcessingStudio: Boolean,
     studioLabel: String,
     studioProgress: Float,
+    showHistogram: Boolean = false,
+    histogramData: HistogramData? = null,
+    showPeaking: Boolean = false,
+    peakingBitmap: Bitmap? = null,
+    onToggleHistogram: () -> Unit = {},
+    onTogglePeaking: () -> Unit = {},
     onToggleSplit: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -665,6 +778,16 @@ private fun DevelopPreviewArea(
                     splitEnabled = splitCompareEnabled,
                     modifier = Modifier.fillMaxSize()
                 )
+                if (showPeaking) {
+                    peakingBitmap?.let { peak ->
+                        Image(
+                            bitmap = peak.asImageBitmap(),
+                            contentDescription = "Focus peaking",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
             }
         } else {
             CircularProgressIndicator(color = FrameColors.Amber)
@@ -687,10 +810,55 @@ private fun DevelopPreviewArea(
             )
         }
 
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "HIST",
+                color = if (showHistogram) FrameColors.Bg else FrameColors.Cream,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (showHistogram) FrameColors.Amber else FrameColors.OverlayDark.copy(alpha = 0.82f))
+                    .border(1.dp, if (showHistogram) FrameColors.Amber else FrameColors.Border, CircleShape)
+                    .clickable(onClick = onToggleHistogram)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+            Text(
+                "PEAK",
+                color = if (showPeaking) FrameColors.Bg else FrameColors.Cream,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (showPeaking) FrameColors.Mint else FrameColors.OverlayDark.copy(alpha = 0.82f))
+                    .border(1.dp, if (showPeaking) FrameColors.Mint else FrameColors.Border, CircleShape)
+                    .clickable(onClick = onTogglePeaking)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+        }
+
+        if (showHistogram && histogramData != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(start = 8.dp, top = if (zoomScale > 1.05f) 38.dp else 8.dp)
+            ) {
+                LiveHistogramCard(data = histogramData)
+            }
+        }
+
         if (isRendering) {
             Row(
                 modifier = Modifier
-                    .align(Alignment.TopEnd)
+                    .align(Alignment.BottomEnd)
                     .padding(10.dp)
                     .background(FrameColors.OverlayDark, RoundedCornerShape(10.dp))
                     .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -1132,36 +1300,106 @@ private fun SceneTabPanel(
 }
 
 @Composable
-private fun LooksTabPanel(recipe: EditRecipe, onSelectLook: (EditRecipe) -> Unit) {
-    LazyRow(
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
-        items(FilmPresets.all) { look ->
-            val selected = recipe.lookId == look.id
-            Column(
-                modifier = Modifier
-                    .width(88.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(if (selected) FrameColors.SurfaceHigh else FrameColors.Bg)
-                    .border(if (selected) 2.dp else 1.dp, if (selected) FrameColors.Amber else FrameColors.Border, RoundedCornerShape(12.dp))
-                    .clickable {
-                        onSelectLook(
-                            look.recipe.copy(
-                                frameStyle = recipe.frameStyle,
-                                showDateStamp = recipe.showDateStamp,
-                                aspectCrop = recipe.aspectCrop,
-                                seed = recipe.seed
+private fun LooksTabPanel(
+    recipe: EditRecipe,
+    activeCubeLut: CubeLutEngine.CubeLut?,
+    cubeLutStrength: Float,
+    onSelectLook: (EditRecipe) -> Unit,
+    onImportCubeLut: () -> Unit,
+    onLutStrengthChange: (Float) -> Unit,
+    onClearLut: () -> Unit,
+    onBakeLutCopy: () -> Unit
+) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        LazyRow(
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .width(82.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (activeCubeLut != null) FrameColors.Amber.copy(alpha = 0.16f) else FrameColors.Bg)
+                        .border(1.dp, if (activeCubeLut != null) FrameColors.Amber else FrameColors.Border, RoundedCornerShape(12.dp))
+                        .clickable(onClick = onImportCubeLut)
+                        .padding(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Icon(Icons.Rounded.Download, contentDescription = "Import .cube LUT", tint = FrameColors.Amber, modifier = Modifier.size(28.dp))
+                    Spacer(Modifier.height(6.dp))
+                    Text(".CUBE", color = FrameColors.Amber, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                    Text(activeCubeLut?.title?.take(8) ?: "Import LUT", color = FrameColors.Muted, fontSize = 9.sp, maxLines = 1)
+                }
+            }
+            items(FilmPresets.all) { look ->
+                val selected = recipe.lookId == look.id
+                Column(
+                    modifier = Modifier
+                        .width(88.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(if (selected) FrameColors.SurfaceHigh else FrameColors.Bg)
+                        .border(if (selected) 2.dp else 1.dp, if (selected) FrameColors.Amber else FrameColors.Border, RoundedCornerShape(12.dp))
+                        .clickable {
+                            onSelectLook(
+                                look.recipe.copy(
+                                    frameStyle = recipe.frameStyle,
+                                    showDateStamp = recipe.showDateStamp,
+                                    aspectCrop = recipe.aspectCrop,
+                                    seed = recipe.seed
+                                )
                             )
-                        )
-                    }
-                    .padding(10.dp),
-                horizontalAlignment = Alignment.CenterHorizontally
+                        }
+                        .padding(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(modifier = Modifier.size(34.dp).background(Color(look.accentHex), CircleShape))
+                    Spacer(Modifier.height(8.dp))
+                    Text(look.name, color = FrameColors.Cream, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                    Text(look.subtitle, color = FrameColors.Muted, fontSize = 9.sp, maxLines = 1)
+                }
+            }
+        }
+        if (activeCubeLut != null) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Box(modifier = Modifier.size(34.dp).background(Color(look.accentHex), CircleShape))
-                Spacer(Modifier.height(10.dp))
-                Text(look.name, color = FrameColors.Cream, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                Text(look.subtitle, color = FrameColors.Muted, fontSize = 9.sp, maxLines = 1)
+                Text(
+                    "${(cubeLutStrength * 100).toInt()}%",
+                    color = FrameColors.Amber,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.width(34.dp)
+                )
+                Slider(
+                    value = cubeLutStrength,
+                    onValueChange = onLutStrengthChange,
+                    valueRange = 0f..1f,
+                    colors = SliderDefaults.colors(thumbColor = FrameColors.Amber, activeTrackColor = FrameColors.Amber),
+                    modifier = Modifier.weight(1f)
+                )
+                Text(
+                    "CLEAR",
+                    color = FrameColors.Muted,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier.clickable(onClick = onClearLut).padding(4.dp)
+                )
+                Text(
+                    "SAVE",
+                    color = FrameColors.Bg,
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(FrameColors.Mint)
+                        .clickable(onClick = onBakeLutCopy)
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                )
             }
         }
     }
