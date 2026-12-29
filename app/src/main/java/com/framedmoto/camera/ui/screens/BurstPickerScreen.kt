@@ -246,8 +246,13 @@ fun BurstPickerScreen(
         ) {
             itemsIndexed(frames) { idx, frame ->
                 val selected = idx == selectedIdx
-                val thumb = remember(frame.thumbPath) {
-                    runCatching { BitmapFactory.decodeFile(frame.thumbPath)?.asImageBitmap() }.getOrNull()
+                val thumb by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+                    initialValue = null,
+                    key1 = frame.thumbPath
+                ) {
+                    value = withContext(Dispatchers.IO) {
+                        runCatching { BitmapFactory.decodeFile(frame.thumbPath)?.asImageBitmap() }.getOrNull()
+                    }
                 }
                 Box(
                     modifier = Modifier
@@ -266,9 +271,10 @@ fun BurstPickerScreen(
                         )
                         .clickable { selectedIdx = idx }
                 ) {
-                    if (thumb != null) {
+                    val thumbLocal = thumb
+                    if (thumbLocal != null) {
                         Image(
-                            bitmap = thumb,
+                            bitmap = thumbLocal,
                             contentDescription = "Frame ${idx + 1}",
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()

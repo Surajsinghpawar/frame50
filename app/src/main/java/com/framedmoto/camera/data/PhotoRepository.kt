@@ -605,7 +605,6 @@ class PhotoRepository(private val context: Context) {
                 ExifInterface.TAG_F_NUMBER,
                 ExifInterface.TAG_APERTURE_VALUE,
                 ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
-                ExifInterface.TAG_ISO_SPEED_RATINGS,
                 ExifInterface.TAG_FOCAL_LENGTH,
                 ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
                 ExifInterface.TAG_WHITE_BALANCE,

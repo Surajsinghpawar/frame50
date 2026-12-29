@@ -98,6 +98,11 @@ data class CameraUiState(
     val burstProgress: com.framedmoto.camera.data.BurstProgress? = null,
     val activeRecord: CapturedPhotoRecord? = null,
     val libraryRecords: List<CapturedPhotoRecord> = emptyList(),
+    val canUndoRecord: Boolean = false,
+    val canRedoRecord: Boolean = false,
+    val recordHistoryLabel: String = "",
+    val canUndoCamera: Boolean = false,
+    val canRedoCamera: Boolean = false,
     val statusBanner: String? = null,
     val cameraError: String? = null
 )
@@ -130,6 +135,19 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var proTelemetryJob: Job? = null
     private var autoSuggestJob: Job? = null
 
+    private data class CameraSnapshot(
+        val lensKind: LensKind,
+        val zoomRatio: Float,
+        val evSteps: Int,
+        val aspectRatio: AspectRatioMode,
+        val captureMode: com.framedmoto.camera.data.CaptureMode
+    )
+
+    private val cameraUndoStack = ArrayDeque<CameraSnapshot>()
+    private val cameraRedoStack = ArrayDeque<CameraSnapshot>()
+    private val recordUndoStack = ArrayDeque<CapturedPhotoRecord>()
+    private val recordRedoStack = ArrayDeque<CapturedPhotoRecord>()
+
     private val levelSensor = LevelSensorManager(application) { roll, _, level ->
         _state.update { it.copy(rollDeg = roll, isLevel = level) }
     }
@@ -158,7 +176,23 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             _state.update { it.copy(captureMode = fallbackMode) }
             showBanner(reason)
         }
+        cleanStaleTempDirs()
         refreshLibrary()
+    }
+
+    private fun cleanStaleTempDirs() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val cache = getApplication<Application>().cacheDir
+            val cutoff = System.currentTimeMillis() - 30L * 60L * 1000L
+            listOf("burst_tmp", "night_tmp", "bracket_tmp", "seq_tmp").forEach { name ->
+                val dir = java.io.File(cache, name)
+                dir.listFiles()?.forEach { child ->
+                    if (child.lastModified() < cutoff) {
+                        runCatching { child.deleteRecursively() }
+                    }
+                }
+            }
+        }
     }
 
     fun startSensors(hasCameraPermission: Boolean = true) {
@@ -500,8 +534,89 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         autoSuggestJob = null
     }
 
+    private fun pushCameraSnapshot() {
+        val s = _state.value
+        val snap = CameraSnapshot(
+            lensKind = s.activeLens?.kind ?: LensKind.WIDE,
+            zoomRatio = cameraController.digitalZoomRatio,
+            evSteps = s.evSteps,
+            aspectRatio = s.aspectRatio,
+            captureMode = s.captureMode
+        )
+        if (cameraUndoStack.lastOrNull() == snap) return
+        cameraUndoStack.addLast(snap)
+        while (cameraUndoStack.size > 20) cameraUndoStack.removeFirst()
+        cameraRedoStack.clear()
+        _state.update { it.copy(canUndoCamera = cameraUndoStack.isNotEmpty(), canRedoCamera = false) }
+    }
+
+    private fun restoreCameraSnapshot(snap: CameraSnapshot) {
+        if (_state.value.captureMode != snap.captureMode) {
+            selectCaptureMode(snap.captureMode, recordHistory = false)
+        }
+        val curKind = _state.value.activeLens?.kind
+        if (curKind != snap.lensKind) {
+            val target = cameraController.lensForKind(snap.lensKind)
+            if (target != null) {
+                cameraController.digitalZoomRatio = snap.zoomRatio
+                val tv = textureViewRef?.get()
+                val st = tv?.surfaceTexture
+                if (tv != null && st != null) {
+                    cameraController.openLens(target, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
+                }
+                _state.update { it.copy(activeLens = target, currentZoomRatio = snap.zoomRatio) }
+            }
+        } else {
+            cameraController.setZoom(snap.zoomRatio)
+        }
+        cameraController.evSteps = snap.evSteps
+        cameraController.applyRepeatingRequest()
+        _state.update {
+            it.copy(
+                evSteps = snap.evSteps,
+                aspectRatio = snap.aspectRatio,
+                currentZoomRatio = snap.zoomRatio,
+                canUndoCamera = cameraUndoStack.isNotEmpty(),
+                canRedoCamera = cameraRedoStack.isNotEmpty()
+            )
+        }
+    }
+
+    fun undoCameraAction() {
+        val prev = cameraUndoStack.removeLastOrNull() ?: return
+        val s = _state.value
+        cameraRedoStack.addLast(
+            CameraSnapshot(
+                lensKind = s.activeLens?.kind ?: LensKind.WIDE,
+                zoomRatio = cameraController.digitalZoomRatio,
+                evSteps = s.evSteps,
+                aspectRatio = s.aspectRatio,
+                captureMode = s.captureMode
+            )
+        )
+        restoreCameraSnapshot(prev)
+        showBanner("Undid camera change")
+    }
+
+    fun redoCameraAction() {
+        val next = cameraRedoStack.removeLastOrNull() ?: return
+        val s = _state.value
+        cameraUndoStack.addLast(
+            CameraSnapshot(
+                lensKind = s.activeLens?.kind ?: LensKind.WIDE,
+                zoomRatio = cameraController.digitalZoomRatio,
+                evSteps = s.evSteps,
+                aspectRatio = s.aspectRatio,
+                captureMode = s.captureMode
+            )
+        )
+        restoreCameraSnapshot(next)
+        showBanner("Redid camera change")
+    }
+
     fun applyAutoSuggestion() {
         val sug = _state.value.autoSuggestion ?: return
+        pushCameraSnapshot()
         val zoomNow = cameraController.digitalZoomRatio
         val effKind = CompositionScanner.effectiveLensKind(_state.value.activeLens?.kind ?: LensKind.WIDE, zoomNow)
         if (effKind != sug.recommendedLens) {
@@ -551,9 +666,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _state.update { it.copy(showZoomWheel = !it.showZoomWheel) }
     }
 
-    fun selectCaptureMode(mode: com.framedmoto.camera.data.CaptureMode) {
+    fun selectCaptureMode(mode: com.framedmoto.camera.data.CaptureMode, recordHistory: Boolean = true) {
         val previous = _state.value.captureMode
         if (mode == previous) return
+        if (recordHistory) pushCameraSnapshot()
         cameraController.captureMode = mode
         val disableRaw = mode != com.framedmoto.camera.data.CaptureMode.PHOTO
         if (disableRaw && _state.value.rawEnabled) {
@@ -738,6 +854,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun applyScanLensSuggestion() {
         val scan = _state.value.scanResult ?: return
+        pushCameraSnapshot()
         selectLens(scan.recommendedLens)
         val step = _state.value.activeLens?.evStep ?: (1f / 3f)
         if (scan.recommendedEv != 0f) {
@@ -1000,11 +1117,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             }
                         } else origRecord
 
+                        if (finalRecord.id != origRecord.id) {
+                            recordUndoStack.clear()
+                            recordUndoStack.addLast(origRecord)
+                            recordRedoStack.clear()
+                        } else {
+                            recordUndoStack.clear()
+                            recordRedoStack.clear()
+                        }
                         _state.update {
                             it.copy(
                                 isCapturing = false,
                                 burstProgress = null,
                                 activeRecord = finalRecord,
+                                canUndoRecord = recordUndoStack.isNotEmpty(),
+                                canRedoRecord = recordRedoStack.isNotEmpty(),
+                                recordHistoryLabel = if (recordUndoStack.isNotEmpty()) "v${recordUndoStack.size + 1}/${recordUndoStack.size + 1}" else "",
                                 screen = if (it.settings.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
                             )
                         }
@@ -1346,8 +1474,58 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    private fun pushRecordUndo(previous: CapturedPhotoRecord?) {
+        if (previous != null) {
+            recordUndoStack.addLast(previous)
+            while (recordUndoStack.size > 12) recordUndoStack.removeFirst()
+        }
+        recordRedoStack.clear()
+    }
+
+    private fun recordHistoryLabel(): String {
+        val total = recordUndoStack.size + 1 + recordRedoStack.size
+        return if (total > 1) "v${recordUndoStack.size + 1}/$total" else ""
+    }
+
+    fun undoDerivedRecord() {
+        val prev = recordUndoStack.removeLastOrNull() ?: return
+        _state.value.activeRecord?.let { recordRedoStack.addLast(it) }
+        _state.update {
+            it.copy(
+                activeRecord = prev,
+                canUndoRecord = recordUndoStack.isNotEmpty(),
+                canRedoRecord = recordRedoStack.isNotEmpty(),
+                recordHistoryLabel = recordHistoryLabel()
+            )
+        }
+        showBanner("Undid to previous version (${prev.specs.captureTag.ifEmpty { "Original" }})")
+    }
+
+    fun redoDerivedRecord() {
+        val next = recordRedoStack.removeLastOrNull() ?: return
+        _state.value.activeRecord?.let { recordUndoStack.addLast(it) }
+        _state.update {
+            it.copy(
+                activeRecord = next,
+                canUndoRecord = recordUndoStack.isNotEmpty(),
+                canRedoRecord = recordRedoStack.isNotEmpty(),
+                recordHistoryLabel = recordHistoryLabel()
+            )
+        }
+        showBanner("Redid to ${next.specs.captureTag.ifEmpty { "edited copy" }}")
+    }
+
     fun onDerivedRecordCreated(newRecord: CapturedPhotoRecord, toastLabel: String) {
-        _state.update { it.copy(activeRecord = newRecord, screen = AppScreen.DEVELOP) }
+        pushRecordUndo(_state.value.activeRecord)
+        _state.update {
+            it.copy(
+                activeRecord = newRecord,
+                screen = AppScreen.DEVELOP,
+                canUndoRecord = recordUndoStack.isNotEmpty(),
+                canRedoRecord = recordRedoStack.isNotEmpty(),
+                recordHistoryLabel = recordHistoryLabel()
+            )
+        }
         refreshLibrary()
         showBanner(toastLabel)
     }
@@ -1377,14 +1555,33 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             } finally {
                 merged.recycle()
             }
-            _state.update { it.copy(activeRecord = newRec, screen = AppScreen.DEVELOP) }
+            pushRecordUndo(record)
+            _state.update {
+                it.copy(
+                    activeRecord = newRec,
+                    screen = AppScreen.DEVELOP,
+                    canUndoRecord = recordUndoStack.isNotEmpty(),
+                    canRedoRecord = recordRedoStack.isNotEmpty(),
+                    recordHistoryLabel = recordHistoryLabel()
+                )
+            }
             refreshLibrary()
             onComplete(true, "Saved merged HDR+Denoise as new file")
         }
     }
 
     fun openInDevelop(record: CapturedPhotoRecord) {
-        _state.update { it.copy(activeRecord = record, screen = AppScreen.DEVELOP) }
+        recordUndoStack.clear()
+        recordRedoStack.clear()
+        _state.update {
+            it.copy(
+                activeRecord = record,
+                screen = AppScreen.DEVELOP,
+                canUndoRecord = false,
+                canRedoRecord = false,
+                recordHistoryLabel = ""
+            )
+        }
     }
 
     fun saveRecipe(record: CapturedPhotoRecord, recipe: EditRecipe) {
@@ -1409,10 +1606,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun deletePhoto(record: CapturedPhotoRecord) {
         viewModelScope.launch {
             photoRepository.deleteRecord(record)
+            recordUndoStack.removeAll { it.id == record.id }
+            recordRedoStack.removeAll { it.id == record.id }
             _state.update {
                 if (it.activeRecord?.id == record.id) {
-                    it.copy(activeRecord = null, screen = AppScreen.LIBRARY)
-                } else it
+                    it.copy(
+                        activeRecord = null,
+                        screen = AppScreen.LIBRARY,
+                        canUndoRecord = false,
+                        canRedoRecord = false,
+                        recordHistoryLabel = ""
+                    )
+                } else it.copy(
+                    canUndoRecord = recordUndoStack.isNotEmpty(),
+                    canRedoRecord = recordRedoStack.isNotEmpty(),
+                    recordHistoryLabel = recordHistoryLabel()
+                )
             }
             refreshLibrary()
         }

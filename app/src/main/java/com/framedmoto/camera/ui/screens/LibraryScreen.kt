@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -31,10 +32,12 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontFamily
@@ -43,6 +46,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.framedmoto.camera.data.CapturedPhotoRecord
 import com.framedmoto.camera.ui.theme.FrameColors
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun LibraryScreen(
@@ -56,6 +61,7 @@ fun LibraryScreen(
             .fillMaxSize()
             .background(FrameColors.Bg)
             .statusBarsPadding()
+            .navigationBarsPadding()
     ) {
         Row(
             modifier = Modifier
@@ -148,8 +154,10 @@ fun LibraryScreen(
 
 @Composable
 private fun LibraryTile(record: CapturedPhotoRecord, onClick: () -> Unit) {
-    val thumb = remember(record.thumbPath, record.recipe) {
-        runCatching { BitmapFactory.decodeFile(record.thumbPath)?.asImageBitmap() }.getOrNull()
+    val thumb by produceState<ImageBitmap?>(initialValue = null, key1 = record.thumbPath, key2 = record.recipe) {
+        value = withContext(Dispatchers.IO) {
+            runCatching { BitmapFactory.decodeFile(record.thumbPath)?.asImageBitmap() }.getOrNull()
+        }
     }
     Box(
         modifier = Modifier
@@ -159,9 +167,9 @@ private fun LibraryTile(record: CapturedPhotoRecord, onClick: () -> Unit) {
             .border(1.dp, FrameColors.Border, RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
     ) {
-        if (thumb != null) {
+        thumb?.let { bmp ->
             Image(
-                bitmap = thumb,
+                bitmap = bmp,
                 contentDescription = record.specs.lensName,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
@@ -190,16 +198,24 @@ private fun LibraryTile(record: CapturedPhotoRecord, onClick: () -> Unit) {
                 fontFamily = FontFamily.Monospace
             )
         }
-        if (record.rawDngPath != null) {
+        val badge = when {
+            record.rawDngPath != null -> "DNG" to FrameColors.Mint
+            record.specs.isNightVision -> "NIGHT" to FrameColors.Mint
+            record.specs.isUltraHdr -> "UHDR" to FrameColors.Amber
+            record.specs.captureTag.isNotEmpty() -> record.specs.captureTag.take(6) to FrameColors.Amber
+            else -> null
+        }
+        badge?.let { (label, color) ->
             Text(
-                "DNG",
+                label,
                 color = FrameColors.Bg,
-                fontSize = 8.sp,
+                fontSize = 7.5.sp,
+                fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(4.dp)
-                    .background(FrameColors.Mint, RoundedCornerShape(4.dp))
+                    .background(color, RoundedCornerShape(4.dp))
                     .padding(horizontal = 4.dp, vertical = 1.dp)
             )
         }

@@ -34,6 +34,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Redo
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
@@ -122,6 +124,8 @@ fun CameraScreen(
     onSetPortraitFStop: (Float) -> Unit = {},
     onSelectPortraitLighting: (PortraitLighting) -> Unit = {},
     onApplyAutoSuggestion: () -> Unit = {},
+    onUndoCamera: () -> Unit = {},
+    onRedoCamera: () -> Unit = {},
     onToggleAeAfLock: () -> Unit = {},
     onToggleHistogram: () -> Unit = {},
     onToggleFocusPeaking: () -> Unit = {},
@@ -692,6 +696,38 @@ fun CameraScreen(
                             tint = if (state.aeAfLocked) FrameColors.Bg else FrameColors.Cream,
                             modifier = Modifier.size(17.dp)
                         )
+                    }
+                    if (state.canUndoCamera) {
+                        IconButton(
+                            onClick = onUndoCamera,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .background(FrameColors.OverlayDark.copy(alpha = 0.85f), CircleShape)
+                                .border(1.dp, FrameColors.Amber.copy(alpha = 0.65f), CircleShape)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.Undo,
+                                contentDescription = "Undo camera change",
+                                tint = FrameColors.Amber,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
+                    }
+                    if (state.canRedoCamera) {
+                        IconButton(
+                            onClick = onRedoCamera,
+                            modifier = Modifier
+                                .size(34.dp)
+                                .background(FrameColors.OverlayDark.copy(alpha = 0.85f), CircleShape)
+                                .border(1.dp, FrameColors.Mint.copy(alpha = 0.65f), CircleShape)
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Rounded.Redo,
+                                contentDescription = "Redo camera change",
+                                tint = FrameColors.Mint,
+                                modifier = Modifier.size(17.dp)
+                            )
+                        }
                     }
                 }
 
@@ -1334,10 +1370,15 @@ fun CameraScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            // Library thumbnail button
+            // Library thumbnail button (decoded asynchronously off main thread)
             val latest = state.libraryRecords.firstOrNull()
-            val thumbBmp = remember(latest?.thumbPath) {
-                latest?.let { runCatching { BitmapFactory.decodeFile(it.thumbPath)?.asImageBitmap() }.getOrNull() }
+            val thumbBmp by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+                initialValue = null,
+                key1 = latest?.thumbPath
+            ) {
+                value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    latest?.let { runCatching { BitmapFactory.decodeFile(it.thumbPath)?.asImageBitmap() }.getOrNull() }
+                }
             }
             Box(
                 modifier = Modifier
@@ -1348,9 +1389,10 @@ fun CameraScreen(
                     .clickable(onClick = onOpenLibrary),
                 contentAlignment = Alignment.Center
             ) {
-                if (thumbBmp != null) {
+                val bmpLocal = thumbBmp
+                if (bmpLocal != null) {
                     Image(
-                        bitmap = thumbBmp,
+                        bitmap = bmpLocal,
                         contentDescription = "Library",
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()

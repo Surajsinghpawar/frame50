@@ -105,12 +105,23 @@ private enum class LabTab(val label: String) {
     STUDIO("Studio")
 }
 
+private data class LabSnapshot(
+    val recipe: EditRecipe,
+    val sceneTags: List<SceneTag>,
+    val sceneStrength: Float
+)
+
 @Composable
 fun DevelopScreen(
     record: CapturedPhotoRecord,
     repository: PhotoRepository,
     cloudAiEditEnabled: Boolean = false,
     autoSceneEnhanceEnabled: Boolean = true,
+    canUndoRecord: Boolean = false,
+    canRedoRecord: Boolean = false,
+    recordHistoryLabel: String = "",
+    onUndoDerivedRecord: () -> Unit = {},
+    onRedoDerivedRecord: () -> Unit = {},
     onSaveRecipe: (EditRecipe) -> Unit,
     onExport: (EditRecipe, (Boolean) -> Unit) -> Unit,
     onOpenBurstPicker: () -> Unit = {},
@@ -124,58 +135,9 @@ fun DevelopScreen(
     val scope = rememberCoroutineScope()
 
     var recipe by remember(record.id) { mutableStateOf(record.recipe) }
-    var undoStack by remember(record.id) { mutableStateOf<List<EditRecipe>>(emptyList()) }
-    var redoStack by remember(record.id) { mutableStateOf<List<EditRecipe>>(emptyList()) }
-    var dragStartRecipe by remember(record.id) { mutableStateOf<EditRecipe?>(null) }
     var activeTab by remember { mutableStateOf(if (autoSceneEnhanceEnabled) LabTab.SCENE else LabTab.LOOKS) }
     var splitCompareEnabled by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
-
-    fun pushUndoSnapshot(prev: EditRecipe) {
-        if (prev == recipe) return
-        undoStack = (undoStack + prev).takeLast(40)
-        redoStack = emptyList()
-    }
-
-    fun applyRecipeDiscrete(next: EditRecipe) {
-        if (next == recipe) return
-        undoStack = (undoStack + recipe).takeLast(40)
-        redoStack = emptyList()
-        recipe = next
-    }
-
-    fun applySliderLive(next: EditRecipe) {
-        if (dragStartRecipe == null) dragStartRecipe = recipe
-        recipe = next
-    }
-
-    fun commitSliderDrag() {
-        val start = dragStartRecipe
-        dragStartRecipe = null
-        if (start != null) pushUndoSnapshot(start)
-    }
-
-    fun performUndo() {
-        val prev = undoStack.lastOrNull() ?: return
-        undoStack = undoStack.dropLast(1)
-        redoStack = (redoStack + recipe).takeLast(40)
-        recipe = prev
-    }
-
-    fun performRedo() {
-        val next = redoStack.lastOrNull() ?: return
-        redoStack = redoStack.dropLast(1)
-        undoStack = (undoStack + recipe).takeLast(40)
-        recipe = next
-    }
-
-    fun performReset() {
-        val natural = FilmPresets.byId("natural").recipe.copy(
-            aspectCrop = record.recipe.aspectCrop,
-            seed = record.recipe.seed
-        )
-        applyRecipeDiscrete(natural)
-    }
 
     // On-device Studio & optional Cloud AI processing state
     var isProcessingStudio by remember { mutableStateOf(false) }
@@ -192,6 +154,88 @@ fun DevelopScreen(
     var selectedSceneTags by remember(record.id) { mutableStateOf<List<SceneTag>>(emptyList()) }
     var sceneStrength by remember(record.id) { mutableFloatStateOf(if (autoSceneEnhanceEnabled) 0.72f else 0f) }
     var isAnalyzingScene by remember(record.id) { mutableStateOf(false) }
+
+    // Unified Undo/Redo history covering Looks, Light, Color, Effects, Frame, Scene tags & Scene strength!
+    var undoStack by remember(record.id) { mutableStateOf<List<LabSnapshot>>(emptyList()) }
+    var redoStack by remember(record.id) { mutableStateOf<List<LabSnapshot>>(emptyList()) }
+    var dragStartSnapshot by remember(record.id) { mutableStateOf<LabSnapshot?>(null) }
+
+    fun currentSnapshot(): LabSnapshot = LabSnapshot(recipe, selectedSceneTags, sceneStrength)
+
+    fun pushUndoSnapshot(prev: LabSnapshot) {
+        if (prev == currentSnapshot()) return
+        undoStack = (undoStack + prev).takeLast(40)
+        redoStack = emptyList()
+    }
+
+    fun applyRecipeDiscrete(next: EditRecipe) {
+        if (next == recipe) return
+        undoStack = (undoStack + currentSnapshot()).takeLast(40)
+        redoStack = emptyList()
+        recipe = next
+    }
+
+    fun applySceneDiscrete(nextTags: List<SceneTag>, nextStrength: Float) {
+        if (nextTags == selectedSceneTags && kotlin.math.abs(nextStrength - sceneStrength) < 0.005f) return
+        undoStack = (undoStack + currentSnapshot()).takeLast(40)
+        redoStack = emptyList()
+        selectedSceneTags = nextTags
+        sceneStrength = nextStrength
+    }
+
+    fun applySliderLive(next: EditRecipe) {
+        if (dragStartSnapshot == null) dragStartSnapshot = currentSnapshot()
+        recipe = next
+    }
+
+    fun applySceneStrengthLive(nextStrength: Float) {
+        if (dragStartSnapshot == null) dragStartSnapshot = currentSnapshot()
+        sceneStrength = nextStrength
+    }
+
+    fun commitSliderDrag() {
+        val start = dragStartSnapshot
+        dragStartSnapshot = null
+        if (start != null) pushUndoSnapshot(start)
+    }
+
+    fun performUndo() {
+        val prev = undoStack.lastOrNull()
+        if (prev != null) {
+            undoStack = undoStack.dropLast(1)
+            redoStack = (redoStack + currentSnapshot()).takeLast(40)
+            recipe = prev.recipe
+            selectedSceneTags = prev.sceneTags
+            sceneStrength = prev.sceneStrength
+        } else if (canUndoRecord) {
+            // Seamlessly jump back to previous photo version after any derived edit (Scene/Auto/Bokeh/SR/HDR/CloudAI)!
+            onUndoDerivedRecord()
+        }
+    }
+
+    fun performRedo() {
+        val next = redoStack.lastOrNull()
+        if (next != null) {
+            redoStack = redoStack.dropLast(1)
+            undoStack = (undoStack + currentSnapshot()).takeLast(40)
+            recipe = next.recipe
+            selectedSceneTags = next.sceneTags
+            sceneStrength = next.sceneStrength
+        } else if (canRedoRecord) {
+            onRedoDerivedRecord()
+        }
+    }
+
+    fun performReset() {
+        val natural = FilmPresets.byId("natural").recipe.copy(
+            aspectCrop = record.recipe.aspectCrop,
+            seed = record.recipe.seed
+        )
+        undoStack = (undoStack + currentSnapshot()).takeLast(40)
+        redoStack = emptyList()
+        recipe = natural
+        sceneStrength = 0f
+    }
 
     val originalVersion = java.io.File(record.originalPath).lastModified()
     var sourceBitmap by remember(record.id, originalVersion) { mutableStateOf<Bitmap?>(null) }
@@ -442,63 +486,108 @@ fun DevelopScreen(
             }
         }
 
-        // Undo / Redo / Reset + Export strip
+        // Unified Undo / Redo / Reset + Export strip (tracks local edits, Scene edits & saved derived versions!)
+        val canUndoAny = (undoStack.isNotEmpty() || canUndoRecord) && !isProcessingStudio
+        val canRedoAny = (redoStack.isNotEmpty() || canRedoRecord) && !isProcessingStudio
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 4.dp),
+                .padding(horizontal = 10.dp, vertical = 5.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(
-                    onClick = { performUndo() },
-                    enabled = undoStack.isNotEmpty() && !isProcessingStudio,
-                    modifier = Modifier.size(34.dp)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (canUndoAny) FrameColors.SurfaceHigh else FrameColors.Bg)
+                        .border(
+                            1.dp,
+                            if (canUndoAny) FrameColors.Amber.copy(alpha = 0.7f) else FrameColors.Border,
+                            RoundedCornerShape(10.dp)
+                        )
+                        .clickable(enabled = canUndoAny) { performUndo() }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         Icons.AutoMirrored.Rounded.Undo,
                         contentDescription = "Undo",
-                        tint = if (undoStack.isNotEmpty()) FrameColors.Cream else FrameColors.Muted.copy(alpha = 0.35f),
-                        modifier = Modifier.size(19.dp)
+                        tint = if (canUndoAny) FrameColors.Amber else FrameColors.Muted.copy(alpha = 0.35f),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        "UNDO",
+                        color = if (canUndoAny) FrameColors.Cream else FrameColors.Muted.copy(alpha = 0.35f),
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
                     )
                 }
-                IconButton(
-                    onClick = { performRedo() },
-                    enabled = redoStack.isNotEmpty() && !isProcessingStudio,
-                    modifier = Modifier.size(34.dp)
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (canRedoAny) FrameColors.SurfaceHigh else FrameColors.Bg)
+                        .border(
+                            1.dp,
+                            if (canRedoAny) FrameColors.Mint.copy(alpha = 0.7f) else FrameColors.Border,
+                            RoundedCornerShape(10.dp)
+                        )
+                        .clickable(enabled = canRedoAny) { performRedo() }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
                         Icons.AutoMirrored.Rounded.Redo,
                         contentDescription = "Redo",
-                        tint = if (redoStack.isNotEmpty()) FrameColors.Cream else FrameColors.Muted.copy(alpha = 0.35f),
-                        modifier = Modifier.size(19.dp)
+                        tint = if (canRedoAny) FrameColors.Mint else FrameColors.Muted.copy(alpha = 0.35f),
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(3.dp))
+                    Text(
+                        "REDO",
+                        color = if (canRedoAny) FrameColors.Cream else FrameColors.Muted.copy(alpha = 0.35f),
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
                     )
                 }
                 IconButton(
                     onClick = { performReset() },
                     enabled = !isProcessingStudio,
-                    modifier = Modifier.size(34.dp)
+                    modifier = Modifier.size(30.dp)
                 ) {
                     Icon(
                         Icons.Rounded.RestartAlt,
                         contentDescription = "Reset edits",
                         tint = FrameColors.Muted,
-                        modifier = Modifier.size(18.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                 }
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    if (undoStack.isNotEmpty()) "${undoStack.size} edit${if (undoStack.size == 1) "" else "s"}"
-                    else if (record.rawDngPath != null) "RAW+JPEG" else "Original safe",
-                    color = FrameColors.Muted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace
-                )
+                val historyHint = when {
+                    recordHistoryLabel.isNotEmpty() -> recordHistoryLabel
+                    undoStack.isNotEmpty() -> "${undoStack.size}"
+                    record.rawDngPath != null -> "DNG"
+                    else -> ""
+                }
+                if (historyHint.isNotEmpty()) {
+                    Text(
+                        historyHint,
+                        color = if (recordHistoryLabel.isNotEmpty()) FrameColors.Mint else FrameColors.Muted,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
             }
             Row(
                 modifier = Modifier
-                    .background(FrameColors.Amber, RoundedCornerShape(20.dp))
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(FrameColors.Amber)
                     .clickable(enabled = !isExporting) {
                         isExporting = true
                         onExport(recipe) { ok ->
@@ -510,7 +599,7 @@ fun DevelopScreen(
                             ).show()
                         }
                     }
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                    .padding(horizontal = 13.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 if (isExporting) {
@@ -527,20 +616,24 @@ fun DevelopScreen(
                         modifier = Modifier.size(15.dp)
                     )
                 }
-                Spacer(Modifier.width(5.dp))
+                Spacer(Modifier.width(4.dp))
                 Text(
                     if (isExporting) "SAVING..." else "EXPORT",
                     color = FrameColors.Bg,
-                    fontSize = 11.sp,
+                    fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
+                    letterSpacing = 0.7.sp
                 )
             }
         }
 
-        // Editor Controls Panel (expands smoothly on STUDIO so every tweak/slider is immediately visible)
+        // Editor Controls Panel (expands smoothly for SCENE previews & STUDIO tweaks)
         val panelHeight by androidx.compose.animation.core.animateDpAsState(
-            targetValue = if (activeTab == LabTab.STUDIO) 340.dp else 220.dp,
+            targetValue = when (activeTab) {
+                LabTab.STUDIO -> 340.dp
+                LabTab.SCENE -> 288.dp
+                else -> 220.dp
+            },
             label = "labPanelHeight"
         )
         Column(
@@ -611,17 +704,22 @@ fun DevelopScreen(
                             )
                             val map = linkedMapOf<String, Bitmap>()
                             map["ORIG"] = mini
-                            // Auto multi-tag preview
                             val autoParams = SceneEnhanceEngine.computeAdaptiveParams(an, an.tags, 0.78f)
                             map["AUTO"] = SceneEnhanceEngine.applyAdaptiveEnhance(mini, autoParams)
-                            // Individual top scene previews
                             for (t in previewCandidates.take(8)) {
                                 val p = SceneEnhanceEngine.computeAdaptiveParams(an, listOf(t), 0.78f)
                                 map[t.name] = SceneEnhanceEngine.applyAdaptiveEnhance(mini, p)
                             }
                             map
                         }
+                        val old = sceneThumbs
                         sceneThumbs = generated
+                        old.values.distinct().forEach { if (!it.isRecycled && it !in generated.values) it.recycle() }
+                    }
+                    androidx.compose.runtime.DisposableEffect(record.id) {
+                        onDispose {
+                            sceneThumbs.values.distinct().forEach { if (!it.isRecycled) it.recycle() }
+                        }
                     }
 
                     Column(
@@ -665,7 +763,6 @@ fun DevelopScreen(
                                     .clip(RoundedCornerShape(6.dp))
                                     .background(if (sceneStrength < 0.02f) FrameColors.Cream else FrameColors.SurfaceHigh)
                                     .clickable {
-                                        sceneStrength = 0f
                                         performReset()
                                     }
                                     .padding(horizontal = 9.dp, vertical = 5.dp)
@@ -683,7 +780,7 @@ fun DevelopScreen(
                                         selected = isOrig,
                                         accent = FrameColors.Cream
                                     ) {
-                                        sceneStrength = 0f
+                                        applySceneDiscrete(selectedSceneTags, 0f)
                                     }
                                 }
                                 item {
@@ -695,8 +792,8 @@ fun DevelopScreen(
                                         accent = FrameColors.Amber
                                     ) {
                                         if (analysis != null) {
-                                            selectedSceneTags = analysis.tags
-                                            if (sceneStrength < 0.05f) sceneStrength = 0.72f
+                                            val nextStr = if (sceneStrength < 0.05f) 0.72f else sceneStrength
+                                            applySceneDiscrete(analysis.tags, nextStr)
                                         }
                                     }
                                 }
@@ -708,8 +805,8 @@ fun DevelopScreen(
                                         selected = isActive,
                                         accent = FrameColors.Mint
                                     ) {
-                                        selectedSceneTags = listOf(tag)
-                                        if (sceneStrength < 0.05f) sceneStrength = 0.72f
+                                        val nextStr = if (sceneStrength < 0.05f) 0.72f else sceneStrength
+                                        applySceneDiscrete(listOf(tag), nextStr)
                                     }
                                 }
                             }
@@ -729,7 +826,7 @@ fun DevelopScreen(
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(if (selected) FrameColors.Mint else FrameColors.SurfaceHigh)
                                         .clickable {
-                                            selectedSceneTags = if (selected) {
+                                            val nextTags = if (selected) {
                                                 val next = selectedSceneTags - tag
                                                 if (next.isEmpty()) listOf(SceneTag.OTHER) else next
                                             } else {
@@ -737,14 +834,20 @@ fun DevelopScreen(
                                                 if (tag == SceneTag.OTHER) listOf(SceneTag.OTHER)
                                                 else (cleaned + tag).takeLast(3)
                                             }
-                                            if (sceneStrength < 0.05f) sceneStrength = 0.72f
+                                            val nextStr = if (sceneStrength < 0.05f) 0.72f else sceneStrength
+                                            applySceneDiscrete(nextTags, nextStr)
                                         }
                                         .padding(horizontal = 9.dp, vertical = 4.dp)
                                 )
                             }
                         }
 
-                        LabSlider("Enhance Strength", sceneStrength, 0f..1.0f) { sceneStrength = it }
+                        LabSlider(
+                            label = "Enhance Strength",
+                            value = sceneStrength,
+                            range = 0f..1.0f,
+                            onFinished = { commitSliderDrag() }
+                        ) { applySceneStrengthLive(it) }
 
                         Row(
                             modifier = Modifier.fillMaxWidth(),
