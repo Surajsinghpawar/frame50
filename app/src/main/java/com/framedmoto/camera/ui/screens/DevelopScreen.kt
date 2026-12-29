@@ -481,7 +481,7 @@ fun DevelopScreen(
         val panelHeight by animateDpAsState(
             targetValue = when (activeTab) {
                 LabTab.STUDIO -> 340.dp
-                LabTab.SCENE -> 318.dp
+                LabTab.SCENE -> 348.dp
                 else -> 220.dp
             },
             label = "labPanelHeight"
@@ -518,6 +518,11 @@ fun DevelopScreen(
                         // Copy AI grade directly into non-destructive recipe & zero double-stacking sceneStrength
                         undoStack = (undoStack + currentSnapshot()).takeLast(40)
                         redoStack = emptyList()
+                        recipe = gradeRecipe
+                        sceneStrength = 0f
+                    },
+                    onUpdateProGradeLive = { gradeRecipe ->
+                        if (dragStartSnapshot == null) dragStartSnapshot = currentSnapshot()
                         recipe = gradeRecipe
                         sceneStrength = 0f
                     },
@@ -1194,17 +1199,56 @@ private fun SceneTabPanel(
     onReset: () -> Unit,
     onApplySceneDiscrete: (List<SceneTag>, Float) -> Unit,
     onApplyProGrade: (EditRecipe) -> Unit,
+    onUpdateProGradeLive: (EditRecipe) -> Unit,
     onSubjectPopLive: (Float) -> Unit,
     onSceneStrengthLive: (Float) -> Unit,
     onCommitSliderDrag: () -> Unit,
     onStudioState: (Boolean, String, Float) -> Unit,
     onDerivedRecordCreated: (CapturedPhotoRecord, String) -> Unit
 ) {
-    val aiGrades = remember(sceneAnalysis, rawStats, selectedSceneTags, recipe.frameStyle, recipe.showDateStamp, recipe.aspectCrop, recipe.seed) {
+    var aiGradeStrength by remember(record.id) { mutableFloatStateOf(0.85f) }
+    val aiGrades = remember(sceneAnalysis, rawStats, selectedSceneTags, aiGradeStrength, recipe.frameStyle, recipe.showDateStamp, recipe.aspectCrop, recipe.seed) {
         val an = sceneAnalysis ?: return@remember emptyList()
         val st = rawStats ?: return@remember emptyList()
         val activeAnalysis = an.copy(tags = if (selectedSceneTags.isNotEmpty()) selectedSceneTags else an.tags)
-        AiProGradeEngine.generateGrades(activeAnalysis, st, recipe, strength = 0.85f)
+        AiProGradeEngine.generateGrades(activeAnalysis, st, recipe, strength = aiGradeStrength)
+    }
+    var aiGradeThumbs by remember(record.id, sceneAnalysis, selectedSceneTags) { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
+    LaunchedEffect(sourceBitmap, sceneAnalysis, rawStats, selectedSceneTags) {
+        val src = sourceBitmap ?: return@LaunchedEffect
+        val an = sceneAnalysis ?: return@LaunchedEffect
+        val st = rawStats ?: return@LaunchedEffect
+        val activeAnalysis = an.copy(tags = if (selectedSceneTags.isNotEmpty()) selectedSceneTags else an.tags)
+        val previewGrades = AiProGradeEngine.generateGrades(activeAnalysis, st, recipe, strength = 0.85f)
+        val generated = withContext(Dispatchers.Default) {
+            val maxE = 210
+            val scale = minOf(1f, maxE.toFloat() / maxOf(src.width, src.height))
+            val mini = Bitmap.createScaledBitmap(
+                src,
+                (src.width * scale).toInt().coerceAtLeast(1),
+                (src.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+            try {
+                val map = linkedMapOf<String, Bitmap>()
+                val miniSpecs = record.specs
+                previewGrades.forEach { g ->
+                    val r = g.recipe.copy(frameStyle = FrameStyle.PLAIN, showDateStamp = false, aspectCrop = null)
+                    map[g.style.name] = FilmLabEngine.render(mini, r, miniSpecs, isPreview = true)
+                }
+                map
+            } finally {
+                if (!mini.isRecycled) mini.recycle()
+            }
+        }
+        val old = aiGradeThumbs
+        aiGradeThumbs = generated
+        old.values.distinct().forEach { if (!it.isRecycled && it !in generated.values) it.recycle() }
+    }
+    DisposableEffect(record.id, "aiGrades") {
+        onDispose {
+            aiGradeThumbs.values.distinct().forEach { if (!it.isRecycled) it.recycle() }
+        }
     }
     val previewCandidates = remember(sceneAnalysis) {
         val core = listOf(
@@ -1294,53 +1338,87 @@ private fun SceneTabPanel(
         }
 
         if (aiGrades.isNotEmpty()) {
+            val activeGrade = aiGrades.firstOrNull { recipe.lookId == it.recipe.lookId && sceneStrength < 0.02f }
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
                 aiGrades.forEach { grade ->
-                    val active = recipe.lookId == grade.recipe.lookId && sceneStrength < 0.02f
+                    val active = activeGrade?.style == grade.style
+                    val thumb = aiGradeThumbs[grade.style.name]
                     Column(
                         modifier = Modifier
                             .weight(1f)
                             .clip(RoundedCornerShape(10.dp))
-                            .background(if (active) FrameColors.Amber.copy(alpha = 0.18f) else FrameColors.Bg)
+                            .background(if (active) FrameColors.Amber.copy(alpha = 0.16f) else FrameColors.Bg)
                             .border(
                                 if (active) 1.5.dp else 1.dp,
                                 if (active) FrameColors.Amber else FrameColors.Border,
                                 RoundedCornerShape(10.dp)
                             )
                             .clickable { onApplyProGrade(grade.recipe) }
-                            .padding(horizontal = 8.dp, vertical = 6.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(46.dp)
+                                .background(FrameColors.SurfaceHigh)
                         ) {
+                            if (thumb != null && !thumb.isRecycled) {
+                                Image(
+                                    bitmap = thumb.asImageBitmap(),
+                                    contentDescription = grade.headline,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
                             Text(
                                 grade.style.shortLabel,
-                                color = if (active) FrameColors.Amber else FrameColors.Mint,
-                                fontSize = 9.5.sp,
+                                color = if (active) FrameColors.Bg else FrameColors.Cream,
+                                fontSize = 8.sp,
                                 fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(4.dp)
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(if (active) FrameColors.Amber else FrameColors.OverlayDark.copy(alpha = 0.82f))
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp)) {
+                            Text(
+                                grade.headline,
+                                color = if (active) FrameColors.Amber else FrameColors.Cream,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
                             Text(
                                 grade.matchedLookLabel,
                                 color = FrameColors.Muted,
-                                fontSize = 8.sp,
+                                fontSize = 7.5.sp,
                                 fontFamily = FontFamily.Monospace,
                                 maxLines = 1
                             )
                         }
-                        Text(
-                            grade.headline,
-                            color = FrameColors.Cream,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
                     }
+                }
+            }
+            if (activeGrade != null) {
+                LabSlider(
+                    label = "${activeGrade.style.shortLabel} Strength",
+                    value = aiGradeStrength,
+                    range = 0f..1.0f,
+                    onFinished = onCommitSliderDrag
+                ) { nextStrength ->
+                    aiGradeStrength = nextStrength
+                    val an = sceneAnalysis ?: return@LabSlider
+                    val st = rawStats ?: return@LabSlider
+                    val activeAnalysis = an.copy(tags = if (selectedSceneTags.isNotEmpty()) selectedSceneTags else an.tags)
+                    val updated = AiProGradeEngine.generateGrades(activeAnalysis, st, recipe, strength = nextStrength)
+                        .firstOrNull { it.style == activeGrade.style }?.recipe
+                    if (updated != null) onUpdateProGradeLive(updated)
                 }
             }
         }

@@ -79,11 +79,12 @@ object FilmLabEngine {
             val brG = FloatArray(bw * bh)
             val brB = FloatArray(bw * bh)
             val threshold = if (needsHalation) 0.70f else 0.76f
+            val inv255Hal = 1f / 255f
             for (i in sPx.indices) {
                 val c = sPx[i]
-                val r = ((c shr 16) and 0xFF) / 255f
-                val g = ((c shr 8) and 0xFF) / 255f
-                val b = (c and 0xFF) / 255f
+                val r = ((c ushr 16) and 0xFF) * inv255Hal
+                val g = ((c ushr 8) and 0xFF) * inv255Hal
+                val b = (c and 0xFF) * inv255Hal
                 val lum = 0.299f * r + 0.587f * g + 0.114f * b
                 if (lum > threshold) {
                     val strength = ((lum - threshold) / (1f - threshold)).coerceIn(0f, 1f)
@@ -104,15 +105,21 @@ object FilmLabEngine {
         // Fast deterministic LCG noise for organic film grain
         var rng = recipe.seed * 747796405 + 2891336453.toInt()
         val grainAmt = recipe.grain * 0.20f
+        val inv255 = 1f / 255f
+        val halScaleX = if (bw > 0) bw.toFloat() / w else 0f
+        val halScaleY = if (bh > 0) bh.toFloat() / h else 0f
+        val hasHal = halR != null && halG != null && halB != null
 
         for (y in 0 until h) {
-            val by = if (bh > 0) (y * bh / h).coerceIn(0, bh - 1) else 0
+            val by = if (hasHal) (y * halScaleY).toInt().coerceIn(0, bh - 1) else 0
+            val bRowOff = by * bw
+            val rowOff = y * w
             for (x in 0 until w) {
-                val idx = y * w + x
+                val idx = rowOff + x
                 val c = pixels[idx]
-                var r = ((c shr 16) and 0xFF) / 255f
-                var g = ((c shr 8) and 0xFF) / 255f
-                var b = (c and 0xFF) / 255f
+                var r = ((c ushr 16) and 0xFF) * inv255
+                var g = ((c ushr 8) and 0xFF) * inv255
+                var b = (c and 0xFF) * inv255
 
                 // Exposure
                 r *= expMult
@@ -176,12 +183,12 @@ object FilmLabEngine {
                 }
 
                 // Add Optical Halation & Glow
-                if (halR != null && halG != null && halB != null) {
-                    val bx = (x * bw / w).coerceIn(0, bw - 1)
-                    val bIdx = by * bw + bx
-                    val hr = halR[bIdx]
-                    val hg = halG[bIdx]
-                    val hb = halB[bIdx]
+                if (hasHal) {
+                    val bx = (x * halScaleX).toInt().coerceIn(0, bw - 1)
+                    val bIdx = bRowOff + bx
+                    val hr = halR!![bIdx]
+                    val hg = halG!![bIdx]
+                    val hb = halB!![bIdx]
                     if (hr > 0.001f || hg > 0.001f || hb > 0.001f) {
                         r = 1f - (1f - r.coerceIn(0f, 1f)) * (1f - hr.coerceIn(0f, 0.9f))
                         g = 1f - (1f - g.coerceIn(0f, 1f)) * (1f - hg.coerceIn(0f, 0.9f))

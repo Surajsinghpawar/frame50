@@ -5,7 +5,14 @@ Native Android camera app (Kotlin, Jetpack Compose, Camera2 API) engineered spec
 ## Download APK
 Tap **[Download Frame50-debug.apk (~60 MB)](https://github.com/Surajsinghpawar/frame50/raw/main/apk/Frame50-debug.apk)** directly in your phone browser and install it (Android 12+ / API 31+).
 
-## Highlights (`v2.11.0-haptics-lut-speed`)
+## Highlights (`v2.15.0-pro-grade-previews`)
+- **Offline AI Pro Grade (`AiProGradeEngine`)**:
+  - 100% on-device (zero upload), non-destructive color grading inside **Film Lab → Scene** with **live mini preview thumbnails**:
+    - **`PRO` (`CLEAN_PRO`)**: Highlight recovery, shadow fill, crisp S-curve, natural skin tones.
+    - **`CINE` (`CINEMATIC`)**: Cool teal shadows + warm amber highlights split-toning, lifted fade, subtle halation/glow, and vignette.
+    - **`FILM` (`FILM_EDITORIAL`)**: Dynamically matches `P400`, `N1600`, `G200`, `RELIC`, or `MONO` to the scene.
+  - **Skin-tone-protected Auto White Balance** + **AI Subject Pop** (reuses cached Selfie Segmenter mask to gently lift the subject and calm the background).
+  - **Strength slider** (`0–100%`) + optional **Auto AI Pro Grade on Capture** toggle in Settings (keeps `original.jpg` untouched; preserves Ultra HDR gainmaps).
 - **Stitch Analog Camera Design System**: Machined OLED dark UI (`#0D0D0F`, Amber `#E89D3C`, Mint `#3AD29F`, Cream `#F5F1E8`) across all 9 screens — Photo, Portrait, Video, Pro Manual Drawer, Film Lab, Contact Sheet, Burst Picker, Settings, and Hardware Inspector.
 - **Fast Zero-Stall Camera2 Engine**:
   - Single-shot `FAST` ZSL (`TEMPLATE_ZERO_SHUTTER_LAG` fallback-safe), pipelined 10-frame bursts (~33 fps on `ctwo`), `RAW_SENSOR` DNG+JPEG, and **Ultra HDR (`JPEG_R`) 10-bit Gainmap** preservation on uncropped exports.
@@ -25,6 +32,10 @@ Tap **[Download Frame50-debug.apk (~60 MB)](https://github.com/Surajsinghpawar/f
   - On-device ML Kit Face + Image Labeling with directional alignment arrows (`← / → / ↑ / ↓ / ↻`), close-up & mm-aware Portrait suggestions, and double-tap / 2-finger pinch zoom.
 
 ## Changelog Summary
+- `v2.15.0-pro-grade-previews`: Live mini preview thumbnails + strength slider for AI Pro Grade (`PRO`/`CINE`/`FILM`), hoisted loop invariants & `ushr` in `FilmLabEngine`, README synced.
+- `v2.14.0-ai-pro-grade`: 100% offline 3-style `AiProGradeEngine`, skin-tone-protected Auto WB, subject-masked AI Pop, optional non-destructive Auto-Grade on capture, shared ML Kit singletons in `SceneEnhanceEngine`.
+- `v2.13.0-frame-ai-opt`: Full Frame Suggestion review — fixed front-camera horizontal mirror math in `AnalysisFrame` & `triggerTapToFocus`, reused singleton `FaceDetector` in `CompositionScanner`, added dark-frame Y-plane short-circuit, concurrent ML Kit inference, zero-Bitmap 8 Hz `SubjectTracker`, 6s manual-tap AF cooldown, crop-clamped guidance arrow, 8 new unit tests.
+- `v2.12.0-ux-polish`: Stitch critique polish pass across Film Lab (delete confirm, uncrowded EXIF pill, larger touch targets), `38dp` right rail, highlight-proof check rings, Gemini API key visibility toggle.
 - `v2.11.0-haptics-lut-speed`: `.cube` 3D LUT import, Film Lab `HIST` & `PEAK`, haptic ticks, faster `NightStackEngine` (`calcHist` + half-res CLAHE) & downscaled Portrait face probe, updated README.
 - `v2.10.0-stitch-complete`: Completed Stitch redesign across `ProDrawer`, `BurstPickerScreen`, `SettingsScreen`, and `InspectorScreen`.
 - `v2.9.0-stitch-redesign`: Implemented Stitch redesign across `CameraScreen`, `DevelopScreen`, and `LibraryScreen`.
