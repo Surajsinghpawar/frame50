@@ -105,32 +105,37 @@ fun BurstPickerScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Header
+        // Header Card (Stitch design system)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 8.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(FrameColors.Surface)
+                .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
+                .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onBack) {
+            IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
                 Icon(
                     Icons.AutoMirrored.Rounded.ArrowBack,
                     contentDescription = "Back",
-                    tint = FrameColors.Cream
+                    tint = FrameColors.Cream,
+                    modifier = Modifier.size(19.dp)
                 )
             }
-            Column(modifier = Modifier.weight(1f)) {
+            Column(modifier = Modifier.weight(1f).padding(start = 2.dp)) {
                 Text(
                     "BEST FRAME PICKER",
                     color = FrameColors.Cream,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.2.sp
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 0.8.sp
                 )
                 Text(
-                    "Top ${frames.size} full-size · Ranked by sharpness, blur & faces",
-                    color = FrameColors.Amber,
-                    fontSize = 10.sp,
+                    "Top ${frames.size} full-size · Sharpness & faces",
+                    color = FrameColors.Muted,
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace
                 )
             }
@@ -143,11 +148,12 @@ fun BurstPickerScreen(
                         multiSelect = true
                         checkedIndices = setOf(selectedIdx)
                     }
-                }) {
+                }, modifier = Modifier.size(34.dp)) {
                     Icon(
                         if (multiSelect) Icons.Rounded.Close else Icons.Rounded.Checklist,
                         contentDescription = if (multiSelect) "Exit multi-select" else "Select multiple frames",
-                        tint = if (multiSelect) FrameColors.Amber else FrameColors.Cream
+                        tint = if (multiSelect) FrameColors.Amber else FrameColors.Cream,
+                        modifier = Modifier.size(19.dp)
                     )
                 }
             }
@@ -158,12 +164,12 @@ fun BurstPickerScreen(
                 fontWeight = FontWeight.Bold,
                 fontFamily = FontFamily.Monospace,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(CircleShape)
                     .background(FrameColors.Amber)
                     .clickable(onClick = onBack)
-                    .padding(horizontal = 10.dp, vertical = 6.dp)
+                    .padding(horizontal = 12.dp, vertical = 6.dp)
             )
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(4.dp))
         }
 
         // Large Selected Frame Preview
@@ -171,8 +177,9 @@ fun BurstPickerScreen(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 4.dp)
+                .padding(horizontal = 12.dp, vertical = 4.dp)
                 .clip(RoundedCornerShape(12.dp))
+                .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
                 .background(Color.Black),
             contentAlignment = Alignment.Center
         ) {

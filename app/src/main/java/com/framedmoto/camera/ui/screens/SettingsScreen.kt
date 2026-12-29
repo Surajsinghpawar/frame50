@@ -10,11 +10,16 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Memory
@@ -73,31 +78,59 @@ fun SettingsScreen(
             .fillMaxSize()
             .background(FrameColors.Bg)
             .statusBarsPadding()
+            .navigationBarsPadding()
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 10.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(FrameColors.Surface)
+                .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
+                .padding(horizontal = 6.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = FrameColors.Cream)
+            IconButton(onClick = onBack, modifier = Modifier.size(36.dp)) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = FrameColors.Cream, modifier = Modifier.size(19.dp))
             }
-            Text(
-                "SETTINGS",
-                color = FrameColors.Cream,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 1.2.sp
-            )
+            Column(modifier = Modifier.weight(1f).padding(start = 2.dp)) {
+                Text(
+                    "SETTINGS",
+                    color = FrameColors.Cream,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    letterSpacing = 1.sp
+                )
+                Text(
+                    "Edge 50 Ultra profile",
+                    color = FrameColors.Muted,
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace
+                )
+            }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(FrameColors.SurfaceHigh)
+                    .border(1.dp, FrameColors.Border, CircleShape)
+                    .clickable(onClick = onOpenInspector)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Rounded.Memory, contentDescription = "Inspector", tint = FrameColors.Amber, modifier = Modifier.size(14.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("HAL", color = FrameColors.Cream, fontSize = 10.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+            }
+            Spacer(Modifier.width(4.dp))
         }
 
         Column(
             modifier = Modifier
-                .fillMaxSize()
+                .weight(1f)
+                .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // Hybrid AI Composition Engine
             Column(
@@ -381,6 +414,15 @@ fun SettingsScreen(
                 }
             }
 
+            Spacer(Modifier.height(8.dp))
+        }
+
+        // Sticky Save Settings Pill (Stitch design system)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+        ) {
             Button(
                 onClick = {
                     onSave(
@@ -410,15 +452,13 @@ fun SettingsScreen(
                     containerColor = FrameColors.Amber,
                     contentColor = FrameColors.Bg
                 ),
-                shape = RoundedCornerShape(12.dp),
+                shape = CircleShape,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
+                    .height(46.dp)
             ) {
-                Text("SAVE SETTINGS", fontWeight = FontWeight.Bold, letterSpacing = 1.sp)
+                Text("SAVE SETTINGS", fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace, letterSpacing = 0.8.sp)
             }
-
-            Spacer(Modifier.height(24.dp))
         }
     }
 }

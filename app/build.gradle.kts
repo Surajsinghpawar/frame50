@@ -17,8 +17,8 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 23
-        versionName = "2.9.0-stitch-redesign"
+        versionCode = 24
+        versionName = "2.10.0-stitch-complete"
 
         vectorDrawables {
             useSupportLibrary = true

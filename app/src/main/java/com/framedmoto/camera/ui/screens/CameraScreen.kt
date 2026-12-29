@@ -1569,19 +1569,34 @@ private fun ProDrawer(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .clip(RoundedCornerShape(12.dp))
             .background(FrameColors.Surface)
-            .padding(horizontal = 12.dp, vertical = 8.dp),
+            .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("HUD", color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))
+            Text("HUD", color = FrameColors.Amber, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(34.dp))
             Chip("HIST", state.showHistogram) { onToggleHistogram() }
-            Chip("PEAK", state.showFocusPeaking) { onToggleFocusPeaking() }
+            Text(
+                "PEAK",
+                color = if (state.showFocusPeaking) FrameColors.Mint else FrameColors.Muted,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (state.showFocusPeaking) FrameColors.Mint.copy(alpha = 0.16f) else FrameColors.SurfaceHigh)
+                    .border(1.dp, if (state.showFocusPeaking) FrameColors.Mint else FrameColors.Border, CircleShape)
+                    .clickable(onClick = onToggleFocusPeaking)
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+            )
             Chip(if (state.aeAfLocked) "LOCKED" else "LOCK", state.aeAfLocked) { onToggleAeAfLock() }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("ISO", color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("ISO", color = FrameColors.Amber, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(34.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 items(Edge50UltraProfile.isoStopsFor(activeLens)) { (label, value) ->
                     val selected = (value == -1 && state.isoManual == null) || state.isoManual == value
                     Chip(label, selected) { onSetIso(if (value == -1) null else value) }
@@ -1589,8 +1604,8 @@ private fun ProDrawer(
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("SS", color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("SS", color = FrameColors.Amber, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(34.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 items(Edge50UltraProfile.shutterStopsFor(activeLens)) { (label, value) ->
                     val selected = (value == -1L && state.shutterNsManual == null) || state.shutterNsManual == value
                     Chip(label, selected) { onSetShutter(if (value == -1L) null else value) }
@@ -1598,8 +1613,8 @@ private fun ProDrawer(
             }
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("WB", color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(34.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("WB", color = FrameColors.Amber, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(34.dp))
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 items(WhiteBalancePreset.entries) { wb ->
                     Chip(wb.label, state.wbPreset == wb) { onSetWhiteBalance(wb) }
                 }
@@ -1611,16 +1626,21 @@ private fun ProDrawer(
             val evStep = activeLens?.evStep ?: (1f / 3f)
             Text(
                 String.format(Locale.US, "EV %+.1f", state.evSteps * evStep),
-                color = FrameColors.Cream,
+                color = FrameColors.Amber,
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
-                modifier = Modifier.width(56.dp)
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.width(60.dp)
             )
             Slider(
                 value = state.evSteps.toFloat(),
                 onValueChange = { onSetEvSteps(it.toInt()) },
                 valueRange = evMin.toFloat()..evMax.toFloat(),
-                colors = SliderDefaults.colors(thumbColor = FrameColors.Amber, activeTrackColor = FrameColors.Amber),
+                colors = SliderDefaults.colors(
+                    thumbColor = FrameColors.Amber,
+                    activeTrackColor = FrameColors.Amber,
+                    inactiveTrackColor = FrameColors.SurfaceHigh
+                ),
                 modifier = Modifier.weight(1f)
             )
         }
@@ -1631,13 +1651,18 @@ private fun ProDrawer(
                     color = if (state.manualFocusNormalized == null) FrameColors.Amber else FrameColors.Mint,
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
-                    modifier = Modifier.width(56.dp).clickable { onSetManualFocus(null) }
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.width(60.dp).clickable { onSetManualFocus(null) }
                 )
                 Slider(
                     value = state.manualFocusNormalized ?: 0f,
                     onValueChange = { onSetManualFocus(it) },
                     valueRange = 0f..1f,
-                    colors = SliderDefaults.colors(thumbColor = FrameColors.Cream, activeTrackColor = FrameColors.Cream),
+                    colors = SliderDefaults.colors(
+                        thumbColor = FrameColors.Mint,
+                        activeTrackColor = FrameColors.Mint,
+                        inactiveTrackColor = FrameColors.SurfaceHigh
+                    ),
                     modifier = Modifier.weight(1f)
                 )
             }
