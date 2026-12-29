@@ -181,9 +181,13 @@ object OfflineFrameAi {
         )
     }
 
-    /** Shared singleton face-box lookup for CompositionScanner (avoids creating/closing new clients). */
+    /** Shared singleton face-box lookup for CompositionScanner / SceneEnhanceEngine. */
     internal suspend fun detectFaceBoxesShared(frame: Bitmap): List<NormalizedBox> =
         runCatching { detectFaces(frame).map { it.box } }.getOrDefault(emptyList())
+
+    /** Shared singleton image-label lookup for SceneEnhanceEngine (avoids reloading TFLite clients). */
+    internal suspend fun detectLabelsShared(frame: Bitmap): List<Pair<String, Float>> =
+        runCatching { detectTopLabels(frame) }.getOrDefault(emptyList())
 
     private fun scoreWithSignals(
         frame: Bitmap,

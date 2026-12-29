@@ -14,6 +14,9 @@ class SettingsStore(context: Context) {
             .getOrDefault(CaptureQualityMode.QUALITY)
         val rawBurst = prefs.getInt("burst_frame_count", 15)
         val validBurst = if (rawBurst in AppSettings.BURST_OPTIONS) rawBurst else 15
+        val gradeStyleName = prefs.getString("auto_ai_grade_style", AiGradeStyle.CLEAN_PRO.name)
+        val gradeStyle = runCatching { AiGradeStyle.valueOf(gradeStyleName ?: "") }
+            .getOrDefault(AiGradeStyle.CLEAN_PRO)
         return AppSettings(
             geminiApiKey = prefs.getString("gemini_api_key", "") ?: "",
             useCloudAiWhenAvailable = prefs.getBoolean("use_cloud_ai", false),
@@ -32,7 +35,9 @@ class SettingsStore(context: Context) {
             shakeAndLowLightWarningsEnabled = prefs.getBoolean("adv_warnings", true),
             autoOfflineSceneSuggestEnabled = prefs.getBoolean("auto_offline_suggest", true),
             singleShotMode = prefs.getBoolean("single_shot_mode", false),
-            autoOpenBurstPicker = prefs.getBoolean("auto_open_burst_picker", false)
+            autoOpenBurstPicker = prefs.getBoolean("auto_open_burst_picker", false),
+            autoAiGradeOnCapture = prefs.getBoolean("auto_ai_grade_on_capture", false),
+            autoAiGradeStyle = gradeStyle
         )
     }
 
@@ -56,6 +61,8 @@ class SettingsStore(context: Context) {
             .putBoolean("auto_offline_suggest", settings.autoOfflineSceneSuggestEnabled)
             .putBoolean("single_shot_mode", settings.singleShotMode)
             .putBoolean("auto_open_burst_picker", settings.autoOpenBurstPicker)
+            .putBoolean("auto_ai_grade_on_capture", settings.autoAiGradeOnCapture)
+            .putString("auto_ai_grade_style", settings.autoAiGradeStyle.name)
             .apply()
     }
 }

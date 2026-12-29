@@ -93,6 +93,7 @@ import com.framedmoto.camera.data.PhotoRepository
 import com.framedmoto.camera.data.PortraitLighting
 import com.framedmoto.camera.data.SceneAnalysis
 import com.framedmoto.camera.data.SceneTag
+import com.framedmoto.camera.editor.AiProGradeEngine
 import com.framedmoto.camera.editor.CubeLutEngine
 import com.framedmoto.camera.editor.FilmLabEngine
 import com.framedmoto.camera.editor.FilmPresets
@@ -201,6 +202,7 @@ fun DevelopScreen(
     var showCloudConsentDialog by remember { mutableStateOf(false) }
 
     var sceneAnalysis by remember(record.id) { mutableStateOf<SceneAnalysis?>(null) }
+    var rawStats by remember(record.id) { mutableStateOf<SceneEnhanceEngine.RawStats?>(null) }
     var selectedSceneTags by remember(record.id) { mutableStateOf<List<SceneTag>>(emptyList()) }
     var sceneStrength by remember(record.id) { mutableFloatStateOf(if (autoSceneEnhanceEnabled) 0.72f else 0f) }
     var isAnalyzingScene by remember(record.id) { mutableStateOf(false) }
@@ -286,6 +288,7 @@ fun DevelopScreen(
     }
 
     val originalVersion = File(record.originalPath).lastModified()
+    var aiSubjectMask by remember(record.id, originalVersion) { mutableStateOf<PortraitBlurEngine.SubjectMask?>(null) }
     var sourceBitmap by remember(record.id, originalVersion) { mutableStateOf<Bitmap?>(null) }
     var previewBitmap by remember(record.id, originalVersion) { mutableStateOf<Bitmap?>(null) }
     var isRendering by remember { mutableStateOf(false) }
@@ -299,18 +302,23 @@ fun DevelopScreen(
     LaunchedEffect(sourceBitmap) {
         val src = sourceBitmap ?: return@LaunchedEffect
         isAnalyzingScene = true
+        val stats = withContext(Dispatchers.Default) { SceneEnhanceEngine.computeImageStats(src) }
         val analysis = SceneEnhanceEngine.analyze(src, record.specs)
+        val mask = runCatching { PortraitBlurEngine.computeSubjectMask(src) }.getOrNull()
+        rawStats = stats
         sceneAnalysis = analysis
         selectedSceneTags = analysis.tags
+        aiSubjectMask = mask
         isAnalyzingScene = false
     }
 
-    LaunchedEffect(sourceBitmap, recipe, sceneAnalysis, selectedSceneTags, sceneStrength, activeTab, activeCubeLut, cubeLutStrength) {
+    LaunchedEffect(sourceBitmap, recipe, sceneAnalysis, aiSubjectMask, selectedSceneTags, sceneStrength, activeTab, activeCubeLut, cubeLutStrength) {
         val src = sourceBitmap ?: return@LaunchedEffect
         delay(35L)
         isRendering = true
         val lut = activeCubeLut
         val lutMix = cubeLutStrength
+        val mask = aiSubjectMask
         val rendered = withContext(Dispatchers.Default) {
             val base = if (activeTab == LabTab.SCENE && sceneAnalysis != null && sceneStrength > 0.01f) {
                 val p = SceneEnhanceEngine.computeAdaptiveParams(sceneAnalysis!!, selectedSceneTags, sceneStrength)
@@ -318,7 +326,11 @@ fun DevelopScreen(
             } else {
                 src
             }
-            val filmOut = FilmLabEngine.render(base, recipe, record.specs, isPreview = true)
+            val popped = if (recipe.subjectPop >= 0.02f) {
+                AiProGradeEngine.applySubjectPop(base, recipe.subjectPop, mask)
+            } else base
+            val filmOut = FilmLabEngine.render(popped, recipe, record.specs, isPreview = true)
+            if (popped !== base && popped !== filmOut) popped.recycle()
             if (base !== src && filmOut !== base) base.recycle()
             if (lut != null && lutMix > 0.01f) {
                 val lutOut = CubeLutEngine.apply(filmOut, lut, lutMix)
@@ -469,7 +481,7 @@ fun DevelopScreen(
         val panelHeight by animateDpAsState(
             targetValue = when (activeTab) {
                 LabTab.STUDIO -> 340.dp
-                LabTab.SCENE -> 288.dp
+                LabTab.SCENE -> 318.dp
                 else -> 220.dp
             },
             label = "labPanelHeight"
@@ -487,7 +499,10 @@ fun DevelopScreen(
                 LabTab.SCENE -> SceneTabPanel(
                     record = record,
                     sourceBitmap = sourceBitmap,
+                    recipe = recipe,
                     sceneAnalysis = sceneAnalysis,
+                    rawStats = rawStats,
+                    hasSubjectMask = aiSubjectMask != null,
                     selectedSceneTags = selectedSceneTags,
                     sceneStrength = sceneStrength,
                     isAnalyzingScene = isAnalyzingScene,
@@ -499,6 +514,14 @@ fun DevelopScreen(
                     onToggleSplit = { splitCompareEnabled = !splitCompareEnabled },
                     onReset = ::performReset,
                     onApplySceneDiscrete = ::applySceneDiscrete,
+                    onApplyProGrade = { gradeRecipe ->
+                        // Copy AI grade directly into non-destructive recipe & zero double-stacking sceneStrength
+                        undoStack = (undoStack + currentSnapshot()).takeLast(40)
+                        redoStack = emptyList()
+                        recipe = gradeRecipe
+                        sceneStrength = 0f
+                    },
+                    onSubjectPopLive = { pop -> applySliderLive(recipe.copy(subjectPop = pop)) },
                     onSceneStrengthLive = ::applySceneStrengthLive,
                     onCommitSliderDrag = ::commitSliderDrag,
                     onStudioState = { busy, lbl, prog ->
@@ -1155,7 +1178,10 @@ private fun LabTabBar(activeTab: LabTab, onSelect: (LabTab) -> Unit) {
 private fun SceneTabPanel(
     record: CapturedPhotoRecord,
     sourceBitmap: Bitmap?,
+    recipe: EditRecipe,
     sceneAnalysis: SceneAnalysis?,
+    rawStats: SceneEnhanceEngine.RawStats?,
+    hasSubjectMask: Boolean,
     selectedSceneTags: List<SceneTag>,
     sceneStrength: Float,
     isAnalyzingScene: Boolean,
@@ -1167,11 +1193,19 @@ private fun SceneTabPanel(
     onToggleSplit: () -> Unit,
     onReset: () -> Unit,
     onApplySceneDiscrete: (List<SceneTag>, Float) -> Unit,
+    onApplyProGrade: (EditRecipe) -> Unit,
+    onSubjectPopLive: (Float) -> Unit,
     onSceneStrengthLive: (Float) -> Unit,
     onCommitSliderDrag: () -> Unit,
     onStudioState: (Boolean, String, Float) -> Unit,
     onDerivedRecordCreated: (CapturedPhotoRecord, String) -> Unit
 ) {
+    val aiGrades = remember(sceneAnalysis, rawStats, selectedSceneTags, recipe.frameStyle, recipe.showDateStamp, recipe.aspectCrop, recipe.seed) {
+        val an = sceneAnalysis ?: return@remember emptyList()
+        val st = rawStats ?: return@remember emptyList()
+        val activeAnalysis = an.copy(tags = if (selectedSceneTags.isNotEmpty()) selectedSceneTags else an.tags)
+        AiProGradeEngine.generateGrades(activeAnalysis, st, recipe, strength = 0.85f)
+    }
     val previewCandidates = remember(sceneAnalysis) {
         val core = listOf(
             SceneTag.PORTRAIT, SceneTag.LANDSCAPE, SceneTag.FOOD, SceneTag.NIGHT,
@@ -1257,6 +1291,62 @@ private fun SceneTabPanel(
                     .clickable(onClick = onReset)
                     .padding(horizontal = 9.dp, vertical = 5.dp)
             )
+        }
+
+        if (aiGrades.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                aiGrades.forEach { grade ->
+                    val active = recipe.lookId == grade.recipe.lookId && sceneStrength < 0.02f
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (active) FrameColors.Amber.copy(alpha = 0.18f) else FrameColors.Bg)
+                            .border(
+                                if (active) 1.5.dp else 1.dp,
+                                if (active) FrameColors.Amber else FrameColors.Border,
+                                RoundedCornerShape(10.dp)
+                            )
+                            .clickable { onApplyProGrade(grade.recipe) }
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                grade.style.shortLabel,
+                                color = if (active) FrameColors.Amber else FrameColors.Mint,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace
+                            )
+                            Text(
+                                grade.matchedLookLabel,
+                                color = FrameColors.Muted,
+                                fontSize = 8.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1
+                            )
+                        }
+                        Text(
+                            grade.headline,
+                            color = FrameColors.Cream,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        if (hasSubjectMask) {
+            LabSlider("AI Subject Pop", recipe.subjectPop, 0f..0.85f, onFinished = onCommitSliderDrag, onChange = onSubjectPopLive)
         }
 
         if (sceneThumbs.isNotEmpty()) {

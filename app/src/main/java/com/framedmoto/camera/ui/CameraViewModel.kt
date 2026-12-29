@@ -1700,15 +1700,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     viewModelScope.launch {
                         try {
-                            val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                            val baseRecipe = FilmPresets.byId("natural").recipe.copy(
                                 aspectCrop = captureAspect,
                                 showDateStamp = captureStamp,
                                 seed = (System.currentTimeMillis() and 0xFFFF).toInt()
                             )
+                            val capSettings = _state.value.settings
+                            val initialRecipe = if (capSettings.autoAiGradeOnCapture && !frame.specs.isUltraHdr) {
+                                com.framedmoto.camera.editor.AiProGradeEngine.autoGradeForCapture(
+                                    jpegBytes = frame.jpegBytes,
+                                    specs = frame.specs,
+                                    baseRecipe = baseRecipe,
+                                    preferredStyle = capSettings.autoAiGradeStyle
+                                )
+                            } else baseRecipe
                             val record = photoRepository.saveCapture(
                                 jpegBytes = frame.jpegBytes,
                                 specs = frame.specs,
-                                initialRecipe = defaultRecipe,
+                                initialRecipe = initialRecipe,
                                 rawDngBytes = frame.rawDngBytes,
                                 rotationCorrectionDeg = frame.orientationDeg
                             )
@@ -1725,6 +1734,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 val modeTag = when {
                                     frame.specs.isUltraHdr -> "Ultra HDR 10-bit"
                                     wantRawCapture -> "DNG+JPEG"
+                                    capSettings.autoAiGradeOnCapture -> "AI ${capSettings.autoAiGradeStyle.shortLabel}"
                                     else -> "Shot"
                                 }
                                 showBanner("Saved $modeTag · ${frame.specs.lensName} ${frame.specs.focalEqMm}mm")

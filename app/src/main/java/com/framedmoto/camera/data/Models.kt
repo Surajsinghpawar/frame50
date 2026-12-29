@@ -296,6 +296,12 @@ enum class FrameStyle(val label: String) {
     SPECS("Specs")
 }
 
+enum class AiGradeStyle(val label: String, val shortLabel: String, val description: String) {
+    CLEAN_PRO("Clean Pro", "PRO", "Balanced WB, highlight recovery & crisp skin"),
+    CINEMATIC("Cinematic", "CINE", "Cool shadows, warm highlights & soft glow"),
+    FILM_EDITORIAL("Editorial Film", "FILM", "Matched analog stock & organic grain")
+}
+
 data class EditRecipe(
     val lookId: String = "natural",
     // Light (-1f..1f unless noted)
@@ -321,6 +327,8 @@ data class EditRecipe(
     val lightLeak: Float = 0f,
     val vignette: Float = 0f,
     val dust: Float = 0f,
+    // Offline AI local subject-masked pop (0f..1f; 0 = untouched)
+    val subjectPop: Float = 0f,
     // Finishing
     val frameStyle: FrameStyle = FrameStyle.PLAIN,
     val showDateStamp: Boolean = false,
@@ -418,7 +426,9 @@ data class AppSettings(
     val shakeAndLowLightWarningsEnabled: Boolean = true,
     val autoOfflineSceneSuggestEnabled: Boolean = true,
     val singleShotMode: Boolean = false,
-    val autoOpenBurstPicker: Boolean = false
+    val autoOpenBurstPicker: Boolean = false,
+    val autoAiGradeOnCapture: Boolean = false,
+    val autoAiGradeStyle: AiGradeStyle = AiGradeStyle.CLEAN_PRO
 ) {
     companion object {
         val BURST_OPTIONS = listOf(10, 15, 20, 30, 50)

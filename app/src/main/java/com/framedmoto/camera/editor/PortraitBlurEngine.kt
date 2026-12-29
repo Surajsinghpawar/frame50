@@ -96,6 +96,102 @@ object PortraitBlurEngine {
         return bestIdx
     }
 
+    /** Normalized foreground probability mask (0..1 background→subject) for local AI grading. */
+    internal data class SubjectMask(
+        val width: Int,
+        val height: Int,
+        val alpha: FloatArray,
+        val foregroundFraction: Float
+    )
+
+    /**
+     * Computes a face-protected foreground subject mask reusing the cached Selfie Segmenter
+     * across 0°/90°/270° orientations. Returns null if no clear subject is detected.
+     */
+    internal suspend fun computeSubjectMask(source: Bitmap): SubjectMask? = withContext(Dispatchers.Default) {
+        val seg = segmenter()
+        val w = source.width
+        val h = source.height
+        val (faceRotDeg, protectedFaces) = detectFacesAnyOrientation(source)
+        val rotatedSrc = if (faceRotDeg != 0) {
+            val m = Matrix().apply { postRotate(faceRotDeg.toFloat()) }
+            Bitmap.createBitmap(source, 0, 0, w, h, m, true)
+        } else source
+        val mask = try {
+            runSegmentation(seg, rotatedSrc)
+        } finally {
+            if (rotatedSrc !== source && !rotatedSrc.isRecycled) rotatedSrc.recycle()
+        } ?: return@withContext null
+
+        val rawMw = mask.width
+        val rawMh = mask.height
+        val buf = mask.buffer
+        buf.order(ByteOrder.nativeOrder())
+        buf.rewind()
+        val rawConf = FloatArray(rawMw * rawMh)
+        for (i in rawConf.indices) rawConf[i] = buf.float
+
+        val mw: Int
+        val mh: Int
+        val conf: FloatArray
+        when (faceRotDeg) {
+            90 -> {
+                mw = rawMh; mh = rawMw
+                conf = FloatArray(mw * mh)
+                for (ry in 0 until rawMh) {
+                    for (rx in 0 until rawMw) {
+                        conf[(rawMw - 1 - rx) * mw + ry] = rawConf[ry * rawMw + rx]
+                    }
+                }
+            }
+            270 -> {
+                mw = rawMh; mh = rawMw
+                conf = FloatArray(mw * mh)
+                for (ry in 0 until rawMh) {
+                    for (rx in 0 until rawMw) {
+                        conf[rx * mw + (rawMh - 1 - ry)] = rawConf[ry * rawMw + rx]
+                    }
+                }
+            }
+            else -> {
+                mw = rawMw; mh = rawMh; conf = rawConf
+            }
+        }
+
+        val fgFrac = conf.count { it > 0.45f }.toFloat() / conf.size.coerceAtLeast(1)
+        // Require a real foreground subject that isn't covering the entire image (so local pop actually pops)
+        if (fgFrac < 0.03f || (fgFrac > 0.92f && protectedFaces.isEmpty())) return@withContext null
+
+        if (protectedFaces.isNotEmpty()) {
+            val sx = mw.toFloat() / w
+            val sy = mh.toFloat() / h
+            for (r in protectedFaces) {
+                val cxF = (r.left + r.right) * 0.5f * sx
+                val cyF = (r.top + r.bottom) * 0.5f * sy
+                val rxF = ((r.width() * 0.68f) * sx).coerceAtLeast(1f)
+                val ryF = ((r.height() * 0.80f) * sy).coerceAtLeast(1f)
+                val x0 = (cxF - rxF).toInt().coerceIn(0, mw - 1)
+                val x1 = (cxF + rxF).toInt().coerceIn(0, mw - 1)
+                val y0 = (cyF - ryF).toInt().coerceIn(0, mh - 1)
+                val y1 = (cyF + ryF).toInt().coerceIn(0, mh - 1)
+                for (py in y0..y1) {
+                    val dy = (py - cyF) / ryF
+                    val rowOff = py * mw
+                    for (px in x0..x1) {
+                        val dx = (px - cxF) / rxF
+                        val d = dx * dx + dy * dy
+                        if (d <= 1.0f) {
+                            val boost = if (d <= 0.62f) 1.0f else ((1.0f - d) / 0.38f).coerceIn(0f, 1f)
+                            val idx = rowOff + px
+                            if (boost > conf[idx]) conf[idx] = boost
+                        }
+                    }
+                }
+            }
+        }
+        SubjectMask(width = mw, height = mh, alpha = conf, foregroundFraction = fgFrac)
+    }
+
     suspend fun applyPortraitBlur(
         source: Bitmap,
         blurStrength: Float = 0.65f,

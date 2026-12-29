@@ -1,27 +1,21 @@
 package com.framedmoto.camera.editor
 
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.util.Log
 import com.framedmoto.camera.data.SceneAnalysis
 import com.framedmoto.camera.data.SceneEnhancementParams
 import com.framedmoto.camera.data.SceneTag
 import com.framedmoto.camera.data.ShotExifSpecs
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.face.FaceDetection
-import com.google.mlkit.vision.face.FaceDetectorOptions
-import com.google.mlkit.vision.label.ImageLabeling
-import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
+import com.framedmoto.camera.vision.OfflineFrameAi
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.opencv.android.Utils
 import org.opencv.core.Core
-import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
-import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -60,10 +54,14 @@ object SceneEnhanceEngine {
         specs: ShotExifSpecs? = null
     ): SceneAnalysis = withContext(Dispatchers.Default) {
         val stats = computeImageStats(bitmap)
-        val mlLabels = runCatching { detectMlLabels(bitmap) }.getOrDefault(emptyList())
-        val faceInfo = runCatching { detectFaces(bitmap) }.getOrDefault(Pair(0, 0f))
-        val faceCount = faceInfo.first
-        val maxFaceRatio = faceInfo.second
+        // Reuse OfflineFrameAi singleton ML Kit clients concurrently (zero TFLite reload churn!)
+        val (mlLabels, faceBoxes) = coroutineScope {
+            val lDef = async { OfflineFrameAi.detectLabelsShared(bitmap) }
+            val fDef = async { OfflineFrameAi.detectFaceBoxesShared(bitmap) }
+            lDef.await() to fDef.await()
+        }
+        val faceCount = faceBoxes.size
+        val maxFaceRatio = faceBoxes.maxOfOrNull { it.width * it.height } ?: 0f
 
         classifyFromSignals(
             stats = stats,
@@ -555,26 +553,38 @@ object SceneEnhanceEngine {
         var botL = 0f; var botCnt = 0
         var ctrL = 0f; var ctrCnt = 0
         var brightCnt = 0
-        val hsv = FloatArray(3)
+        val inv255 = 1f / 255f
+        val topLim = gh / 3
+        val botLim = (gh * 2) / 3
+        val cxMin = gw / 4
+        val cxMax = (gw * 3) / 4
+        val cyMin = gh / 4
+        val cyMax = (gh * 3) / 4
 
         for (y in 0 until gh) {
+            val rowOff = y * gw
+            val inTop = y < topLim
+            val inBot = y >= botLim
+            val inCtrY = y in cyMin..cyMax
             for (x in 0 until gw) {
-                val c = px[y * gw + x]
-                val r = Color.red(c) / 255f
-                val g = Color.green(c) / 255f
-                val b = Color.blue(c) / 255f
+                val idx = rowOff + x
+                val c = px[idx]
+                val r = ((c ushr 16) and 0xFF) * inv255
+                val g = ((c ushr 8) and 0xFF) * inv255
+                val b = (c and 0xFF) * inv255
                 val l = 0.299f * r + 0.587f * g + 0.114f * b
-                luma[y * gw + x] = l
+                luma[idx] = l
                 sumL += l
                 sumR += r
                 sumB += b
                 if (l > 0.78f) brightCnt++
                 hist[(l * 255f).toInt().coerceIn(0, 255)]++
-                Color.colorToHSV(c, hsv)
-                sumSat += hsv[1]
-                if (y < gh / 3) { topL += l; topR += r; topB += b; topCnt++ }
-                if (y >= (gh * 2) / 3) { botL += l; botCnt++ }
-                if (x in gw / 4..(gw * 3) / 4 && y in gh / 4..(gh * 3) / 4) { ctrL += l; ctrCnt++ }
+                val maxC = max(r, max(g, b))
+                val minC = min(r, min(g, b))
+                sumSat += if (maxC > 0f) (maxC - minC) / maxC else 0f
+                if (inTop) { topL += l; topR += r; topB += b; topCnt++ }
+                if (inBot) { botL += l; botCnt++ }
+                if (inCtrY && x in cxMin..cxMax) { ctrL += l; ctrCnt++ }
             }
         }
         val n = (gw * gh).toFloat()
@@ -623,43 +633,4 @@ object SceneEnhanceEngine {
             brightRatio = brightCnt / n
         )
     }
-
-    private suspend fun detectMlLabels(bitmap: Bitmap): List<Pair<String, Float>> =
-        suspendCancellableCoroutine { cont ->
-            val opts = ImageLabelerOptions.Builder().setConfidenceThreshold(0.42f).build()
-            val labeler = ImageLabeling.getClient(opts)
-            val input = InputImage.fromBitmap(bitmap, 0)
-            labeler.process(input)
-                .addOnSuccessListener { labels ->
-                    runCatching { labeler.close() }
-                    if (cont.isActive) cont.resume(labels.map { it.text to it.confidence })
-                }
-                .addOnFailureListener {
-                    runCatching { labeler.close() }
-                    if (cont.isActive) cont.resume(emptyList())
-                }
-        }
-
-    private suspend fun detectFaces(bitmap: Bitmap): Pair<Int, Float> =
-        suspendCancellableCoroutine { cont ->
-            val opts = FaceDetectorOptions.Builder()
-                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-                .setMinFaceSize(0.08f)
-                .build()
-            val detector = FaceDetection.getClient(opts)
-            val input = InputImage.fromBitmap(bitmap, 0)
-            val imgArea = (bitmap.width * bitmap.height).coerceAtLeast(1).toFloat()
-            detector.process(input)
-                .addOnSuccessListener { faces ->
-                    runCatching { detector.close() }
-                    val maxRatio = faces.maxOfOrNull { f ->
-                        (f.boundingBox.width() * f.boundingBox.height()).toFloat() / imgArea
-                    } ?: 0f
-                    if (cont.isActive) cont.resume(faces.size to maxRatio)
-                }
-                .addOnFailureListener {
-                    runCatching { detector.close() }
-                    if (cont.isActive) cont.resume(0 to 0f)
-                }
-        }
 }

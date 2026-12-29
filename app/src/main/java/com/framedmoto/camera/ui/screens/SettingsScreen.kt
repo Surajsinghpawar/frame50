@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.framedmoto.camera.data.AiGradeStyle
 import com.framedmoto.camera.data.AppSettings
 import com.framedmoto.camera.data.AspectRatioMode
 import com.framedmoto.camera.ui.theme.FrameColors
@@ -76,6 +77,8 @@ fun SettingsScreen(
     var autoOfflineSuggest by remember(settings) { mutableStateOf(settings.autoOfflineSceneSuggestEnabled) }
     var singleShotMode by remember(settings) { mutableStateOf(settings.singleShotMode) }
     var autoOpenBurstPicker by remember(settings) { mutableStateOf(settings.autoOpenBurstPicker) }
+    var autoAiGrade by remember(settings) { mutableStateOf(settings.autoAiGradeOnCapture) }
+    var autoAiGradeStyle by remember(settings) { mutableStateOf(settings.autoAiGradeStyle) }
 
     Column(
         modifier = Modifier
@@ -368,6 +371,32 @@ fun SettingsScreen(
                     checked = shakeWarnings,
                     onCheckedChange = { shakeWarnings = it }
                 )
+                ToggleRow(
+                    title = "6. Auto AI Pro Grade on Capture (Offline)",
+                    subtitle = "Saves non-destructive pro color grade recipe · original stays untouched",
+                    checked = autoAiGrade,
+                    onCheckedChange = { autoAiGrade = it }
+                )
+                if (autoAiGrade) {
+                    Spacer(Modifier.height(4.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        AiGradeStyle.entries.forEach { st ->
+                            val active = st == autoAiGradeStyle
+                            Text(
+                                st.shortLabel,
+                                color = if (active) FrameColors.Bg else FrameColors.Cream,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (active) FrameColors.Mint else FrameColors.SurfaceHigh)
+                                    .clickable { autoAiGradeStyle = st }
+                                    .padding(horizontal = 13.dp, vertical = 6.dp)
+                            )
+                        }
+                    }
+                }
             }
 
             // Optional Cloud AI Photo Editing (Firebase AI Logic + App Check)
@@ -456,7 +485,9 @@ fun SettingsScreen(
                             shakeAndLowLightWarningsEnabled = shakeWarnings,
                             autoOfflineSceneSuggestEnabled = autoOfflineSuggest,
                             singleShotMode = singleShotMode,
-                            autoOpenBurstPicker = autoOpenBurstPicker
+                            autoOpenBurstPicker = autoOpenBurstPicker,
+                            autoAiGradeOnCapture = autoAiGrade,
+                            autoAiGradeStyle = autoAiGradeStyle
                         )
                     )
                     onBack()

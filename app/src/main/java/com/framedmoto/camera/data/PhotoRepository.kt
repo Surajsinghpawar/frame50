@@ -13,6 +13,7 @@ import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import androidx.exifinterface.media.ExifInterface
 import com.framedmoto.camera.camera.Camera2Controller
+import com.framedmoto.camera.editor.AiProGradeEngine
 import com.framedmoto.camera.editor.FilmLabEngine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -128,10 +129,12 @@ class PhotoRepository(private val context: Context) {
                 // Re-render lightweight thumbnail reflecting the saved film look
                 val src = loadScaledBitmap(record.originalPath, maxEdge = 480)
                 if (src != null) {
-                    val edited = FilmLabEngine.render(src, newRecipe, record.specs, isPreview = true)
+                    val popped = AiProGradeEngine.applySubjectPop(src, newRecipe.subjectPop)
+                    val edited = FilmLabEngine.render(popped, newRecipe, record.specs, isPreview = true)
                     FileOutputStream(File(record.thumbPath)).use { out ->
                         edited.compress(Bitmap.CompressFormat.JPEG, 86, out)
                     }
+                    if (popped !== src) popped.recycle()
                     if (edited != src) src.recycle()
                     edited.recycle()
                 }
@@ -204,7 +207,7 @@ class PhotoRepository(private val context: Context) {
                 recipe.shadowTint == 0f && recipe.highlightTint == 0f &&
                 !recipe.isMonochrome && recipe.grain == 0f && recipe.halation == 0f &&
                 recipe.glow == 0f && recipe.lightLeak == 0f && recipe.vignette == 0f &&
-                recipe.dust == 0f && recipe.frameStyle == FrameStyle.PLAIN &&
+                recipe.dust == 0f && recipe.subjectPop == 0f && recipe.frameStyle == FrameStyle.PLAIN &&
                 !recipe.showDateStamp && recipe.aspectCrop == null
 
             val copyRawUltraHdr = record.specs.isUltraHdr && isUnmodified
@@ -235,7 +238,9 @@ class PhotoRepository(private val context: Context) {
                         resolver.delete(uri, null, null)
                         return@withContext null
                     }
-                    val rendered = FilmLabEngine.render(src, recipe, record.specs, isPreview = false)
+                    val popped = AiProGradeEngine.applySubjectPop(src, recipe.subjectPop)
+                    val rendered = FilmLabEngine.render(popped, recipe, record.specs, isPreview = false)
+                    if (popped !== src && popped !== rendered) popped.recycle()
                     if (rendered != src) src.recycle()
 
                     // Preserve Ultra HDR 10-bit gainmap on edited exports when framing stays uncropped (API 34+)
@@ -317,7 +322,9 @@ class PhotoRepository(private val context: Context) {
     suspend fun createShareIntent(record: CapturedPhotoRecord, recipe: EditRecipe): Intent? =
         withContext(Dispatchers.IO) {
             val src = loadScaledBitmap(record.originalPath, maxEdge = 2048) ?: return@withContext null
-            val rendered = FilmLabEngine.render(src, recipe, record.specs, isPreview = false)
+            val popped = AiProGradeEngine.applySubjectPop(src, recipe.subjectPop)
+            val rendered = FilmLabEngine.render(popped, recipe, record.specs, isPreview = false)
+            if (popped !== src && popped !== rendered) popped.recycle()
             if (rendered != src) src.recycle()
 
             val outFile = File(exportsCacheDir, "share_${record.id}.jpg")
@@ -345,7 +352,9 @@ class PhotoRepository(private val context: Context) {
             val uris = ArrayList<Uri>(records.size)
             records.forEach { rec ->
                 val src = loadScaledBitmap(rec.originalPath, maxEdge = 2048) ?: return@forEach
-                val rendered = FilmLabEngine.render(src, rec.recipe, rec.specs, isPreview = false)
+                val popped = AiProGradeEngine.applySubjectPop(src, rec.recipe.subjectPop)
+                val rendered = FilmLabEngine.render(popped, rec.recipe, rec.specs, isPreview = false)
+                if (popped !== src && popped !== rendered) popped.recycle()
                 if (rendered != src) src.recycle()
                 val outFile = File(exportsCacheDir, "share_${rec.id}.jpg")
                 FileOutputStream(outFile).use { out ->
@@ -465,6 +474,7 @@ class PhotoRepository(private val context: Context) {
             put("lightLeak", r.lightLeak)
             put("vignette", r.vignette)
             put("dust", r.dust)
+            put("subjectPop", r.subjectPop)
             put("frameStyle", r.frameStyle.name)
             put("showDateStamp", r.showDateStamp)
             put("aspectCrop", r.aspectCrop?.name ?: "")
@@ -550,6 +560,7 @@ class PhotoRepository(private val context: Context) {
                 lightLeak = j.optDouble("lightLeak", 0.0).toFloat(),
                 vignette = j.optDouble("vignette", 0.0).toFloat(),
                 dust = j.optDouble("dust", 0.0).toFloat(),
+                subjectPop = j.optDouble("subjectPop", 0.0).toFloat(),
                 frameStyle = runCatching {
                     FrameStyle.valueOf(j.optString("frameStyle", FrameStyle.PLAIN.name))
                 }.getOrDefault(FrameStyle.PLAIN),
