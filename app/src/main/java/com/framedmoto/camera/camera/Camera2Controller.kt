@@ -63,6 +63,13 @@ class Camera2Controller(private val context: Context) {
     private var previewSurface: Surface? = null
     private var jpegReader: ImageReader? = null
     private var rawReader: ImageReader? = null
+    private var analysisReader: ImageReader? = null
+    private var analysisDisabledForSession: Boolean = false
+    @Volatile private var pendingAnalysisCallback: ((AnalysisFrame?) -> Unit)? = null
+    @Volatile private var pendingAnalysisRequestedAtMs: Long = 0L
+    private var analysisSensorOrient: Int = 90
+    private var analysisIsFront: Boolean = false
+    private val analysisLock = Any()
 
     private var activeLens: ResolvedLens? = null
     private var activeCharacteristics: CameraCharacteristics? = null
@@ -134,6 +141,78 @@ class Camera2Controller(private val context: Context) {
         val specs: ShotExifSpecs,
         val orientationDeg: Int
     )
+
+    /**
+     * Lightweight off-main-thread camera preview frame (YUV_420_888 -> NV21) used by
+     * OfflineFrameAi, SubjectTracker, and ProAnalyzer to avoid synchronous TextureView.getBitmap().
+     */
+    class AnalysisFrame(
+        val nv21: ByteArray,
+        val width: Int,
+        val height: Int,
+        val rotationDeg: Int,
+        val isFront: Boolean
+    ) {
+        fun toUprightBitmap(outW: Int, outH: Int): android.graphics.Bitmap {
+            val bmp = android.graphics.Bitmap.createBitmap(outW, outH, android.graphics.Bitmap.Config.ARGB_8888)
+            val pixels = IntArray(outW * outH)
+            val yPlaneSize = width * height
+            val wMax = (width - 1).coerceAtLeast(1)
+            val hMax = (height - 1).coerceAtLeast(1)
+            val outWDenom = (outW - 1).coerceAtLeast(1).toFloat()
+            val outHDenom = (outH - 1).coerceAtLeast(1).toFloat()
+
+            for (py in 0 until outH) {
+                val ny = py / outHDenom
+                val rowOff = py * outW
+                for (px in 0 until outW) {
+                    val nx = px / outWDenom
+                    val sxNorm: Float
+                    val syNorm: Float
+                    when (rotationDeg) {
+                        90 -> if (isFront) {
+                            sxNorm = 1f - ny
+                            syNorm = 1f - nx
+                        } else {
+                            sxNorm = ny
+                            syNorm = 1f - nx
+                        }
+                        270 -> if (isFront) {
+                            sxNorm = ny
+                            syNorm = nx
+                        } else {
+                            sxNorm = 1f - ny
+                            syNorm = nx
+                        }
+                        180 -> {
+                            sxNorm = 1f - nx
+                            syNorm = 1f - ny
+                        }
+                        else -> {
+                            sxNorm = nx
+                            syNorm = ny
+                        }
+                    }
+                    val sx = (sxNorm * wMax).toInt().coerceIn(0, wMax)
+                    val sy = (syNorm * hMax).toInt().coerceIn(0, hMax)
+                    val yVal = (nv21[sy * width + sx].toInt() and 0xFF)
+                    val uvIndex = yPlaneSize + (sy shr 1) * width + (sx and 1.inv())
+                    val vVal = (nv21[uvIndex].toInt() and 0xFF) - 128
+                    val uVal = (nv21[(uvIndex + 1).coerceAtMost(nv21.lastIndex)].toInt() and 0xFF) - 128
+
+                    var r = yVal + ((1436 * vVal) shr 10)
+                    var g = yVal - ((352 * uVal + 731 * vVal) shr 10)
+                    var b = yVal + ((1815 * uVal) shr 10)
+                    if (r < 0) r = 0 else if (r > 255) r = 255
+                    if (g < 0) g = 0 else if (g > 255) g = 255
+                    if (b < 0) b = 0 else if (b > 255) b = 255
+                    pixels[rowOff + px] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+                }
+            }
+            bmp.setPixels(pixels, 0, outW, 0, 0, outW, outH)
+            return bmp
+        }
+    }
 
     data class BurstCandidate(
         val tempFile: File,
@@ -664,6 +743,124 @@ class Camera2Controller(private val context: Context) {
                 activeHasRawStream = true
             }
         }
+
+        // Lightweight YUV_420_888 stream for off-main-thread AI frame, focus, tracking, & histogram
+        runCatching { analysisReader?.close() }
+        analysisReader = null
+        analysisSensorOrient = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+        analysisIsFront = lens.kind.isFront
+        if (!analysisDisabledForSession && chars != null) {
+            val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+            val analysisSize = chooseAnalysisSize(yuvSizes)
+            if (analysisSize != null) {
+                analysisReader = ImageReader.newInstance(
+                    analysisSize.width,
+                    analysisSize.height,
+                    ImageFormat.YUV_420_888,
+                    2
+                ).apply {
+                    setOnImageAvailableListener({ reader ->
+                        val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                        val cb = synchronized(analysisLock) {
+                            if (burstActive || nightActive) null
+                            else pendingAnalysisCallback?.also { pendingAnalysisCallback = null }
+                        }
+                        if (cb == null) {
+                            img.close()
+                            return@setOnImageAvailableListener
+                        }
+                        val frame = try {
+                            extractNv21Frame(img, analysisSensorOrient, analysisIsFront)
+                        } catch (t: Throwable) {
+                            null
+                        } finally {
+                            img.close()
+                        }
+                        cb(frame)
+                    }, bgHandler)
+                }
+            }
+        }
+    }
+
+    private fun chooseAnalysisSize(choices: List<Size>): Size? {
+        if (choices.isEmpty()) return null
+        val targetRatio = 4.0 / 3.0
+        val fourThree = choices.filter {
+            val r = it.width.toDouble() / it.height.toDouble()
+            abs(r - targetRatio) < 0.08 && it.width in 320..640
+        }
+        return fourThree.minByOrNull { abs(it.width - 480) }
+            ?: choices.filter { it.width in 320..640 }.minByOrNull { it.width * it.height }
+            ?: choices.minByOrNull { it.width * it.height }
+    }
+
+    private fun extractNv21Frame(img: Image, rotationDeg: Int, isFront: Boolean): AnalysisFrame {
+        val w = img.width
+        val h = img.height
+        val ySize = w * h
+        val uvSize = ySize / 2
+        val nv21 = ByteArray(ySize + uvSize)
+
+        val yPlane = img.planes[0]
+        val yBuf = yPlane.buffer
+        val yRowStride = yPlane.rowStride
+        val yPixStride = yPlane.pixelStride
+        if (yPixStride == 1 && yRowStride == w) {
+            yBuf.get(nv21, 0, ySize)
+        } else {
+            var dst = 0
+            for (row in 0 until h) {
+                yBuf.position(row * yRowStride)
+                if (yPixStride == 1) {
+                    yBuf.get(nv21, dst, w)
+                    dst += w
+                } else {
+                    for (col in 0 until w) {
+                        nv21[dst++] = yBuf.get(row * yRowStride + col * yPixStride)
+                    }
+                }
+            }
+        }
+
+        val uPlane = img.planes[1]
+        val vPlane = img.planes[2]
+        val uBuf = uPlane.buffer
+        val vBuf = vPlane.buffer
+        val uRowStride = uPlane.rowStride
+        val vRowStride = vPlane.rowStride
+        val uPixStride = uPlane.pixelStride
+        val vPixStride = vPlane.pixelStride
+        val halfH = h / 2
+        val halfW = w / 2
+        var uvDst = ySize
+        for (row in 0 until halfH) {
+            val uRowOff = row * uRowStride
+            val vRowOff = row * vRowStride
+            for (col in 0 until halfW) {
+                nv21[uvDst++] = vBuf.get(vRowOff + col * vPixStride)
+                nv21[uvDst++] = uBuf.get(uRowOff + col * uPixStride)
+            }
+        }
+        return AnalysisFrame(nv21 = nv21, width = w, height = h, rotationDeg = rotationDeg, isFront = isFront)
+    }
+
+    /**
+     * One-shot non-blocking request for the next live YUV_420_888 preview frame.
+     * Returns null if camera isn't streaming or analysis stream isn't active.
+     */
+    fun requestAnalysisFrame(callback: (AnalysisFrame?) -> Unit) {
+        if (analysisReader == null || captureSession == null || burstActive || nightActive) {
+            callback(null)
+            return
+        }
+        val prev = synchronized(analysisLock) {
+            val old = pendingAnalysisCallback
+            pendingAnalysisCallback = callback
+            pendingAnalysisRequestedAtMs = System.currentTimeMillis()
+            old
+        }
+        prev?.invoke(null)
     }
 
     @SuppressLint("MissingPermission")
@@ -783,6 +980,7 @@ class Camera2Controller(private val context: Context) {
         if (!pSurface.isValid) return
         val surfaces = mutableListOf(pSurface, jSurface)
         rawReader?.surface?.let { surfaces.add(it) }
+        analysisReader?.surface?.let { surfaces.add(it) }
 
         val callback = object : CameraCaptureSession.StateCallback() {
             override fun onConfigured(session: CameraCaptureSession) {
@@ -795,6 +993,7 @@ class Camera2Controller(private val context: Context) {
                     camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                 }.getOrNull() ?: return
                 builder.addTarget(pSurface)
+                analysisReader?.surface?.let { if (it.isValid) builder.addTarget(it) }
                 previewRequestBuilder = builder
                 applyRepeatingRequest()
             }
@@ -802,6 +1001,14 @@ class Camera2Controller(private val context: Context) {
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 if (gen != openGeneration) return
                 when {
+                    // Drop optional YUV analysis stream first so RAW / UHDR never fails
+                    analysisReader != null -> {
+                        Log.w(tag, "Session rejected with YUV analysis stream; retrying without it")
+                        analysisDisabledForSession = true
+                        runCatching { analysisReader?.close() }
+                        analysisReader = null
+                        createSession(camera, gen)
+                    }
                     // Retry without RAW surface if HAL rejects combined JPEG+RAW stream
                     rawReader != null -> {
                         rawReader?.close()
@@ -1984,6 +2191,13 @@ class Camera2Controller(private val context: Context) {
         jpegReader = null
         runCatching { rawReader?.close() }
         rawReader = null
+        synchronized(analysisLock) {
+            pendingAnalysisCallback?.invoke(null)
+            pendingAnalysisCallback = null
+        }
+        runCatching { analysisReader?.close() }
+        analysisReader = null
+        analysisDisabledForSession = false
         runCatching { previewSurface?.release() }
         previewSurface = null
         previewSurfaceTexture = null

@@ -15,6 +15,9 @@ import androidx.exifinterface.media.ExifInterface
 import com.framedmoto.camera.camera.Camera2Controller
 import com.framedmoto.camera.editor.FilmLabEngine
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -461,38 +464,41 @@ class PhotoRepository(private val context: Context) {
         val dir = File(capturesDir, id).apply { mkdirs() }
         val burstDir = File(dir, "burst").apply { mkdirs() }
 
-        val savedFrames = mutableListOf<BurstSavedFrame>()
-        burstResult.topCandidates.forEachIndexed { idx, cand ->
-            val target = File(burstDir, "frame_$idx.jpg")
-            val thumb = File(burstDir, "thumb_$idx.jpg")
-            // Fast O(1) rename on same cache/files volume; fallback to copy if needed
-            if (!cand.tempFile.renameTo(target)) {
-                cand.tempFile.copyTo(target, overwrite = true)
-                cand.tempFile.delete()
-            }
-            bakeExifRotationIfNeeded(target)
-            createThumbnail(target, thumb, maxEdge = 360)
-            savedFrames.add(
-                BurstSavedFrame(
-                    index = idx,
-                    filePath = target.absolutePath,
-                    thumbPath = thumb.absolutePath,
-                    score = cand.score,
-                    iso = cand.iso,
-                    shutterLabel = cand.shutterLabel
-                )
-            )
+        // Process all kept burst frames in parallel (rename + single-decode EXIF bake & thumb)
+        val savedFrames = coroutineScope {
+            burstResult.topCandidates.mapIndexed { idx, cand ->
+                async(Dispatchers.IO) {
+                    val target = File(burstDir, "frame_$idx.jpg")
+                    val thumb = File(burstDir, "thumb_$idx.jpg")
+                    if (!cand.tempFile.renameTo(target)) {
+                        cand.tempFile.copyTo(target, overwrite = true)
+                        cand.tempFile.delete()
+                    }
+                    bakeExifRotationAndThumbnail(target, thumb, maxThumbEdge = 360)
+                    BurstSavedFrame(
+                        index = idx,
+                        filePath = target.absolutePath,
+                        thumbPath = thumb.absolutePath,
+                        score = cand.score,
+                        iso = cand.iso,
+                        shutterLabel = cand.shutterLabel
+                    )
+                }
+            }.awaitAll()
         }
         // Remove empty temp burst folder
         burstResult.topCandidates.firstOrNull()?.tempFile?.parentFile?.deleteRecursively()
 
         // Winner (#0, highest score) becomes original.jpg (kept permanently untouched)
         val originalFile = File(dir, "original.jpg")
-        val bestFile = File(savedFrames.first().filePath)
-        bestFile.copyTo(originalFile, overwrite = true)
-
         val thumbFile = File(dir, "thumb.jpg")
-        createThumbnail(originalFile, thumbFile, maxEdge = 480)
+        val bestFile = File(savedFrames.first().filePath)
+        coroutineScope {
+            val copyJob = async(Dispatchers.IO) { bestFile.copyTo(originalFile, overwrite = true) }
+            val thumbJob = async(Dispatchers.IO) { createThumbnail(bestFile, thumbFile, maxEdge = 480) }
+            copyJob.await()
+            thumbJob.await()
+        }
 
         val record = CapturedPhotoRecord(
             id = id,
@@ -640,17 +646,50 @@ class PhotoRepository(private val context: Context) {
         }
     }
 
-    private fun bakeExifRotationIfNeeded(file: File) {
+    /**
+     * Bakes EXIF rotation into JPEG pixels (only when EXIF orientation != 0) AND generates the
+     * thumbnail from the same in-memory rotated bitmap to avoid decoding the full JPEG twice.
+     */
+    private fun bakeExifRotationAndThumbnail(file: File, thumbFile: File, maxThumbEdge: Int) {
         val rot = readExifRotation(file.absolutePath)
-        if (rot == 0) return
-        val decoded = BitmapFactory.decodeFile(file.absolutePath) ?: return
+        if (rot == 0) {
+            createThumbnail(file, thumbFile, maxEdge = maxThumbEdge)
+            return
+        }
+        val decoded = BitmapFactory.decodeFile(file.absolutePath)
+        if (decoded == null) {
+            createThumbnail(file, thumbFile, maxEdge = maxThumbEdge)
+            return
+        }
         val matrix = Matrix().apply { postRotate(rot.toFloat()) }
         val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
-        FileOutputStream(file).use { out ->
-            rotated.compress(Bitmap.CompressFormat.JPEG, 95, out)
+        if (rotated !== decoded) decoded.recycle()
+        try {
+            FileOutputStream(file).use { out ->
+                rotated.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            }
+            val maxSide = maxOf(rotated.width, rotated.height)
+            val thumbBmp = if (maxSide > maxThumbEdge) {
+                val scale = maxThumbEdge.toFloat() / maxSide
+                Bitmap.createScaledBitmap(
+                    rotated,
+                    (rotated.width * scale).toInt().coerceAtLeast(1),
+                    (rotated.height * scale).toInt().coerceAtLeast(1),
+                    true
+                )
+            } else {
+                rotated
+            }
+            try {
+                FileOutputStream(thumbFile).use { out ->
+                    thumbBmp.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                }
+            } finally {
+                if (thumbBmp !== rotated) thumbBmp.recycle()
+            }
+        } finally {
+            rotated.recycle()
         }
-        if (rotated != decoded) decoded.recycle()
-        rotated.recycle()
     }
 
     private fun writeBurstFramesJson(dir: File, frames: List<BurstSavedFrame>) {

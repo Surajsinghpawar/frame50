@@ -84,6 +84,50 @@ object OfflineFrameAi {
     )
 
     /**
+     * Zero-UI-stall live NV21 evaluation: feeds YUV/NV21 directly to ML Kit (no Bitmap conversion
+     * warnings or TextureView.getBitmap() readback) and builds a tiny upright bitmap off-thread.
+     */
+    suspend fun analyzeLiveFrame(
+        analysis: com.framedmoto.camera.camera.Camera2Controller.AnalysisFrame,
+        currentLens: LensKind,
+        currentZoomRatio: Float,
+        rollDeg: Float,
+        hasShakeRisk: Boolean = false,
+        iso: Int = 100,
+        runImageLabeler: Boolean = true
+    ): ScanResult? = withContext(Dispatchers.Default) {
+        val input = InputImage.fromByteArray(
+            analysis.nv21,
+            analysis.width,
+            analysis.height,
+            analysis.rotationDeg,
+            InputImage.IMAGE_FORMAT_NV21
+        )
+        val uprightW = if (analysis.rotationDeg == 90 || analysis.rotationDeg == 270) analysis.height else analysis.width
+        val uprightH = if (analysis.rotationDeg == 90 || analysis.rotationDeg == 270) analysis.width else analysis.height
+        val faces = runCatching { detectFacesFromInput(input, uprightW, uprightH, analysis.isFront) }.getOrDefault(emptyList())
+        val labels = if (runImageLabeler) {
+            runCatching { detectTopLabelsFromInput(input) }.getOrDefault(emptyList())
+        } else emptyList()
+
+        val smallBmp = analysis.toUprightBitmap(240, 320)
+        try {
+            scoreWithSignals(
+                frame = smallBmp,
+                faces = faces,
+                labels = labels,
+                currentLens = currentLens,
+                currentZoomRatio = currentZoomRatio,
+                rollDeg = rollDeg,
+                hasShakeRisk = hasShakeRisk,
+                iso = iso
+            )
+        } finally {
+            if (!smallBmp.isRecycled) smallBmp.recycle()
+        }
+    }
+
+    /**
      * Full offline AI frame + focus evaluation on a live viewfinder snapshot.
      * Returns null if frame is completely black/uninitialized.
      */
@@ -97,17 +141,39 @@ object OfflineFrameAi {
         runImageLabeler: Boolean = true
     ): ScanResult? = withContext(Dispatchers.Default) {
         val faces = runCatching { detectFaces(frame) }.getOrDefault(emptyList())
+        val labels = if (runImageLabeler) {
+            runCatching { detectTopLabels(frame) }.getOrDefault(emptyList())
+        } else emptyList()
+        scoreWithSignals(
+            frame = frame,
+            faces = faces,
+            labels = labels,
+            currentLens = currentLens,
+            currentZoomRatio = currentZoomRatio,
+            rollDeg = rollDeg,
+            hasShakeRisk = hasShakeRisk,
+            iso = iso
+        )
+    }
+
+    private fun scoreWithSignals(
+        frame: Bitmap,
+        faces: List<FaceHint>,
+        labels: List<Pair<String, Float>>,
+        currentLens: LensKind,
+        currentZoomRatio: Float,
+        rollDeg: Float,
+        hasShakeRisk: Boolean,
+        iso: Int
+    ): ScanResult? {
         val base = CompositionScanner.scanLiveWithFaces(
             frame = frame,
             currentLens = currentLens,
             currentZoomRatio = currentZoomRatio,
             faceBoxes = faces.map { it.box }
-        ) ?: return@withContext null
+        ) ?: return null
 
         val effLens = CompositionScanner.effectiveLensKind(currentLens, currentZoomRatio)
-        val labels = if (runImageLabeler) {
-            runCatching { detectTopLabels(frame) }.getOrDefault(emptyList())
-        } else emptyList()
 
         // Compute exact AI focal point (eyes of largest face OR sharpest salient cluster inside targetBox)
         val focusMetrics = analyzeFocusGrid(frame, base.targetBox)
@@ -154,7 +220,7 @@ object OfflineFrameAi {
             else -> base.confidence
         }
 
-        base.copy(
+        return base.copy(
             subjectLabel = finalSubject,
             instruction = finalTip,
             confidence = finalConf,
@@ -358,34 +424,52 @@ object OfflineFrameAi {
         )
     }
 
-    private suspend fun detectFaces(frame: Bitmap): List<FaceHint> =
-        suspendCancellableCoroutine { cont ->
-            val detector = faceDetector()
-            val input = InputImage.fromBitmap(frame, 0)
-            val fw = frame.width.coerceAtLeast(1).toFloat()
-            val fh = frame.height.coerceAtLeast(1).toFloat()
-            detector.process(input)
-                .addOnSuccessListener { faces ->
-                    val hints = faces.map { f ->
-                        val r = f.boundingBox
-                        val nb = NormalizedBox(r.left / fw, r.top / fh, r.right / fw, r.bottom / fh).clamped()
-                        FaceHint(
-                            box = nb,
-                            eyeCenterX = nb.centerX,
-                            eyeCenterY = (nb.top + nb.height * 0.38f).coerceIn(0.05f, 0.95f)
-                        )
-                    }
-                    if (cont.isActive) cont.resume(hints)
-                }
-                .addOnFailureListener {
-                    if (cont.isActive) cont.resume(emptyList())
-                }
-        }
+    private suspend fun detectFaces(frame: Bitmap): List<FaceHint> {
+        val input = InputImage.fromBitmap(frame, 0)
+        return detectFacesFromInput(input, frame.width, frame.height, mirrorX = false)
+    }
 
-    private suspend fun detectTopLabels(frame: Bitmap): List<Pair<String, Float>> =
+    private suspend fun detectFacesFromInput(
+        input: InputImage,
+        uprightW: Int,
+        uprightH: Int,
+        mirrorX: Boolean
+    ): List<FaceHint> = suspendCancellableCoroutine { cont ->
+        val detector = faceDetector()
+        val fw = uprightW.coerceAtLeast(1).toFloat()
+        val fh = uprightH.coerceAtLeast(1).toFloat()
+        detector.process(input)
+            .addOnSuccessListener { faces ->
+                val hints = faces.map { f ->
+                    val r = f.boundingBox
+                    val rawL = r.left / fw
+                    val rawR = r.right / fw
+                    val nb = if (mirrorX) {
+                        NormalizedBox(1f - rawR, r.top / fh, 1f - rawL, r.bottom / fh).clamped()
+                    } else {
+                        NormalizedBox(rawL, r.top / fh, rawR, r.bottom / fh).clamped()
+                    }
+                    FaceHint(
+                        box = nb,
+                        eyeCenterX = nb.centerX,
+                        eyeCenterY = (nb.top + nb.height * 0.38f).coerceIn(0.05f, 0.95f)
+                    )
+                }
+                if (cont.isActive) cont.resume(hints)
+            }
+            .addOnFailureListener {
+                if (cont.isActive) cont.resume(emptyList())
+            }
+    }
+
+    private suspend fun detectTopLabels(frame: Bitmap): List<Pair<String, Float>> {
+        val input = InputImage.fromBitmap(frame, 0)
+        return detectTopLabelsFromInput(input)
+    }
+
+    private suspend fun detectTopLabelsFromInput(input: InputImage): List<Pair<String, Float>> =
         suspendCancellableCoroutine { cont ->
             val labeler = imageLabeler()
-            val input = InputImage.fromBitmap(frame, 0)
             labeler.process(input)
                 .addOnSuccessListener { labels ->
                     val sorted = labels.sortedByDescending { it.confidence }.take(5).map { it.text to it.confidence }
