@@ -17,8 +17,8 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 32
-        versionName = "2.17.0-smart-noise-zoom"
+        versionCode = 33
+        versionName = "2.18.0-universal-frame"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -89,6 +89,7 @@ dependencies {
     implementation("androidx.exifinterface:exifinterface:1.3.7")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.google.mlkit:face-detection:16.1.7")
+    implementation("com.google.mlkit:object-detection:17.0.2")
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
     implementation("com.google.mlkit:image-labeling:17.0.9")
     implementation("org.opencv:opencv:4.13.0")

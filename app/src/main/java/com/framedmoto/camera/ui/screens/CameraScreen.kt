@@ -80,6 +80,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -118,13 +119,18 @@ import com.framedmoto.camera.ui.theme.FrameColors
 import com.framedmoto.camera.vision.CompositionScanner
 import com.framedmoto.camera.vision.PoseGuide
 import com.framedmoto.camera.vision.PoseLibrary
+import com.framedmoto.camera.vision.UniversalObjectDetector
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import kotlin.math.abs
+import kotlin.math.atan2
+import kotlin.math.cos
+import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.sin
 
 @Composable
 fun CameraScreen(
@@ -833,11 +839,55 @@ private fun ViewfinderOverlayCanvas(
             val t = if (isLocked) rawT else rawT.coerceIn(cropT + 4f, cropB - 44f)
             val r = if (isLocked) rawR else rawR.coerceIn(l + 40f, cropR - 4f)
             val b = if (isLocked) rawB else rawB.coerceIn(t + 40f, cropB - 4f)
-            val corner = min(r - l, b - t) * (if (isLocked) 0.18f else 0.14f)
+            val corner = min(r - l, b - t) * (if (isLocked) 0.18f else 0.15f)
             val c = when {
                 isLocked && isAligned -> FrameColors.Mint
                 isLocked -> readinessColor
-                else -> readinessColor.copy(alpha = 0.85f)
+                else -> readinessColor.copy(alpha = 0.88f)
+            }
+
+            // Dashed "How to Frame" ghost target / zoom-crop preview box when repositioning or zooming helps
+            val ideal = activeScan?.idealBox
+            val showIdealGuide = !isLocked && ideal != null &&
+                !state.drawFrameMode &&
+                UniversalObjectDetector.iou(box, ideal) < 0.78f
+            if (showIdealGuide) {
+                val il = (ideal.left * fullW).coerceIn(cropL + 4f, cropR - 44f)
+                val itTop = (ideal.top * fullH).coerceIn(cropT + 4f, cropB - 44f)
+                val ir = (ideal.right * fullW).coerceIn(il + 40f, cropR - 4f)
+                val ib = (ideal.bottom * fullH).coerceIn(itTop + 40f, cropB - 4f)
+                val dashColor = FrameColors.Mint.copy(alpha = 0.74f)
+                drawRect(
+                    color = dashColor,
+                    topLeft = Offset(il, itTop),
+                    size = Size(ir - il, ib - itTop),
+                    style = Stroke(
+                        width = 2.6f,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 9f))
+                    )
+                )
+                // Directional arrow from detected object center -> ideal target center
+                val fromX = (l + r) * 0.5f
+                val fromY = (t + b) * 0.5f
+                val toX = (il + ir) * 0.5f
+                val toY = (itTop + ib) * 0.5f
+                val dist = hypot(toX - fromX, toY - fromY)
+                if (dist > 28f) {
+                    val angle = atan2(toY - fromY, toX - fromX)
+                    val endX = toX - cos(angle) * 10f
+                    val endY = toY - sin(angle) * 10f
+                    drawLine(dashColor, Offset(fromX, fromY), Offset(endX, endY), 3f, StrokeCap.Round)
+                    val headLen = 14f
+                    val wing1 = angle + Math.toRadians(150.0).toFloat()
+                    val wing2 = angle - Math.toRadians(150.0).toFloat()
+                    val arrowPath = Path().apply {
+                        moveTo(endX, endY)
+                        lineTo(endX + cos(wing1) * headLen, endY + sin(wing1) * headLen)
+                        moveTo(endX, endY)
+                        lineTo(endX + cos(wing2) * headLen, endY + sin(wing2) * headLen)
+                    }
+                    drawPath(arrowPath, dashColor, style = Stroke(width = 3f, cap = StrokeCap.Round))
+                }
             }
 
             drawRect(c.copy(alpha = if (isLocked) 0.08f else 0.04f), Offset(l, t), Size(r - l, b - t))
@@ -856,8 +906,8 @@ private fun ViewfinderOverlayCanvas(
         if (activeScan != null && !state.drawFrameMode && focusIndicator == null) {
             val showFocus = state.scanResult != null || state.settings.autoOfflineSceneSuggestEnabled
             if (showFocus) {
-                val fx = activeScan.focusX * fullW
-                val fy = activeScan.focusY * fullH
+                val fx = (activeScan.focusX * fullW).coerceIn(cropL + 16f, cropR - 16f)
+                val fy = (activeScan.focusY * fullH).coerceIn(cropT + 16f, cropB - 16f)
                 val focused = activeScan.isSubjectInFocus
                 val fc = if (state.scanResult != null && isAligned) FrameColors.Mint else readinessColor
                 val ringR = if (focused) 14f else 22f
@@ -871,48 +921,53 @@ private fun ViewfinderOverlayCanvas(
                 drawLine(fc, Offset(fx, fy + ringR - 2f), Offset(fx, fy + ringR + tickLen), fStroke, StrokeCap.Round)
 
                 // Visual directional guidance arrow from viewfinder center -> subject box center
-                // Clamped cleanly inside the visible aspect crop rect so it stays readable in 1:1 / 4:5
-                val targetCx = ((box?.centerX ?: activeScan.focusX) * fullW).coerceIn(cropL + 16f, cropR - 16f)
-                val targetCy = ((box?.centerY ?: activeScan.focusY) * fullH).coerceIn(cropT + 16f, cropB - 16f)
-                val dx = targetCx - cx
-                val dy = targetCy - cy
-                val dist = kotlin.math.hypot(dx, dy)
-                val minOffset = min(cropW, cropH) * 0.09f
-                if (dist > minOffset && !isAligned) {
-                    val ux = dx / dist
-                    val uy = dy / dist
-                    val startX = cx + ux * 18f
-                    val startY = cy + uy * 18f
-                    val endX = targetCx - ux * 20f
-                    val endY = targetCy - uy * 20f
-                    val arrowLen = kotlin.math.hypot(endX - startX, endY - startY)
-                    if (arrowLen > 14f) {
-                        val guideColor = fc.copy(alpha = 0.88f)
-                        drawLine(
-                            color = guideColor,
-                            start = Offset(startX, startY),
-                            end = Offset(endX, endY),
-                            strokeWidth = 3.2f,
-                            cap = StrokeCap.Round,
-                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f))
-                        )
-                        // Arrowhead pointing toward where to pan/tilt
-                        val head = 13f
-                        val wing = 7f
-                        drawLine(
-                            guideColor,
-                            Offset(endX, endY),
-                            Offset(endX - ux * head + uy * wing, endY - uy * head - ux * wing),
-                            3.2f,
-                            StrokeCap.Round
-                        )
-                        drawLine(
-                            guideColor,
-                            Offset(endX, endY),
-                            Offset(endX - ux * head - uy * wing, endY - uy * head + ux * wing),
-                            3.2f,
-                            StrokeCap.Round
-                        )
+                // Only when locked scan is running OR when no ideal ghost box arrow is already shown
+                val hasIdealArrow = state.scanResult == null &&
+                    activeScan.idealBox != null &&
+                    box != null &&
+                    UniversalObjectDetector.iou(box, activeScan.idealBox) < 0.78f
+                if (!hasIdealArrow) {
+                    val targetCx = ((box?.centerX ?: activeScan.focusX) * fullW).coerceIn(cropL + 16f, cropR - 16f)
+                    val targetCy = ((box?.centerY ?: activeScan.focusY) * fullH).coerceIn(cropT + 16f, cropB - 16f)
+                    val dx = targetCx - cx
+                    val dy = targetCy - cy
+                    val dist = hypot(dx, dy)
+                    val minOffset = min(cropW, cropH) * 0.09f
+                    if (dist > minOffset && !isAligned) {
+                        val ux = dx / dist
+                        val uy = dy / dist
+                        val startX = cx + ux * 18f
+                        val startY = cy + uy * 18f
+                        val endX = targetCx - ux * 20f
+                        val endY = targetCy - uy * 20f
+                        val arrowLen = hypot(endX - startX, endY - startY)
+                        if (arrowLen > 14f) {
+                            val guideColor = fc.copy(alpha = 0.88f)
+                            drawLine(
+                                color = guideColor,
+                                start = Offset(startX, startY),
+                                end = Offset(endX, endY),
+                                strokeWidth = 3.2f,
+                                cap = StrokeCap.Round,
+                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f))
+                            )
+                            val head = 13f
+                            val wing = 7f
+                            drawLine(
+                                guideColor,
+                                Offset(endX, endY),
+                                Offset(endX - ux * head + uy * wing, endY - uy * head - ux * wing),
+                                3.2f,
+                                StrokeCap.Round
+                            )
+                            drawLine(
+                                guideColor,
+                                Offset(endX, endY),
+                                Offset(endX - ux * head - uy * wing, endY - uy * head + ux * wing),
+                                3.2f,
+                                StrokeCap.Round
+                            )
+                        }
                     }
                 }
             }
@@ -1207,28 +1262,20 @@ private fun resolveLensSwitchHint(
     isPortraitMode: Boolean
 ): LensSwitchHint {
     val isPortraitRear = isPortraitMode && !effCurLens.isFront
-    val needsZoomInTele = !effCurLens.isFront &&
-        scan.recommendedLens == LensKind.TELEPHOTO &&
-        scan.recommendedZoomRatio >= 4.8f &&
-        currentZoomRatio < 4.5f
-    val needsSwitch = when {
-        isPortraitRear -> abs(currentZoomRatio - scan.recommendedZoomRatio) >= 0.45f
-        needsZoomInTele -> true
-        else -> effCurLens != scan.recommendedLens
-    }
-    val targetZoomLabel = "${if (scan.recommendedZoomRatio >= 4.8f) "6×" else scan.recommendedLens.zoomLabel}"
-    val shortLabel = if (isPortraitRear) {
-        "→ ${Edge50UltraProfile.equivalentFocalMm(scan.recommendedZoomRatio, false)}mm"
-    } else {
-        "→ $targetZoomLabel"
-    }
-    val longLabel = if (isPortraitRear) {
-        "SWITCH → ${Edge50UltraProfile.equivalentFocalMm(scan.recommendedZoomRatio, false)}mm"
-    } else if (needsZoomInTele) {
-        "ZOOM → 6× (${Edge50UltraProfile.equivalentFocalMm(scan.recommendedZoomRatio, false)}mm)"
-    } else {
-        "SWITCH → ${scan.recommendedLens.zoomLabel} (${scan.recommendedLens.shortSpec})"
-    }
+    val captureMode = if (isPortraitMode) CaptureMode.PORTRAIT else CaptureMode.PHOTO
+    val needsSwitch = UniversalObjectDetector.needsLensOrZoomSwitch(
+        currentLens = effCurLens,
+        currentZoomRatio = currentZoomRatio,
+        recommendedLens = scan.recommendedLens,
+        recommendedZoomRatio = scan.recommendedZoomRatio
+    )
+    val hintLabel = scan.zoomHintLabel ?: UniversalObjectDetector.formatZoomHint(
+        scan.recommendedZoomRatio, captureMode, scan.recommendedLens.isFront
+    )
+    val isZoomOut = scan.recommendedZoomRatio < currentZoomRatio * 0.88f
+    val verb = if (isZoomOut) "ZOOM OUT" else if (scan.recommendedZoomRatio > currentZoomRatio * 1.12f) "ZOOM" else "SWITCH"
+    val shortLabel = "→ $hintLabel"
+    val longLabel = "$verb → $hintLabel"
     return LensSwitchHint(needsSwitch = needsSwitch, shortLabel = shortLabel, longLabel = longLabel)
 }
 
@@ -1271,7 +1318,8 @@ private fun BoxScope.ScanCoachOverlay(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        state.trackingState?.nudgeText ?: "${scan.subjectLabel.uppercase()} · ${scan.compositionRule}",
+                        state.trackingState?.nudgeText
+                            ?: "${scan.subjectLabel.uppercase()} · ${scan.framingAction ?: scan.compositionRule}",
                         color = scanColor,
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
@@ -1399,7 +1447,7 @@ private fun BoxScope.AutoSuggestOverlay(
                                 .padding(horizontal = 5.dp, vertical = 1.dp)
                         )
                         Text(
-                            "${sug.subjectLabel.uppercase()} · ${sug.compositionRule}",
+                            "${sug.subjectLabel.uppercase()} · ${sug.framingAction ?: sug.compositionRule}",
                             color = sugColor,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -1438,6 +1486,7 @@ private fun BoxScope.AutoSuggestOverlay(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(FrameColors.Amber)
+                                .clickable(onClick = onApplyAutoSuggestion)
                                 .padding(horizontal = 8.dp, vertical = 5.dp)
                         )
                     }

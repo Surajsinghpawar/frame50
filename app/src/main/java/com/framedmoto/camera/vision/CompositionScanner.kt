@@ -3,6 +3,7 @@ package com.framedmoto.camera.vision
 import android.graphics.Bitmap
 import android.util.Base64
 import com.framedmoto.camera.data.AspectRatioMode
+import com.framedmoto.camera.data.CaptureMode
 import com.framedmoto.camera.data.LensKind
 import com.framedmoto.camera.data.NormalizedBox
 import com.framedmoto.camera.data.ScanResult
@@ -21,8 +22,10 @@ import kotlin.math.sqrt
 
 /**
  * Hybrid composition scanner:
- * 1) Advanced offline multi-cue frame detector (ML Kit face/eye-line + Sobel saliency +
- *    leading-lines/symmetry/horizon analysis + scene classification + ctwo lens physics).
+ * 1) Universal multi-cue foreground object detector + ML Kit face/object boxes +
+ *    distant-building 3x/6x zoom + smart framing/zoom guidance calibrated for
+ *    Motorola Edge 50 Ultra (0.5x 12mm UW, 1x 23mm OV50H, 3x 72mm Periscope,
+ *    Portrait 24/35/50/72/85/100mm, Front 21mm).
  * 2) Optional cloud Gemini Vision call (BYO API key in Settings) with automatic offline fallback.
  */
 object CompositionScanner {
@@ -41,7 +44,10 @@ object CompositionScanner {
         currentLens: LensKind,
         useCloudAi: Boolean,
         geminiApiKey: String,
-        currentZoomRatio: Float = 1.0f
+        currentZoomRatio: Float = 1.0f,
+        captureMode: CaptureMode = CaptureMode.PHOTO,
+        minZoom: Float = 0.5f,
+        maxZoom: Float = 10.0f
     ): ScanResult = withContext(Dispatchers.Default) {
         if (useCloudAi && geminiApiKey.isNotBlank()) {
             val cloud = runCatching {
@@ -49,26 +55,35 @@ object CompositionScanner {
             }.getOrNull()
             if (cloud != null) return@withContext cloud
         }
-        scanLiveAdvanced(frame, currentLens, currentZoomRatio) ?: scanOnDevice(frame, currentLens, currentZoomRatio)
+        scanLiveAdvanced(frame, currentLens, currentZoomRatio, captureMode, minZoom, maxZoom)
+            ?: scanOnDevice(frame, currentLens, currentZoomRatio, captureMode, minZoom, maxZoom)
     }
 
     /**
-     * Full advanced offline frame scan used both live (throttled) and on AI SCAN button press.
-     * Combines fast ML Kit face detection (headroom + eye-line framing) with saliency,
-     * leading lines, symmetry, and Motorola Edge 50 Ultra physical lens rules.
+     * Full advanced offline frame scan used both live and on AI SCAN button press.
+     * Uses shared singleton ML Kit face detection + UniversalObjectDetector.
      * Returns null when frame is uninitialized (all black).
      */
     suspend fun scanLiveAdvanced(
         frame: Bitmap,
         currentLens: LensKind,
-        currentZoomRatio: Float = 1.0f
+        currentZoomRatio: Float = 1.0f,
+        captureMode: CaptureMode = CaptureMode.PHOTO,
+        minZoom: Float = 0.5f,
+        maxZoom: Float = 10.0f
     ): ScanResult? = withContext(Dispatchers.Default) {
         val faceBoxes = OfflineFrameAi.detectFaceBoxesShared(frame)
         scanOnDeviceInternal(
             frame = frame,
             currentLens = currentLens,
             currentZoomRatio = currentZoomRatio,
-            faceBoxes = faceBoxes
+            faceBoxes = faceBoxes,
+            detectedObject = null,
+            captureMode = captureMode,
+            isPortraitMode = captureMode == CaptureMode.PORTRAIT,
+            aiLabels = emptyList(),
+            minZoom = minZoom,
+            maxZoom = maxZoom
         )
     }
 
@@ -78,37 +93,59 @@ object CompositionScanner {
         currentZoomRatio: Float,
         faceBoxes: List<NormalizedBox>,
         isPortraitMode: Boolean = false,
-        aiLabels: List<String> = emptyList()
+        aiLabels: List<String> = emptyList(),
+        detectedObject: UniversalObjectDetector.CandidateObject? = null,
+        captureMode: CaptureMode = if (isPortraitMode) CaptureMode.PORTRAIT else CaptureMode.PHOTO,
+        minZoom: Float = 0.5f,
+        maxZoom: Float = 10.0f
     ): ScanResult? = scanOnDeviceInternal(
         frame = frame,
         currentLens = currentLens,
         currentZoomRatio = currentZoomRatio,
         faceBoxes = faceBoxes,
+        detectedObject = detectedObject,
+        captureMode = captureMode,
         isPortraitMode = isPortraitMode,
-        aiLabels = aiLabels
+        aiLabels = aiLabels,
+        minZoom = minZoom,
+        maxZoom = maxZoom
     )
 
     /**
-     * Synchronous fast on-device CV scan (saliency + leading lines + symmetry + scene physics).
+     * Synchronous fast on-device CV scan (universal object segmentation + scene physics + zoom advice).
      */
     fun scanOnDevice(
         frame: Bitmap,
         currentLens: LensKind,
-        currentZoomRatio: Float = 1.0f
+        currentZoomRatio: Float = 1.0f,
+        captureMode: CaptureMode = CaptureMode.PHOTO,
+        minZoom: Float = 0.5f,
+        maxZoom: Float = 10.0f
     ): ScanResult {
-        return scanOnDeviceInternal(frame, currentLens, currentZoomRatio, emptyList())
-            ?: ScanResult(
-                targetBox = NormalizedBox(0.18f, 0.20f, 0.82f, 0.78f),
-                recommendedLens = effectiveLensKind(currentLens, currentZoomRatio),
-                recommendedZoomRatio = currentZoomRatio,
-                recommendedEv = 0f,
-                recommendedAspect = AspectRatioMode.R4_5,
-                instruction = "Point camera at a subject to frame",
-                subjectLabel = "Scanning…",
-                confidence = 0.40f,
-                source = ScanSource.ON_DEVICE,
-                compositionRule = "Rule of Thirds"
-            )
+        return scanOnDeviceInternal(
+            frame = frame,
+            currentLens = currentLens,
+            currentZoomRatio = currentZoomRatio,
+            faceBoxes = emptyList(),
+            detectedObject = null,
+            captureMode = captureMode,
+            isPortraitMode = captureMode == CaptureMode.PORTRAIT,
+            aiLabels = emptyList(),
+            minZoom = minZoom,
+            maxZoom = maxZoom
+        ) ?: ScanResult(
+            targetBox = NormalizedBox(0.24f, 0.24f, 0.76f, 0.76f),
+            recommendedLens = effectiveLensKind(currentLens, currentZoomRatio),
+            recommendedZoomRatio = currentZoomRatio,
+            recommendedEv = 0f,
+            recommendedAspect = AspectRatioMode.R4_5,
+            instruction = "Point camera at a subject to frame",
+            subjectLabel = "Scanning…",
+            confidence = 0.40f,
+            source = ScanSource.ON_DEVICE,
+            compositionRule = "Centered Hero",
+            framingAction = "SCANNING"
+        )
     }
 
     private val BUILDING_KEYWORDS = setOf(
@@ -152,19 +189,27 @@ object CompositionScanner {
         currentLens: LensKind,
         currentZoomRatio: Float,
         faceBoxes: List<NormalizedBox>,
-        isPortraitMode: Boolean = false,
-        aiLabels: List<String> = emptyList()
+        detectedObject: UniversalObjectDetector.CandidateObject?,
+        captureMode: CaptureMode,
+        isPortraitMode: Boolean,
+        aiLabels: List<String>,
+        minZoom: Float,
+        maxZoom: Float
     ): ScanResult? {
         val effLens = effectiveLensKind(currentLens, currentZoomRatio)
+
+        // 1) Fast scene metrics (color, exposure, horizon/leading lines, symmetry)
         val gw = 48
-        val gh = 64
+        val gh = (48f * frame.height.coerceAtLeast(1) / frame.width.coerceAtLeast(1)).toInt().coerceIn(32, 72)
         val small = Bitmap.createScaledBitmap(frame, gw, gh, true)
         val pixels = IntArray(gw * gh)
-        small.getPixels(pixels, 0, gw, 0, 0, gw, gh)
-        if (small != frame) small.recycle()
+        try {
+            small.getPixels(pixels, 0, gw, 0, 0, gw, gh)
+        } finally {
+            if (small !== frame && !small.isRecycled) small.recycle()
+        }
 
         val luma = FloatArray(gw * gh)
-        val sat = FloatArray(gw * gh)
         var totalLuma = 0f
         var totalSat = 0f
         var topThirdLuma = 0f
@@ -213,19 +258,16 @@ object CompositionScanner {
                     centerWarmth += (r - b)
                     centerCount++
                 }
-
                 val maxC = max(r, max(g, b))
                 val minC = min(r, min(g, b))
                 val s = if (maxC > 0f) (maxC - minC) / maxC else 0f
                 totalSat += s
-                sat[idx] = s * (0.35f + 0.65f * maxC)
             }
         }
 
         val totalPx = (gw * gh).toFloat()
         val meanLuma = totalLuma / totalPx
-        // Guard against uninitialized black TextureView frames on cold start
-        if (meanLuma < 0.012f && faceBoxes.isEmpty()) return null
+        if (meanLuma < 0.012f && faceBoxes.isEmpty() && detectedObject == null) return null
 
         val meanSat = totalSat / totalPx
         val meanTop = topThirdLuma / topCount.coerceAtLeast(1)
@@ -235,14 +277,10 @@ object CompositionScanner {
         val meanBottom = bottomThirdLuma / botCount.coerceAtLeast(1)
         val brightRatio = brightPixels / totalPx
 
-        // Sobel gradient magnitude + orientation energy (vertical / horizontal / diagonal leading lines)
-        val saliency = FloatArray(gw * gh)
-        var totalEnergy = 0f
         var horizEnergy = 0f
         var vertEnergy = 0f
         var diagEnergy = 0f
         var strongEdges = 0
-
         for (y in 1 until gh - 1) {
             for (x in 1 until gw - 1) {
                 val gx = -luma[(y - 1) * gw + (x - 1)] + luma[(y - 1) * gw + (x + 1)] -
@@ -252,8 +290,7 @@ object CompositionScanner {
                     luma[(y + 1) * gw + (x - 1)] + 2f * luma[(y + 1) * gw + x] + luma[(y + 1) * gw + (x + 1)]
                 val agx = abs(gx)
                 val agy = abs(gy)
-                val mag = sqrt(gx * gx + gy * gy)
-                val edge = mag.coerceAtMost(2.5f) / 2.5f
+                val edge = sqrt(gx * gx + gy * gy).coerceAtMost(2.5f) / 2.5f
                 if (edge > 0.24f) strongEdges++
                 if (agx + agy > 0.22f) {
                     val ratio = min(agx, agy) / max(agx, agy).coerceAtLeast(0.001f)
@@ -263,47 +300,30 @@ object CompositionScanner {
                         else -> vertEnergy += edge
                     }
                 }
-                val contrast = abs(luma[y * gw + x] - meanLuma)
-                val centerBias = 1f - 0.22f * (abs(x / gw.toFloat() - 0.5f) + abs(y / gh.toFloat() - 0.5f))
-                val valS = (edge * 0.60f + sat[y * gw + x] * 0.25f + contrast * 0.15f) * centerBias
-                saliency[y * gw + x] = valS
-                totalEnergy += valS
             }
         }
-        val edgeDensity = strongEdges / ((gw - 2) * (gh - 2)).toFloat()
+        val edgeDensity = strongEdges / ((gw - 2) * (gh - 2)).toFloat().coerceAtLeast(1f)
         val orientTotal = (horizEnergy + vertEnergy + diagEnergy).coerceAtLeast(0.01f)
         val diagFrac = diagEnergy / orientTotal
         val horizFrac = horizEnergy / orientTotal
 
-        // Left-right mirror symmetry score
         var symDiff = 0f
         for (y in 0 until gh step 2) {
             for (x in 0 until gw / 2) {
                 symDiff += abs(luma[y * gw + x] - luma[y * gw + (gw - 1 - x)])
             }
         }
-        val symScore = (1f - (symDiff / ((gh / 2) * (gw / 2)).toFloat()) * 2.4f).coerceIn(0f, 1f)
+        val symScore = (1f - (symDiff / ((gh / 2) * (gw / 2)).toFloat().coerceAtLeast(1f)) * 2.4f).coerceIn(0f, 1f)
 
-        // Integral image for fast candidate crop scoring
-        val integral = FloatArray((gw + 1) * (gh + 1))
-        for (y in 1..gh) {
-            var rowSum = 0f
-            for (x in 1..gw) {
-                rowSum += saliency[(y - 1) * gw + (x - 1)]
-                integral[y * (gw + 1) + x] = integral[(y - 1) * (gw + 1) + x] + rowSum
-            }
-        }
-        fun boxSum(x0: Int, y0: Int, x1: Int, y1: Int): Float =
-            integral[y1 * (gw + 1) + x1] - integral[y0 * (gw + 1) + x1] -
-                integral[y1 * (gw + 1) + x0] + integral[y0 * (gw + 1) + x0]
-
-        var bestScore = -1f
-        var bestBox = NormalizedBox(0.18f, 0.20f, 0.82f, 0.78f)
-        var bestScale = 0.56f
-        var bestRule = "Rule of Thirds"
+        // 2) Universal Hero Object Bounding Box (Face -> ML Kit Object -> Multi-Cue Lab Foreground)
+        var detectedByModel = false
+        val subjectBox: NormalizedBox
+        val focusPeakX: Float
+        val focusPeakY: Float
+        val detectionConf: Float
 
         if (faceBoxes.isNotEmpty()) {
-            // Advanced face-aware portrait/group framing (tighter padding on close-ups so box stays clean)
+            detectedByModel = true
             val minL = faceBoxes.minOf { it.left }
             val minT = faceBoxes.minOf { it.top }
             val maxR = faceBoxes.maxOf { it.right }
@@ -311,84 +331,48 @@ object CompositionScanner {
             val fw = maxR - minL
             val fh = maxB - minT
             val isCloseUp = faceBoxes.size == 1 && (fh >= 0.34f || fw >= 0.36f)
-            val padX = if (isCloseUp) (fw * 0.22f).coerceIn(0.05f, 0.12f) else (fw * 0.45f).coerceIn(0.08f, 0.20f)
-            val padTop = if (isCloseUp) (fh * 0.28f).coerceIn(0.05f, 0.12f) else (fh * 0.55f).coerceIn(0.07f, 0.16f)
-            val padBot = if (isCloseUp) (fh * 0.52f).coerceIn(0.10f, 0.22f) else (fh * 1.45f).coerceIn(0.18f, 0.42f)
-            bestBox = NormalizedBox(minL - padX, minT - padTop, maxR + padX, maxB + padBot).clamped()
-            bestScale = max(bestBox.width, bestBox.height)
-            bestScore = 0.90f
-            bestRule = when {
-                faceBoxes.size >= 2 -> "Group Balance"
-                isCloseUp -> "Close-Up Portrait"
-                else -> "Eye-Line Thirds"
-            }
+            val padX = if (isCloseUp) (fw * 0.22f).coerceIn(0.05f, 0.12f) else (fw * 0.42f).coerceIn(0.06f, 0.18f)
+            val padTop = if (isCloseUp) (fh * 0.28f).coerceIn(0.05f, 0.12f) else (fh * 0.50f).coerceIn(0.06f, 0.15f)
+            val padBot = if (isCloseUp) (fh * 0.52f).coerceIn(0.10f, 0.22f) else (fh * 1.15f).coerceIn(0.14f, 0.34f)
+            subjectBox = NormalizedBox(minL - padX, minT - padTop, maxR + padX, maxB + padBot).clamped()
+            val primary = faceBoxes.maxByOrNull { it.width * it.height }
+            focusPeakX = primary?.centerX ?: subjectBox.centerX
+            focusPeakY = primary?.let { it.top + it.height * 0.38f } ?: subjectBox.centerY
+            detectionConf = 0.92f
+        } else if (detectedObject != null) {
+            detectedByModel = true
+            subjectBox = detectedObject.box.clamped()
+            focusPeakX = subjectBox.centerX
+            focusPeakY = subjectBox.centerY
+            detectionConf = detectedObject.confidence.coerceIn(0.60f, 0.95f)
         } else {
-            val scales = floatArrayOf(0.40f, 0.56f, 0.74f)
-            val aspectRatios = floatArrayOf(0.8f, 0.75f)
-            val gridAspectFactor = (gw.toFloat() / gh.toFloat()) *
-                (frame.height.toFloat() / frame.width.toFloat().coerceAtLeast(1f))
-            val invGw = 1f / gw
-            val invGh = 1f / gh
-            val invTotalEnergy = if (totalEnergy > 0.001f) 1f / totalEnergy else 0f
+            val detW = 96
+            val detH = (96f * frame.height.coerceAtLeast(1) / frame.width.coerceAtLeast(1)).toInt().coerceIn(54, 144)
+            val detBmp = Bitmap.createScaledBitmap(frame, detW, detH, true)
+            val detPx = IntArray(detW * detH)
+            try {
+                detBmp.getPixels(detPx, 0, detW, 0, 0, detW, detH)
+            } finally {
+                if (detBmp !== frame && !detBmp.isRecycled) detBmp.recycle()
+            }
 
-            for (scale in scales) {
-                val bw = (gw * scale).toInt().coerceIn(14, gw - 4)
-                val halfBw = bw * 0.5f
-                val maxX0 = gw - bw - 2
-                for (ar in aspectRatios) {
-                    val bh = (bw / ar * gridAspectFactor).toInt().coerceIn(16, gh - 4)
-                    if (bh >= gh - 2) continue
-                    val invArea = 1f / (bw * bh).toFloat()
-                    val halfBh = bh * 0.5f
-                    val maxY0 = gh - bh - 2
-                    for (y0 in 2..maxY0 step 3) {
-                        val cy = (y0 + halfBh) * invGh
-                        val minThirdY = min(abs(cy - 0.333f), abs(cy - 0.667f))
-                        val minGoldY = min(abs(cy - 0.382f), abs(cy - 0.618f))
-                        val absCenterY = abs(cy - 0.5f)
-                        for (x0 in 2..maxX0 step 3) {
-                            val energy = boxSum(x0, y0, x0 + bw, y0 + bh)
-                            val density = energy * invArea
-                            val coverage = if (invTotalEnergy > 0f) energy * invTotalEnergy else 0.5f
-                            val cx = (x0 + halfBw) * invGw
-                            val distThird = min(abs(cx - 0.333f), abs(cx - 0.667f)) + minThirdY
-                            val distGold = min(abs(cx - 0.382f), abs(cx - 0.618f)) + minGoldY
-                            val absCenterX = abs(cx - 0.5f)
-                            val distCenter = absCenterX + absCenterY
-                            val thirdBonus = (1f - distThird * 1.4f).coerceIn(0f, 1f)
-                            val goldBonus = (1f - distGold * 1.5f).coerceIn(0f, 1f)
-                            val centerBonus = (1f - distCenter * 1.15f).coerceIn(0f, 1f)
-                            val symBonus = if (symScore > 0.72f && absCenterX < 0.09f) 0.16f else 0f
-
-                            val score = density * 0.46f + coverage * 0.28f +
-                                max(max(thirdBonus, goldBonus), centerBonus * 0.88f) * 0.26f + symBonus
-                            if (score > bestScore) {
-                                bestScore = score
-                                bestScale = scale
-                                bestBox = NormalizedBox(
-                                    left = x0 * invGw,
-                                    top = y0 * invGh,
-                                    right = (x0 + bw) * invGw,
-                                    bottom = (y0 + bh) * invGh
-                                ).clamped()
-                                bestRule = when {
-                                    diagFrac > 0.36f -> "Leading Lines"
-                                    symScore > 0.76f && absCenterX < 0.10f -> "Symmetry"
-                                    horizFrac > 0.46f -> "Horizon Thirds"
-                                    goldBonus > thirdBonus -> "Golden Ratio"
-                                    thirdBonus > centerBonus -> "Rule of Thirds"
-                                    else -> "Centered Hero"
-                                }
-                            }
-                        }
-                    }
-                }
+            val region = UniversalObjectDetector.detectFromArgb(detPx, detW, detH)
+            if (region != null) {
+                subjectBox = region.box
+                focusPeakX = region.peakX
+                focusPeakY = region.peakY
+                detectionConf = region.confidence
+            } else {
+                subjectBox = NormalizedBox(0.24f, 0.24f, 0.76f, 0.76f)
+                focusPeakX = 0.5f
+                focusPeakY = 0.5f
+                detectionConf = 0.55f
             }
         }
 
-        // Scene cues (calibrated for Edge 50 Ultra real sensors & NEVER re-suggesting the active lens!)
+        // 3) Scene classification cues
         val brightSky = meanTop - meanBottom > 0.22f && meanTop > 0.60f
-        val backlit = (meanTop - meanCenter > 0.24f && meanTop > 0.62f && meanCenter < 0.48f)
+        val backlit = meanTop - meanCenter > 0.24f && meanTop > 0.62f && meanCenter < 0.48f
         val sunset = meanTopWarmth > 0.20f && meanTop in 0.28f..0.82f && meanSat > 0.28f && meanTop > meanBottom * 1.08f
         val document = meanSat < 0.13f && brightRatio > 0.42f && edgeDensity > 0.14f && faceBoxes.isEmpty()
         val warmFood = meanCenterWarmth > 0.16f && meanSat > 0.38f && meanCenter > 0.35f && faceBoxes.isEmpty() && !brightSky
@@ -402,148 +386,117 @@ object CompositionScanner {
             else -> 0.0f
         }
 
-        val (recLens, recZoom, subject, tip) = when {
-            effLens == LensKind.SELFIE -> Quad(
-                LensKind.SELFIE, 1.0f,
-                if (faceBoxes.size >= 2) "Group Selfie" else "Portrait Selfie",
-                buildTip(bestBox, "Hold slightly above eye level · 21mm PDAF")
+        val effectiveMode = if (isPortraitMode) CaptureMode.PORTRAIT else captureMode
+        val bestScale = max(subjectBox.width, subjectBox.height)
+        val buildingZoom = if (faceBoxes.isEmpty() && !lowLight) {
+            recommendDistantBuildingZoom(
+                aiLabels = aiLabels,
+                bestBoxWidth = subjectBox.width,
+                bestBoxHeight = subjectBox.height,
+                bestScale = bestScale,
+                currentLens = effLens,
+                currentZoomRatio = currentZoomRatio
             )
-            faceBoxes.size >= 2 -> Quad(
-                if (effLens == LensKind.TELEPHOTO) LensKind.WIDE else effLens,
-                if (effLens == LensKind.TELEPHOTO) 1.0f else currentZoomRatio,
-                "Group (${faceBoxes.size})",
-                if (effLens == LensKind.TELEPHOTO) "Switch to 1× to fit everyone comfortably"
-                else buildTip(bestBox, "Keep heads below top third · Level horizon")
-            )
-            faceBoxes.size == 1 -> {
-                val fh = faceBoxes[0].height
-                val eqMm = com.framedmoto.camera.data.Edge50UltraProfile.equivalentFocalMm(currentZoomRatio, effLens.isFront)
-                when {
-                    effLens == LensKind.ULTRAWIDE -> Quad(
-                        LensKind.WIDE, if (isPortraitMode) 3.0f else 1.0f,
-                        if (backlit) "Backlit Portrait" else "Portrait",
-                        if (isPortraitMode) "Switch to 72mm (3×) for natural face proportions"
-                        else "Use 1×/PORTRAIT for natural face proportions"
-                    )
-                    isPortraitMode && fh < 0.17f && currentZoomRatio < 2.65f -> Quad(
-                        LensKind.TELEPHOTO, 3.0f,
-                        if (backlit) "Backlit Portrait" else "Portrait",
-                        "Subject small at ${eqMm}mm · try 72mm (3× OIS)"
-                    )
-                    isPortraitMode && fh > 0.52f && currentZoomRatio >= 2.60f -> Quad(
-                        LensKind.WIDE, 1.52f,
-                        if (backlit) "Backlit Close-Up" else "Close-Up Portrait",
-                        "Very tight at ${eqMm}mm · step back or try 35/50mm"
-                    )
-                    else -> Quad(
-                        effLens, currentZoomRatio,
-                        when {
-                            backlit -> "Backlit Portrait"
-                            fh >= 0.34f -> "Close-Up Portrait"
-                            else -> "Portrait"
-                        },
-                        if (backlit) "Tap face to expose · +0.5 EV recommended"
-                        else if (fh >= 0.34f) "Good close-up at ${eqMm}mm · Keep eyes sharp"
-                        else buildTip(bestBox, "Eyes near top third · ${eqMm}mm portrait")
-                    )
-                }
+        } else null
+
+        val fallbackLabel = when {
+            effLens == LensKind.SELFIE -> if (faceBoxes.size >= 2) "Group Selfie" else "Portrait Selfie"
+            faceBoxes.size >= 2 -> "Group (${faceBoxes.size})"
+            faceBoxes.size == 1 -> when {
+                backlit && faceBoxes[0].height >= 0.34f -> "Backlit Close-Up"
+                backlit -> "Backlit Portrait"
+                faceBoxes[0].height >= 0.34f -> "Close-Up Portrait"
+                else -> "Portrait"
             }
-            document -> Quad(
-                if (effLens == LensKind.ULTRAWIDE) LensKind.WIDE else effLens,
-                if (effLens == LensKind.ULTRAWIDE) 1.0f else currentZoomRatio,
-                "Document",
-                if (effLens == LensKind.ULTRAWIDE) "Use 1× to keep document edges straight"
-                else "Keep phone parallel & level with page"
-            )
-            sunset -> Quad(
-                effLens, currentZoomRatio,
-                "Sunset",
-                "Meter on bright sky (-0.6 EV) to hold rich clouds"
-            )
-            lowLight -> Quad(
-                LensKind.WIDE, 1.0f,
-                "Low-Light",
-                when (effLens) {
-                    LensKind.TELEPHOTO -> "Switch to 1× OV50H (f/1.6 · ISO 25500 vs 1594)"
-                    LensKind.ULTRAWIDE -> "Switch to 1× OV50H (OIS + f/1.6) — UW has no OIS"
-                    else -> "1× OV50H active · Try NIGHT mode for 6× stack"
-                }
-            )
-            warmFood -> Quad(
-                effLens, currentZoomRatio,
-                "Food / Close-Up",
-                "Tilt 45° or top-down flat lay · Good framing"
-            )
-            recommendDistantBuildingZoom(aiLabels, bestBox.width, bestBox.height, bestScale, currentLens, currentZoomRatio) != null -> {
-                val (zTarget, bTip) = recommendDistantBuildingZoom(
-                    aiLabels, bestBox.width, bestBox.height, bestScale, currentLens, currentZoomRatio
-                )!!
-                Quad(LensKind.TELEPHOTO, zTarget, "Distant Building", bTip)
+            document -> "Document"
+            sunset -> "Sunset"
+            lowLight -> "Low-Light"
+            buildingZoom != null -> "Distant Building"
+            !detectedObject?.label.isNullOrBlank() -> detectedObject!!.label!!
+            warmFood -> "Close-Up"
+            brightSky -> "Horizon"
+            diagFrac > 0.38f -> "Leading Lines"
+            symScore > 0.76f -> "Symmetry"
+            else -> "Subject"
+        }
+
+        // 4) Smart Framing & Zoom Recommendation (works for ALL objects, Portrait 24–100mm, & 3×/6× buildings!)
+        val advice = UniversalObjectDetector.computeFramingAdvice(
+            subjectBox = subjectBox,
+            currentLens = effLens,
+            currentZoomRatio = currentZoomRatio,
+            captureMode = effectiveMode,
+            hasFace = faceBoxes.isNotEmpty(),
+            faceCount = faceBoxes.size,
+            isLowLight = lowLight,
+            isDocument = document,
+            isBrightSky = brightSky,
+            isSunset = sunset,
+            diagFrac = diagFrac,
+            horizFrac = horizFrac,
+            symScore = symScore,
+            subjectLabel = fallbackLabel,
+            minZoom = minZoom,
+            maxZoom = maxZoom
+        )
+
+        val finalLens: LensKind
+        val finalZoom: Float
+        val finalZoomHint: String?
+        val finalAction: String
+        val finalTip: String
+        val finalIdealBox: NormalizedBox
+
+        if (buildingZoom != null && effectiveMode != CaptureMode.PORTRAIT) {
+            finalLens = LensKind.TELEPHOTO
+            finalZoom = buildingZoom.first.coerceIn(minZoom, maxZoom)
+            finalZoomHint = UniversalObjectDetector.formatZoomHint(finalZoom, effectiveMode, false)
+            finalAction = "ZOOM IN → $finalZoomHint"
+            finalTip = buildingZoom.second
+            val scale = (currentZoomRatio / finalZoom).coerceIn(0.24f, 0.85f)
+            val hw = (scale * 0.5f).coerceIn(0.14f, 0.44f)
+            val hh = (scale * 0.5f).coerceIn(0.14f, 0.44f)
+            val icx = subjectBox.centerX.coerceIn(hw + 0.02f, 0.98f - hw)
+            val icy = subjectBox.centerY.coerceIn(hh + 0.02f, 0.98f - hh)
+            finalIdealBox = NormalizedBox(icx - hw, icy - hh, icx + hw, icy + hh).clamped()
+        } else {
+            finalLens = advice.recommendedLens
+            finalZoom = advice.recommendedZoomRatio
+            finalZoomHint = advice.zoomHintLabel
+            finalAction = advice.framingAction
+            finalTip = if (backlit && faceBoxes.size == 1) {
+                "Tap face to expose · +0.5 EV recommended"
+            } else {
+                advice.instruction
             }
-            bestScale <= 0.44f && effLens != LensKind.TELEPHOTO -> Quad(
-                LensKind.TELEPHOTO, 3.0f,
-                "Distant Subject",
-                "Try 3× (72mm f/2.4 OIS) for tighter framing"
-            )
-            bestScale <= 0.44f && effLens == LensKind.TELEPHOTO && currentZoomRatio < 4.8f -> Quad(
-                LensKind.TELEPHOTO, 6.0f,
-                "Distant Subject",
-                "Subject still small at 3× · Try 6× (144mm)"
-            )
-            brightSky && bestBox.width > 0.62f && effLens != LensKind.ULTRAWIDE -> Quad(
-                LensKind.ULTRAWIDE, 0.5f,
-                "Wide Horizon",
-                "Try 0.5× (12mm · 107° FOV) for dramatic sky"
-            )
-            brightSky && effLens == LensKind.ULTRAWIDE -> Quad(
-                LensKind.ULTRAWIDE, currentZoomRatio,
-                "Wide Horizon",
-                "0.5× active · Level horizon & lower EV for sky"
-            )
-            else -> Quad(
-                effLens, currentZoomRatio,
-                when {
-                    diagFrac > 0.36f -> "Leading Lines"
-                    symScore > 0.76f -> "Symmetric Scene"
-                    bestRule == "Rule of Thirds" -> "Off-Center Subject"
-                    else -> "Hero Subject"
-                },
-                buildTip(bestBox, "Aligned on $bestRule · Hold level & shoot")
-            )
+            finalIdealBox = advice.idealBox
         }
 
         val recAspect = when {
-            brightSky && recLens == LensKind.ULTRAWIDE -> AspectRatioMode.R3_4
+            brightSky && finalLens == LensKind.ULTRAWIDE -> AspectRatioMode.R3_4
             else -> AspectRatioMode.R4_5
         }
 
-        val conf = if (faceBoxes.isNotEmpty()) 0.92f
-        else (0.64f + bestScore.coerceIn(0f, 1f) * 0.28f).coerceIn(0.60f, 0.93f)
-
         return ScanResult(
-            targetBox = bestBox,
-            recommendedLens = recLens,
-            recommendedZoomRatio = recZoom,
+            targetBox = subjectBox,
+            recommendedLens = finalLens,
+            recommendedZoomRatio = finalZoom,
             recommendedEv = recommendedEv,
             recommendedAspect = recAspect,
-            instruction = tip,
-            subjectLabel = subject,
-            confidence = conf,
+            instruction = finalTip,
+            subjectLabel = fallbackLabel,
+            confidence = detectionConf,
             source = ScanSource.ON_DEVICE,
-            compositionRule = bestRule
+            compositionRule = advice.compositionRule,
+            focusX = focusPeakX.coerceIn(0.05f, 0.95f),
+            focusY = focusPeakY.coerceIn(0.05f, 0.95f),
+            idealBox = finalIdealBox,
+            panDeltaX = advice.panDeltaX,
+            panDeltaY = advice.panDeltaY,
+            zoomHintLabel = finalZoomHint,
+            framingAction = finalAction,
+            detectedByObjectModel = detectedByModel
         )
-    }
-
-    private fun buildTip(box: NormalizedBox, fallback: String): String {
-        val dx = box.centerX - 0.5f
-        val dy = box.centerY - 0.5f
-        return when {
-            abs(dx) > 0.16f && dx > 0 -> "Pan slightly right to balance subject"
-            abs(dx) > 0.16f && dx < 0 -> "Pan slightly left to balance subject"
-            abs(dy) > 0.15f && dy > 0 -> "Tilt slightly down for cleaner headroom"
-            abs(dy) > 0.15f && dy < 0 -> "Tilt slightly up to balance foreground"
-            else -> fallback
-        }
     }
 
     private fun scanWithGemini(frame: Bitmap, currentLens: LensKind, apiKey: String): ScanResult? {
@@ -574,6 +527,7 @@ object CompositionScanner {
             {
               "left": 0.18, "top": 0.22, "right": 0.80, "bottom": 0.78,
               "lens": "WIDE" | "ULTRAWIDE" | "TELEPHOTO" | "SELFIE",
+              "zoom": 1.0,
               "ev": -0.3,
               "aspect": "R4_5" | "R3_4" | "R1_1" | "R9_16",
               "subject": "2-3 word label",
@@ -638,11 +592,12 @@ object CompositionScanner {
             .getOrDefault(currentLens)
         val aspect = runCatching { AspectRatioMode.valueOf(j.optString("aspect", "R4_5")) }
             .getOrDefault(AspectRatioMode.R4_5)
-        val zoom = when (lens) {
+        val defaultZoom = when (lens) {
             LensKind.ULTRAWIDE -> 0.5f
             LensKind.TELEPHOTO -> 3.0f
             else -> 1.0f
         }
+        val zoom = j.optDouble("zoom", defaultZoom.toDouble()).toFloat().coerceIn(0.5f, 10.0f)
         return ScanResult(
             targetBox = box,
             recommendedLens = lens,
@@ -653,9 +608,12 @@ object CompositionScanner {
             subjectLabel = j.optString("subject", "Composition"),
             confidence = j.optDouble("confidence", 0.85).toFloat().coerceIn(0.4f, 0.99f),
             source = ScanSource.GEMINI_AI,
-            compositionRule = j.optString("rule", "Rule of Thirds")
+            compositionRule = j.optString("rule", "Rule of Thirds"),
+            focusX = box.centerX,
+            focusY = box.centerY,
+            idealBox = box,
+            zoomHintLabel = UniversalObjectDetector.formatZoomHint(zoom, CaptureMode.PHOTO, lens.isFront),
+            detectedByObjectModel = true
         )
     }
-
-    private data class Quad<A, B, C, D>(val first: A, val second: B, val third: C, val fourth: D)
 }

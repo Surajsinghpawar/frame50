@@ -274,7 +274,13 @@ data class ScanResult(
     val focusY: Float = 0.5f,
     val focusSharpness: Float = 0.5f,
     val isSubjectInFocus: Boolean = true,
-    val aiLabels: List<String> = emptyList()
+    val aiLabels: List<String> = emptyList(),
+    val idealBox: NormalizedBox? = null,
+    val panDeltaX: Float = 0f,
+    val panDeltaY: Float = 0f,
+    val zoomHintLabel: String? = null,
+    val framingAction: String? = null,
+    val detectedByObjectModel: Boolean = false
 )
 
 data class TrackingState(

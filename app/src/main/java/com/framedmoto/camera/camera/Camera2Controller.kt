@@ -2,6 +2,7 @@ package com.framedmoto.camera.camera
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.graphics.Matrix
 import android.graphics.Rect
@@ -30,6 +31,7 @@ import android.util.Log
 import android.util.Size
 import android.view.Surface
 import android.view.TextureView
+import com.framedmoto.camera.data.AspectRatioMode
 import com.framedmoto.camera.data.BurstFrameScore
 import com.framedmoto.camera.data.CameraCapabilityInfo
 import com.framedmoto.camera.data.CaptureMode
@@ -1239,6 +1241,101 @@ class Camera2Controller(private val context: Context) {
             setScale(sx, sy, viewW * 0.5f, viewH * 0.5f)
         }
         runCatching { textureView.setTransform(matrix) }
+    }
+
+    /**
+     * Computes the fraction (width, height) of the raw preview buffer visible inside
+     * the active aspect-ratio frame on [textureView]. Compensates for TextureView.getBitmap()
+     * ignoring View.setTransform(matrix) so AI framing, tracking, and AF stay aligned.
+     */
+    fun visibleBufferCropFractions(textureView: TextureView, aspectRatio: AspectRatioMode): Pair<Float, Float> {
+        val viewW = textureView.width.toFloat()
+        val viewH = textureView.height.toFloat()
+        val bufW = previewBufferSize.height.toFloat()
+        val bufH = previewBufferSize.width.toFloat()
+        if (viewW <= 0f || viewH <= 0f || bufW <= 0f || bufH <= 0f) return 1f to 1f
+
+        val scale = max(viewW / bufW, viewH / bufH)
+        if (!scale.isFinite() || scale <= 0f) return 1f to 1f
+        val visBufFracW = (viewW / (bufW * scale)).coerceIn(0.1f, 1f)
+        val visBufFracH = (viewH / (bufH * scale)).coerceIn(0.1f, 1f)
+
+        val targetAspect = aspectRatio.portraitAspect.coerceIn(0.5f, 1.5f)
+        val containerAspect = viewW / viewH
+        val cropFracW = if (containerAspect > targetAspect) {
+            (targetAspect / containerAspect).coerceIn(0.1f, 1f)
+        } else 1f
+        val cropFracH = if (containerAspect > targetAspect) {
+            1f
+        } else {
+            (containerAspect / targetAspect).coerceIn(0.1f, 1f)
+        }
+
+        return (visBufFracW * cropFracW).coerceIn(0.1f, 1f) to
+            (visBufFracH * cropFracH).coerceIn(0.1f, 1f)
+    }
+
+    /**
+     * Grabs a preview bitmap cropped strictly to the exact pixels visible inside the
+     * active aspect-ratio framing rectangle (zero matte bleed, zero center-crop distortion).
+     */
+    fun captureVisiblePreviewBitmap(
+        textureView: TextureView,
+        maxEdge: Int = 360,
+        aspectRatio: AspectRatioMode = AspectRatioMode.R4_5
+    ): Bitmap? {
+        if (!textureView.isAvailable) return null
+        val bufW = previewBufferSize.height.coerceAtLeast(1)
+        val bufH = previewBufferSize.width.coerceAtLeast(1)
+        val rawScale = maxEdge.toFloat() / max(bufW, bufH).toFloat()
+        val reqW = (bufW * rawScale * 1.25f).toInt().coerceIn(96, 540)
+        val reqH = (bufH * rawScale * 1.25f).toInt().coerceIn(96, 720)
+        val raw = runCatching { textureView.getBitmap(reqW, reqH) }.getOrNull() ?: return null
+        val (fracW, fracH) = visibleBufferCropFractions(textureView, aspectRatio)
+        if (fracW >= 0.985f && fracH >= 0.985f) return raw
+        val cw = (raw.width * fracW).toInt().coerceIn(32, raw.width)
+        val ch = (raw.height * fracH).toInt().coerceIn(32, raw.height)
+        val x0 = ((raw.width - cw) / 2).coerceIn(0, raw.width - cw)
+        val y0 = ((raw.height - ch) / 2).coerceIn(0, raw.height - ch)
+        return try {
+            val cropped = Bitmap.createBitmap(raw, x0, y0, cw, ch)
+            if (cropped !== raw) raw.recycle()
+            cropped
+        } catch (_: Throwable) {
+            raw
+        }
+    }
+
+    /** Maps active-crop normalized (0..1) coords to raw sensor buffer normalized (0..1) coords. */
+    fun mapCropNormToBufferNorm(
+        textureView: TextureView,
+        aspectRatio: AspectRatioMode,
+        cropNormX: Float,
+        cropNormY: Float
+    ): Pair<Float, Float> {
+        val (fracW, fracH) = visibleBufferCropFractions(textureView, aspectRatio)
+        val bx = (0.5f + (cropNormX - 0.5f) * fracW).coerceIn(0f, 1f)
+        val by = (0.5f + (cropNormY - 0.5f) * fracH).coerceIn(0f, 1f)
+        return bx to by
+    }
+
+    /** Maps raw TextureView tap (0..1) coords to raw sensor buffer normalized (0..1) coords. */
+    fun mapViewNormToBufferNorm(
+        textureView: TextureView,
+        viewNormX: Float,
+        viewNormY: Float
+    ): Pair<Float, Float> {
+        val viewW = textureView.width.toFloat()
+        val viewH = textureView.height.toFloat()
+        val bufW = previewBufferSize.height.toFloat()
+        val bufH = previewBufferSize.width.toFloat()
+        if (viewW <= 0f || viewH <= 0f || bufW <= 0f || bufH <= 0f) return viewNormX to viewNormY
+        val scale = max(viewW / bufW, viewH / bufH)
+        if (!scale.isFinite() || scale <= 0f) return viewNormX to viewNormY
+        val visW = (viewW / (bufW * scale)).coerceIn(0.1f, 1f)
+        val visH = (viewH / (bufH * scale)).coerceIn(0.1f, 1f)
+        return (0.5f + (viewNormX - 0.5f) * visW).coerceIn(0f, 1f) to
+            (0.5f + (viewNormY - 0.5f) * visH).coerceIn(0f, 1f)
     }
 
     fun triggerTapToFocus(normX: Float, normY: Float) {

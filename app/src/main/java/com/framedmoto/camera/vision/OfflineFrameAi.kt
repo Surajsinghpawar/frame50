@@ -1,7 +1,7 @@
 package com.framedmoto.camera.vision
 
 import android.graphics.Bitmap
-import android.graphics.Color
+import com.framedmoto.camera.data.CaptureMode
 import com.framedmoto.camera.data.FrameReadiness
 import com.framedmoto.camera.data.LensKind
 import com.framedmoto.camera.data.NormalizedBox
@@ -14,6 +14,9 @@ import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.label.ImageLabeler
 import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
+import com.google.mlkit.vision.objects.ObjectDetection
+import com.google.mlkit.vision.objects.ObjectDetector
+import com.google.mlkit.vision.objects.defaults.ObjectDetectorOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -22,24 +25,38 @@ import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.max
-import kotlin.math.min
 
 /**
  * 100% Offline Multi-Model AI Frame & Focus Engine.
  *
- * Combines bundled neural models already inside Frame50 (zero download, zero internet):
- * 1) ML Kit Image Labeling (17.0.9, 400+ classes) -> identifies real subjects (Dog, Food, Flower, Text, etc.)
- * 2) ML Kit Face Detection (16.1.7) -> pinpoints exact face/eye focus coordinates & Portrait headroom
- * 3) Laplacian local sharpness & exposure map -> measures whether the AI subject is actually in focus,
- *    scores true FrameReadiness (OPTIMAL green / ADJUST amber / POOR red), and guides AF targeting.
+ * Combines 3 bundled neural models + pure-CV fallback (zero download, zero internet):
+ * 1) ML Kit Face Detection (16.1.7) -> exact face/eye coordinates & Portrait headroom
+ * 2) ML Kit Object Detection (17.0.2) -> neural bounding boxes for ALL everyday objects
+ *    (cups, phones, laptops, shoes, watches, dishes, bags, bottles, pets, plants, buildings, etc.)
+ * 3) UniversalObjectDetector (CIE Lab border-contrast + connected components) -> tight bounds
+ *    fallback for macro shots, documents, vehicles, achromatic objects, and close-ups
+ * 4) ML Kit Image Labeling (17.0.9, 400+ classes) run on a TIGHT CROP of the detected object
+ *    so the subject label names the actual hero object (not background clutter!)
+ * 5) Laplacian local sharpness & exposure map -> true FrameReadiness & AF target coordinates.
  *
- * ML Kit clients are cached as lazy singletons to avoid per-tick TFLite/XNNPack model reload churn
- * (which previously caused ~700MB native heap allocation & GC stalls during live preview).
+ * ML Kit clients are cached as lazy singletons to avoid per-tick TFLite/XNNPack model reload churn.
  */
 object OfflineFrameAi {
 
+    private val VAGUE_LABELS = setOf(
+        "event", "room", "interior", "space", "pattern", "design", "snapshot",
+        "image", "photo", "photography", "art", "material", "rectangle", "circle",
+        "line", "surface", "color", "texture", "light", "dark", "object", "product",
+        "stuff", "thing", "background", "wallpaper", "visual arts"
+    )
+
+    private val COARSE_OBJECT_LABELS = setOf(
+        "unknown", "home good", "fashion good", "place"
+    )
+
     private val clientLock = Any()
     @Volatile private var cachedFaceDetector: FaceDetector? = null
+    @Volatile private var cachedObjectDetector: ObjectDetector? = null
     @Volatile private var cachedImageLabeler: ImageLabeler? = null
 
     private fun faceDetector(): FaceDetector {
@@ -54,11 +71,24 @@ object OfflineFrameAi {
         }
     }
 
+    private fun objectDetector(): ObjectDetector {
+        cachedObjectDetector?.let { return it }
+        synchronized(clientLock) {
+            cachedObjectDetector?.let { return it }
+            val opts = ObjectDetectorOptions.Builder()
+                .setDetectorMode(ObjectDetectorOptions.SINGLE_IMAGE_MODE)
+                .enableMultipleObjects()
+                .enableClassification()
+                .build()
+            return ObjectDetection.getClient(opts).also { cachedObjectDetector = it }
+        }
+    }
+
     private fun imageLabeler(): ImageLabeler {
         cachedImageLabeler?.let { return it }
         synchronized(clientLock) {
             cachedImageLabeler?.let { return it }
-            val opts = ImageLabelerOptions.Builder().setConfidenceThreshold(0.50f).build()
+            val opts = ImageLabelerOptions.Builder().setConfidenceThreshold(0.45f).build()
             return ImageLabeling.getClient(opts).also { cachedImageLabeler = it }
         }
     }
@@ -68,6 +98,8 @@ object OfflineFrameAi {
         synchronized(clientLock) {
             cachedFaceDetector?.let { runCatching { it.close() } }
             cachedFaceDetector = null
+            cachedObjectDetector?.let { runCatching { it.close() } }
+            cachedObjectDetector = null
             cachedImageLabeler?.let { runCatching { it.close() } }
             cachedImageLabeler = null
         }
@@ -86,8 +118,9 @@ object OfflineFrameAi {
     )
 
     /**
-     * Zero-UI-stall live NV21 evaluation: feeds YUV/NV21 directly to ML Kit (no Bitmap conversion
-     * warnings or TextureView.getBitmap() readback) and builds a tiny upright bitmap off-thread.
+     * Zero-UI-stall live NV21 evaluation: feeds YUV/NV21 directly to ML Kit FaceDetector +
+     * ObjectDetector + ImageLabeler concurrently, then refines the label on a tight crop of
+     * the detected object so it identifies the real hero subject.
      */
     suspend fun analyzeLiveFrame(
         analysis: com.framedmoto.camera.camera.Camera2Controller.AnalysisFrame,
@@ -97,7 +130,9 @@ object OfflineFrameAi {
         hasShakeRisk: Boolean = false,
         iso: Int = 100,
         runImageLabeler: Boolean = true,
-        isPortraitMode: Boolean = false
+        isPortraitMode: Boolean = false,
+        minZoom: Float = 0.5f,
+        maxZoom: Float = 10.0f
     ): ScanResult? = withContext(Dispatchers.Default) {
         // Fast Y-plane darkness pre-check: skip ML Kit neural inference on pocket/covered frames
         if (analysis.estimateMeanLuma() < 0.045f) return@withContext null
@@ -112,31 +147,46 @@ object OfflineFrameAi {
         val uprightW = if (analysis.rotationDeg == 90 || analysis.rotationDeg == 270) analysis.height else analysis.width
         val uprightH = if (analysis.rotationDeg == 90 || analysis.rotationDeg == 270) analysis.width else analysis.height
 
-        // Run FaceDetector & ImageLabeler concurrently instead of sequentially (~2x lower latency)
-        val (faces, labels) = coroutineScope {
+        // Run FaceDetector, ObjectDetector & ImageLabeler concurrently for low latency
+        val (faces, objects, fullLabels) = coroutineScope {
             val facesDeferred = async {
                 runCatching { detectFacesFromInput(input, uprightW, uprightH, analysis.isFront) }.getOrDefault(emptyList())
+            }
+            val objectsDeferred = async {
+                runCatching { detectObjectsFromInput(input, uprightW, uprightH, analysis.isFront) }.getOrDefault(emptyList())
             }
             val labelsDeferred = if (runImageLabeler) {
                 async<List<Pair<String, Float>>> {
                     runCatching { detectTopLabelsFromInput(input) }.getOrDefault(emptyList())
                 }
             } else null
-            facesDeferred.await() to (labelsDeferred?.await() ?: emptyList())
+            Triple(
+                facesDeferred.await(),
+                objectsDeferred.await(),
+                labelsDeferred?.await() ?: emptyList()
+            )
         }
+
+        val bestObject = if (faces.isEmpty()) {
+            UniversalObjectDetector.pickBestObjectCandidate(objects)
+        } else null
 
         val smallBmp = analysis.toUprightBitmap(240, 320)
         try {
             scoreWithSignals(
                 frame = smallBmp,
                 faces = faces,
-                labels = labels,
+                bestObject = bestObject,
+                fullLabels = fullLabels,
                 currentLens = currentLens,
                 currentZoomRatio = currentZoomRatio,
                 rollDeg = rollDeg,
                 hasShakeRisk = hasShakeRisk,
                 iso = iso,
-                isPortraitMode = isPortraitMode
+                runCropLabeler = runImageLabeler,
+                isPortraitMode = isPortraitMode,
+                minZoom = minZoom,
+                maxZoom = maxZoom
             )
         } finally {
             if (!smallBmp.isRecycled) smallBmp.recycle()
@@ -144,7 +194,7 @@ object OfflineFrameAi {
     }
 
     /**
-     * Full offline AI frame + focus evaluation on a live viewfinder snapshot.
+     * Full offline AI frame + focus evaluation on a live upright bitmap snapshot.
      * Returns null if frame is completely black/uninitialized.
      */
     suspend fun analyzeLiveFrame(
@@ -155,29 +205,46 @@ object OfflineFrameAi {
         hasShakeRisk: Boolean = false,
         iso: Int = 100,
         runImageLabeler: Boolean = true,
-        isPortraitMode: Boolean = false
+        isPortraitMode: Boolean = false,
+        minZoom: Float = 0.5f,
+        maxZoom: Float = 10.0f
     ): ScanResult? = withContext(Dispatchers.Default) {
-        val (faces, labels) = coroutineScope {
+        val (faces, objects, fullLabels) = coroutineScope {
             val facesDeferred = async {
                 runCatching { detectFaces(frame) }.getOrDefault(emptyList())
+            }
+            val objectsDeferred = async {
+                runCatching { detectObjects(frame) }.getOrDefault(emptyList())
             }
             val labelsDeferred = if (runImageLabeler) {
                 async<List<Pair<String, Float>>> {
                     runCatching { detectTopLabels(frame) }.getOrDefault(emptyList())
                 }
             } else null
-            facesDeferred.await() to (labelsDeferred?.await() ?: emptyList())
+            Triple(
+                facesDeferred.await(),
+                objectsDeferred.await(),
+                labelsDeferred?.await() ?: emptyList()
+            )
         }
+        val bestObject = if (faces.isEmpty()) {
+            UniversalObjectDetector.pickBestObjectCandidate(objects)
+        } else null
+
         scoreWithSignals(
             frame = frame,
             faces = faces,
-            labels = labels,
+            bestObject = bestObject,
+            fullLabels = fullLabels,
             currentLens = currentLens,
             currentZoomRatio = currentZoomRatio,
             rollDeg = rollDeg,
             hasShakeRisk = hasShakeRisk,
             iso = iso,
-            isPortraitMode = isPortraitMode
+            runCropLabeler = runImageLabeler,
+            isPortraitMode = isPortraitMode,
+            minZoom = minZoom,
+            maxZoom = maxZoom
         )
     }
 
@@ -189,27 +256,42 @@ object OfflineFrameAi {
     internal suspend fun detectLabelsShared(frame: Bitmap): List<Pair<String, Float>> =
         runCatching { detectTopLabels(frame) }.getOrDefault(emptyList())
 
-    private fun scoreWithSignals(
+    private suspend fun scoreWithSignals(
         frame: Bitmap,
         faces: List<FaceHint>,
-        labels: List<Pair<String, Float>>,
+        bestObject: UniversalObjectDetector.CandidateObject?,
+        fullLabels: List<Pair<String, Float>>,
         currentLens: LensKind,
         currentZoomRatio: Float,
         rollDeg: Float,
         hasShakeRisk: Boolean,
         iso: Int,
-        isPortraitMode: Boolean = false
+        runCropLabeler: Boolean,
+        isPortraitMode: Boolean,
+        minZoom: Float,
+        maxZoom: Float
     ): ScanResult? {
+        val effMode = if (isPortraitMode) CaptureMode.PORTRAIT else CaptureMode.PHOTO
         val base = CompositionScanner.scanLiveWithFaces(
             frame = frame,
             currentLens = currentLens,
             currentZoomRatio = currentZoomRatio,
             faceBoxes = faces.map { it.box },
             isPortraitMode = isPortraitMode,
-            aiLabels = labels.map { it.first }
+            aiLabels = fullLabels.map { it.first },
+            detectedObject = bestObject,
+            captureMode = effMode,
+            minZoom = minZoom,
+            maxZoom = maxZoom
         ) ?: return null
 
         val effLens = CompositionScanner.effectiveLensKind(currentLens, currentZoomRatio)
+
+        // Refine label on a tight padded crop of the detected hero object so background clutter doesn't win
+        val labels = if (runCropLabeler && faces.isEmpty()) {
+            val cropLabels = runCatching { detectLabelsOnRegion(frame, base.targetBox) }.getOrDefault(emptyList())
+            if (cropLabels.isNotEmpty()) cropLabels else fullLabels
+        } else fullLabels
 
         // Compute exact AI focal point (eyes of largest face OR sharpest salient cluster inside targetBox)
         val focusMetrics = analyzeFocusGrid(frame, base.targetBox)
@@ -221,16 +303,29 @@ object OfflineFrameAi {
         val focusX = primaryFace?.eyeCenterX ?: focusMetrics.peakX
         val focusY = primaryFace?.eyeCenterY ?: focusMetrics.peakY
 
-        // Identify crisp human-friendly subject label from ML Kit neural model when confident
-        val topLabelEntry = labels.firstOrNull { (txt, conf) ->
-            conf >= 0.55f && txt.lowercase() !in setOf("event", "room", "interior", "pattern", "space")
+        // Identify crisp human-friendly subject label for ANY object category
+        val specificLabelEntry = labels.firstOrNull { (txt, conf) ->
+            conf >= 0.48f && txt.lowercase() !in VAGUE_LABELS
         }
-        val topLabel = topLabelEntry?.first
+        val specificLabel = specificLabelEntry?.first
+        val coarseObjLabel = bestObject?.label?.takeIf {
+            it.isNotBlank() && it.lowercase() !in COARSE_OBJECT_LABELS
+        }
         val finalSubject = when {
             primaryFace != null && faces.size >= 2 -> "Group (${faces.size})"
             primaryFace != null -> if (base.subjectLabel.contains("Backlit")) "Backlit Portrait" else "Portrait"
-            topLabel != null -> topLabel
+            base.subjectLabel == "Distant Building" -> "Distant Building"
+            specificLabel != null -> specificLabel
+            coarseObjLabel != null -> coarseObjLabel
+            !bestObject?.label.isNullOrBlank() && bestObject!!.label!!.lowercase() != "unknown" -> bestObject.label!!
             else -> base.subjectLabel
+        }
+
+        // Substitute generic fallback label in coaching copy with exact detected object name
+        val refreshedTip = if (finalSubject != base.subjectLabel && primaryFace == null && base.subjectLabel != "Distant Building") {
+            base.instruction.replace(base.subjectLabel, finalSubject)
+        } else {
+            base.instruction
         }
 
         // Compute TRUE FrameReadiness (check raw face box for clipping on close-up portraits, not padded torso box!)
@@ -241,11 +336,12 @@ object OfflineFrameAi {
             base.targetBox.left <= 0.03f || base.targetBox.right >= 0.97f ||
                 base.targetBox.top <= 0.03f || base.targetBox.bottom >= 0.97f
         }
-        val needsLensSwitch = if (isPortraitMode && primaryFace != null) {
-            abs(currentZoomRatio - base.recommendedZoomRatio) >= 0.45f
-        } else {
-            effLens != base.recommendedLens || abs(currentZoomRatio - base.recommendedZoomRatio) >= 1.2f
-        }
+        val needsZoomOrLens = UniversalObjectDetector.needsLensOrZoomSwitch(
+            currentLens = effLens,
+            currentZoomRatio = currentZoomRatio,
+            recommendedLens = base.recommendedLens,
+            recommendedZoomRatio = base.recommendedZoomRatio
+        )
         val readinessResult = evaluateReadiness(
             targetBox = base.targetBox,
             rollDeg = rollDeg,
@@ -253,7 +349,7 @@ object OfflineFrameAi {
             frameSharpness = focusMetrics.frameSharpness,
             meanLuma = focusMetrics.meanLuma,
             clippedHighRatio = focusMetrics.clippedHighRatio,
-            needsLensSwitch = needsLensSwitch,
+            needsLensSwitch = needsZoomOrLens,
             edgeClipped = edgeClipped,
             hasShakeRisk = hasShakeRisk,
             iso = iso,
@@ -263,32 +359,47 @@ object OfflineFrameAi {
         val isFocused = focusMetrics.subjectSharpness >= 0.24f &&
             (focusMetrics.frameSharpness < 0.12f || focusMetrics.subjectSharpness >= focusMetrics.frameSharpness * 0.72f)
 
-        val finalTip = readinessResult.tipOverride ?: base.instruction
+        // Prioritize zoom/reframe tip over mild tilt tip when zoom is clearly off
+        val finalTip = when {
+            readinessResult.readiness == FrameReadiness.POOR -> readinessResult.tipOverride ?: refreshedTip
+            needsZoomOrLens -> refreshedTip
+            readinessResult.tipOverride != null -> readinessResult.tipOverride
+            else -> refreshedTip
+        }
         val finalConf = when {
-            primaryFace != null -> 0.93f
-            topLabelEntry != null -> topLabelEntry.second.coerceIn(0.65f, 0.95f)
+            primaryFace != null -> 0.94f
+            bestObject != null && specificLabelEntry != null ->
+                max(bestObject.confidence, specificLabelEntry.second).coerceIn(0.65f, 0.96f)
+            specificLabelEntry != null -> specificLabelEntry.second.coerceIn(0.60f, 0.95f)
+            bestObject != null -> bestObject.confidence.coerceIn(0.58f, 0.90f)
             else -> base.confidence
         }
 
+        val mergedLabels = (labels + fullLabels).map { it.first }.distinct().take(3)
         return base.copy(
             subjectLabel = finalSubject,
             instruction = finalTip,
             confidence = finalConf,
-            source = if (primaryFace != null || topLabel != null) ScanSource.OFFLINE_AI else ScanSource.ON_DEVICE,
+            source = if (primaryFace != null || bestObject != null || specificLabel != null) {
+                ScanSource.OFFLINE_AI
+            } else {
+                ScanSource.ON_DEVICE
+            },
             readiness = readinessResult.readiness,
             readinessScore = readinessResult.score,
             focusX = focusX.coerceIn(0.05f, 0.95f),
             focusY = focusY.coerceIn(0.05f, 0.95f),
             focusSharpness = focusMetrics.subjectSharpness,
             isSubjectInFocus = isFocused,
-            aiLabels = labels.take(3).map { it.first }
+            aiLabels = mergedLabels,
+            detectedByObjectModel = primaryFace != null || bestObject != null
         )
     }
 
     /**
      * Pure deterministic Frame Readiness scorer (0..100) exposed for unit testing.
      * Ensures Green (OPTIMAL) is only shown when framing, horizon level, focus sharpness,
-     * exposure, and lens choice are genuinely great.
+     * exposure, and lens/zoom choice are genuinely great.
      */
     fun evaluateReadiness(
         targetBox: NormalizedBox,
@@ -379,7 +490,7 @@ object OfflineFrameAi {
             score -= 6
         }
 
-        // 6) Suboptimal lens suggestion
+        // 6) Suboptimal lens / zoom suggestion
         if (needsLensSwitch) {
             score -= 14
         }
@@ -409,11 +520,14 @@ object OfflineFrameAi {
 
     private fun analyzeFocusGrid(frame: Bitmap, targetBox: NormalizedBox): FocusGridStats {
         val gw = 72
-        val gh = 96
+        val gh = (72f * frame.height.coerceAtLeast(1) / frame.width.coerceAtLeast(1)).toInt().coerceIn(48, 108)
         val small = Bitmap.createScaledBitmap(frame, gw, gh, true)
         val px = IntArray(gw * gh)
-        small.getPixels(px, 0, gw, 0, 0, gw, gh)
-        if (small !== frame) small.recycle()
+        try {
+            small.getPixels(px, 0, gw, 0, 0, gw, gh)
+        } finally {
+            if (small !== frame && !small.isRecycled) small.recycle()
+        }
 
         val luma = FloatArray(gw * gh)
         var sumL = 0f
@@ -429,7 +543,6 @@ object OfflineFrameAi {
             if (l > 0.94f) clippedHi++
         }
 
-        // Laplacian focus sharpness inside targetBox vs full frame + find sharpest focus peak inside box
         var boxLapSum = 0f
         var boxLapCnt = 0
         var allLapSum = 0f
@@ -453,7 +566,6 @@ object OfflineFrameAi {
                 if (x in bx0..bx1 && y in by0..by1) {
                     boxLapSum += lap
                     boxLapCnt++
-                    // Sample 3x3 local cluster energy for stable peak focus target
                     if (x % 3 == 0 && y % 3 == 0 && lap > peakVal) {
                         peakVal = lap
                         peakX = x.toFloat() / gw
@@ -463,7 +575,6 @@ object OfflineFrameAi {
             }
         }
 
-        // Normalize Laplacian mean to intuitive 0..1 sharpness scale
         val normBox = ((boxLapSum / boxLapCnt.coerceAtLeast(1)) / 0.11f).coerceIn(0f, 1f)
         val normAll = ((allLapSum / allLapCnt.coerceAtLeast(1)) / 0.11f).coerceIn(0f, 1f)
 
@@ -515,6 +626,67 @@ object OfflineFrameAi {
             }
     }
 
+    private suspend fun detectObjects(frame: Bitmap): List<UniversalObjectDetector.CandidateObject> {
+        val input = InputImage.fromBitmap(frame, 0)
+        return detectObjectsFromInput(input, frame.width, frame.height, mirrorX = false)
+    }
+
+    private suspend fun detectObjectsFromInput(
+        input: InputImage,
+        uprightW: Int,
+        uprightH: Int,
+        mirrorX: Boolean
+    ): List<UniversalObjectDetector.CandidateObject> = suspendCancellableCoroutine { cont ->
+        val detector = objectDetector()
+        val fw = uprightW.coerceAtLeast(1).toFloat()
+        val fh = uprightH.coerceAtLeast(1).toFloat()
+        detector.process(input)
+            .addOnSuccessListener { objects ->
+                val cands = objects.map { obj ->
+                    val r = obj.boundingBox
+                    val rawL = r.left / fw
+                    val rawR = r.right / fw
+                    val nb = if (mirrorX) {
+                        NormalizedBox(1f - rawR, r.top / fh, 1f - rawL, r.bottom / fh).clamped()
+                    } else {
+                        NormalizedBox(rawL, r.top / fh, rawR, r.bottom / fh).clamped()
+                    }
+                    val bestLbl = obj.labels.maxByOrNull { it.confidence }
+                    UniversalObjectDetector.CandidateObject(
+                        box = nb,
+                        label = bestLbl?.text,
+                        confidence = bestLbl?.confidence ?: 0.65f
+                    )
+                }
+                if (cont.isActive) cont.resume(cands)
+            }
+            .addOnFailureListener {
+                if (cont.isActive) cont.resume(emptyList())
+            }
+    }
+
+    private suspend fun detectLabelsOnRegion(frame: Bitmap, box: NormalizedBox): List<Pair<String, Float>> {
+        val w = frame.width
+        val h = frame.height
+        val padX = box.width * 0.14f
+        val padY = box.height * 0.14f
+        val x0 = ((box.left - padX) * w).toInt().coerceIn(0, (w - 32).coerceAtLeast(0))
+        val y0 = ((box.top - padY) * h).toInt().coerceIn(0, (h - 32).coerceAtLeast(0))
+        val x1 = ((box.right + padX) * w).toInt().coerceIn((x0 + 32).coerceAtMost(w), w)
+        val y1 = ((box.bottom + padY) * h).toInt().coerceIn((y0 + 32).coerceAtMost(h), h)
+        val cw = x1 - x0
+        val ch = y1 - y0
+        if (cw < 32 || ch < 32 || (cw >= w * 0.90f && ch >= h * 0.90f)) {
+            return emptyList()
+        }
+        val crop = runCatching { Bitmap.createBitmap(frame, x0, y0, cw, ch) }.getOrNull() ?: return emptyList()
+        return try {
+            detectTopLabels(crop)
+        } finally {
+            if (crop !== frame && !crop.isRecycled) crop.recycle()
+        }
+    }
+
     private suspend fun detectTopLabels(frame: Bitmap): List<Pair<String, Float>> {
         val input = InputImage.fromBitmap(frame, 0)
         return detectTopLabelsFromInput(input)
@@ -525,7 +697,11 @@ object OfflineFrameAi {
             val labeler = imageLabeler()
             labeler.process(input)
                 .addOnSuccessListener { labels ->
-                    val sorted = labels.sortedByDescending { it.confidence }.take(5).map { it.text to it.confidence }
+                    val sorted = labels
+                        .filter { it.text.lowercase() !in VAGUE_LABELS }
+                        .sortedByDescending { it.confidence }
+                        .take(5)
+                        .map { it.text to it.confidence }
                     if (cont.isActive) cont.resume(sorted)
                 }
                 .addOnFailureListener {

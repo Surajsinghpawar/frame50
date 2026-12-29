@@ -379,12 +379,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun cycleAspectRatio() {
         val values = AspectRatioMode.entries
         val next = values[(values.indexOf(_state.value.aspectRatio) + 1) % values.size]
-        _state.update { it.copy(aspectRatio = next) }
+        _state.update { it.copy(aspectRatio = next, autoSuggestion = null) }
         showBanner("Aspect ${next.label}")
     }
 
     fun setAspectRatio(mode: AspectRatioMode) {
-        _state.update { it.copy(aspectRatio = mode) }
+        _state.update { it.copy(aspectRatio = mode, autoSuggestion = null) }
     }
 
     fun cycleGrid() {
@@ -532,8 +532,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     var suggestion: ScanResult? = null
                     if (s.settings.autoOfflineSceneSuggestEnabled && s.scanResult == null && !s.drawFrameMode) {
                         val zoomNow = cameraController.digitalZoomRatio
-                        val curKind = s.activeLens?.kind ?: LensKind.WIDE
-                        val runLabeler = (autoSuggestTick % 3 == 0)
+                        val activeLensNow = s.activeLens
+                        val curKind = activeLensNow?.kind ?: LensKind.WIDE
+                        val minZ = activeLensNow?.minZoomRatio ?: if (curKind.isFront) 1.0f else 0.5f
+                        val maxZ = activeLensNow?.maxZoomRatio ?: if (curKind.isFront) 8.0f else 20.0f
+                        val runLabeler = (autoSuggestTick % 2 == 0) || s.autoSuggestion == null
                         autoSuggestTick++
                         val yuvFrame = awaitLiveAnalysisFrame()
                         val isPort = s.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT
@@ -546,7 +549,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 hasShakeRisk = shakeWarn != null,
                                 iso = iso,
                                 runImageLabeler = runLabeler,
-                                isPortraitMode = isPort
+                                isPortraitMode = isPort,
+                                minZoom = minZ,
+                                maxZoom = maxZ
                             )
                         } else {
                             val bmp = runCatching { tv.getBitmap(240, 320) }.getOrNull()
@@ -560,7 +565,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                         hasShakeRisk = shakeWarn != null,
                                         iso = iso,
                                         runImageLabeler = runLabeler,
-                                        isPortraitMode = isPort
+                                        isPortraitMode = isPort,
+                                        minZoom = minZ,
+                                        maxZoom = maxZ
                                     )
                                 } finally {
                                     bmp.recycle()
@@ -568,18 +575,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             } else null
                         }
                         if (raw != null) {
-                            // Snap immediately on large subject jump or source change; EMA glide otherwise
+                            // Snap immediately on new subject (low IoU) or source change; EMA glide otherwise
                             val prevSug = s.autoSuggestion
-                            val bigJump = prevSug != null && (
-                                prevSug.source != raw.source ||
-                                kotlin.math.hypot(
-                                    (raw.targetBox.centerX - prevSug.targetBox.centerX).toDouble(),
-                                    (raw.targetBox.centerY - prevSug.targetBox.centerY).toDouble()
-                                ) > 0.28
-                            )
-                            val smoothBox = if (prevSug != null && !bigJump) {
+                            val sameSubject = prevSug != null &&
+                                prevSug.source == raw.source &&
+                                com.framedmoto.camera.vision.UniversalObjectDetector.iou(
+                                    prevSug.targetBox, raw.targetBox
+                                ) >= 0.42f
+                            val smoothBox = if (sameSubject) {
                                 val prevBox = prevSug.targetBox
-                                val a = 0.45f
+                                val a = 0.50f
                                 NormalizedBox(
                                     prevBox.left + (raw.targetBox.left - prevBox.left) * a,
                                     prevBox.top + (raw.targetBox.top - prevBox.top) * a,
@@ -587,23 +592,43 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                     prevBox.bottom + (raw.targetBox.bottom - prevBox.bottom) * a
                                 ).clamped()
                             } else raw.targetBox
-                            val smoothFocusX = if (prevSug != null && !bigJump) {
+                            val smoothIdeal = if (sameSubject && prevSug.idealBox != null && raw.idealBox != null) {
+                                val a = 0.50f
+                                val pi = prevSug.idealBox
+                                val ri = raw.idealBox
+                                NormalizedBox(
+                                    pi.left + (ri.left - pi.left) * a,
+                                    pi.top + (ri.top - pi.top) * a,
+                                    pi.right + (ri.right - pi.right) * a,
+                                    pi.bottom + (ri.bottom - pi.bottom) * a
+                                ).clamped()
+                            } else raw.idealBox
+                            val smoothFocusX = if (sameSubject) {
                                 (prevSug.focusX + (raw.focusX - prevSug.focusX) * 0.55f).coerceIn(0.05f, 0.95f)
                             } else raw.focusX
-                            val smoothFocusY = if (prevSug != null && !bigJump) {
+                            val smoothFocusY = if (sameSubject) {
                                 (prevSug.focusY + (raw.focusY - prevSug.focusY) * 0.55f).coerceIn(0.05f, 0.95f)
                             } else raw.focusY
-                            val keptLabels = if (raw.aiLabels.isNotEmpty()) raw.aiLabels else if (!bigJump) prevSug?.aiLabels.orEmpty() else emptyList()
-                            val keptSubject = if (runLabeler || prevSug == null || bigJump || raw.source == ScanSource.OFFLINE_AI) {
-                                raw.subjectLabel
-                            } else {
-                                prevSug.subjectLabel
+                            val keptLabels = when {
+                                raw.aiLabels.isNotEmpty() -> raw.aiLabels
+                                sameSubject -> prevSug.aiLabels
+                                else -> emptyList()
                             }
+                            val keptSubject = when {
+                                raw.aiLabels.isNotEmpty() -> raw.subjectLabel
+                                runLabeler || !sameSubject -> raw.subjectLabel
+                                else -> prevSug.subjectLabel
+                            }
+                            val keptTip = if (keptSubject != raw.subjectLabel && keptSubject.isNotBlank()) {
+                                raw.instruction.replace(raw.subjectLabel, keptSubject)
+                            } else raw.instruction
                             suggestion = raw.copy(
                                 targetBox = smoothBox,
+                                idealBox = smoothIdeal,
                                 focusX = smoothFocusX,
                                 focusY = smoothFocusY,
                                 subjectLabel = keptSubject,
+                                instruction = keptTip,
                                 aiLabels = keptLabels
                             )
 
@@ -634,7 +659,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                 }
-                delay(1100L)
+                delay(900L)
             }
         }
     }
@@ -733,23 +758,45 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun applyAutoSuggestion() {
         val sug = _state.value.autoSuggestion ?: return
+        applyScanRecommendation(sug)
+        _state.update { it.copy(autoSuggestion = null) }
+    }
+
+    private fun applyScanRecommendation(sug: ScanResult) {
         pushCameraSnapshot()
+        val s = _state.value
+        val curLens = s.activeLens?.kind ?: LensKind.WIDE
         val zoomNow = cameraController.digitalZoomRatio
-        val effKind = CompositionScanner.effectiveLensKind(_state.value.activeLens?.kind ?: LensKind.WIDE, zoomNow)
-        if (_state.value.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT && !effKind.isFront) {
-            setZoomRatio(sug.recommendedZoomRatio)
-        } else if (sug.recommendedLens == LensKind.TELEPHOTO && sug.recommendedZoomRatio > 3.2f && !effKind.isFront) {
-            setZoomRatio(sug.recommendedZoomRatio)
-        } else if (effKind != sug.recommendedLens) {
-            selectLens(sug.recommendedLens)
+        val recZoom = sug.recommendedZoomRatio
+        val needsChange = com.framedmoto.camera.vision.UniversalObjectDetector.needsLensOrZoomSwitch(
+            currentLens = curLens,
+            currentZoomRatio = zoomNow,
+            recommendedLens = sug.recommendedLens,
+            recommendedZoomRatio = recZoom
+        )
+        if (needsChange) {
+            if (curLens.isFront != sug.recommendedLens.isFront) {
+                selectLens(sug.recommendedLens)
+            } else if (s.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT && !sug.recommendedLens.isFront) {
+                val focal = com.framedmoto.camera.vision.UniversalObjectDetector.nearestPortraitFocal(recZoom)
+                if (kotlin.math.abs(focal.zoomRatio - recZoom) / focal.zoomRatio < 0.14f) {
+                    selectPortraitFocalLength(focal)
+                } else {
+                    setZoomRatio(recZoom)
+                }
+            } else {
+                setZoomRatio(recZoom)
+            }
         }
         val step = _state.value.activeLens?.evStep ?: (1f / 3f)
         if (sug.recommendedEv != 0f) {
             setEvSteps((sug.recommendedEv / step).toInt())
         }
-        _state.update { it.copy(autoSuggestion = null) }
-        val eqMm = com.framedmoto.camera.data.Edge50UltraProfile.equivalentFocalMm(sug.recommendedZoomRatio, effKind.isFront)
-        showBanner("Applied: ${sug.subjectLabel} · ${eqMm}mm")
+        val zHint = sug.zoomHintLabel
+            ?: com.framedmoto.camera.vision.UniversalObjectDetector.formatZoomHint(
+                recZoom, s.captureMode, sug.recommendedLens.isFront
+            )
+        showBanner("Applied: ${sug.subjectLabel} · $zHint")
     }
 
     fun toggleQualityMode() {
@@ -767,7 +814,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectPortraitFocalLength(focal: com.framedmoto.camera.data.PortraitFocalLength) {
-        _state.update { it.copy(portraitFocalLength = focal) }
+        _state.update { it.copy(portraitFocalLength = focal, autoSuggestion = null) }
         if (_state.value.activeLens?.kind?.isFront == true) {
             selectLens(LensKind.WIDE)
         }
@@ -1060,14 +1107,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val lens = _state.value.activeLens
         val minZ = lens?.minZoomRatio ?: 0.5f
         val maxZ = lens?.maxZoomRatio ?: 20.0f
-        val next = (cameraController.digitalZoomRatio * scaleFactor).coerceIn(minZ, maxZ)
+        val prevZoom = cameraController.digitalZoomRatio
+        val next = (prevZoom * scaleFactor).coerceIn(minZ, maxZ)
         cameraController.setZoom(next)
         _state.update { cur ->
             val synced = syncActiveLensForZoom(cur.activeLens, next)
-            val effKind = synced?.kind ?: LensKind.WIDE
+            val clearSug = kotlin.math.abs(next - prevZoom) / prevZoom.coerceAtLeast(0.5f) > 0.08f
             cur.copy(
                 activeLens = synced,
-                autoSuggestion = cur.autoSuggestion?.takeIf { it.recommendedLens != effKind || it.subjectLabel != "Wide Horizon" }
+                autoSuggestion = if (clearSug) null else cur.autoSuggestion
             )
         }
     }
@@ -1076,14 +1124,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val lens = _state.value.activeLens
         val minZ = lens?.minZoomRatio ?: 0.5f
         val maxZ = lens?.maxZoomRatio ?: 20.0f
+        val prevZoom = cameraController.digitalZoomRatio
         val clamped = zoom.coerceIn(minZ, maxZ)
         cameraController.setZoom(clamped)
         _state.update { cur ->
             val synced = syncActiveLensForZoom(cur.activeLens, clamped)
-            val effKind = synced?.kind ?: LensKind.WIDE
+            val clearSug = kotlin.math.abs(clamped - prevZoom) / prevZoom.coerceAtLeast(0.5f) > 0.08f
             cur.copy(
                 activeLens = synced,
-                autoSuggestion = cur.autoSuggestion?.takeIf { it.recommendedLens != effKind }
+                autoSuggestion = if (clearSug) null else cur.autoSuggestion
             )
         }
     }
@@ -1107,7 +1156,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             subjectLabel = "Custom Frame",
             confidence = 1f,
             source = ScanSource.MANUAL,
-            compositionRule = "Your Frame"
+            compositionRule = "Your Frame",
+            focusX = clamped.centerX,
+            focusY = clamped.centerY,
+            idealBox = clamped
         )
         _state.update { it.copy(scanResult = result, drawFrameMode = false) }
         lockTrackerOnCurrentFrame(clamped)
@@ -1123,9 +1175,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun triggerAiScan() {
         val tv = textureViewRef?.get() ?: return
         val frame = tv.getBitmap(360, 480) ?: return
-        val curLens = _state.value.activeLens?.kind ?: LensKind.WIDE
+        val snap = _state.value
+        val activeLensNow = snap.activeLens
+        val curLens = activeLensNow?.kind ?: LensKind.WIDE
+        val minZ = activeLensNow?.minZoomRatio ?: if (curLens.isFront) 1.0f else 0.5f
+        val maxZ = activeLensNow?.maxZoomRatio ?: if (curLens.isFront) 8.0f else 20.0f
         val zoomNow = cameraController.digitalZoomRatio
-        val s = _state.value.settings
+        val s = snap.settings
         val useCloud = s.useCloudAiWhenAvailable && s.geminiApiKey.isNotBlank()
 
         _state.update { it.copy(isScanning = true, drawFrameMode = false) }
@@ -1136,7 +1192,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     currentLens = curLens,
                     useCloudAi = true,
                     geminiApiKey = s.geminiApiKey,
-                    currentZoomRatio = zoomNow
+                    currentZoomRatio = zoomNow,
+                    captureMode = snap.captureMode,
+                    minZoom = minZ,
+                    maxZoom = maxZ
                 )
             } else {
                 com.framedmoto.camera.vision.OfflineFrameAi.analyzeLiveFrame(
@@ -1147,13 +1206,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     hasShakeRisk = _state.value.shakeWarning != null,
                     iso = cameraController.lastObservedIso,
                     runImageLabeler = true,
-                    isPortraitMode = _state.value.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT
+                    isPortraitMode = snap.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT,
+                    minZoom = minZ,
+                    maxZoom = maxZ
                 ) ?: CompositionScanner.scan(
                     frame = frame,
                     currentLens = curLens,
                     useCloudAi = false,
                     geminiApiKey = "",
-                    currentZoomRatio = zoomNow
+                    currentZoomRatio = zoomNow,
+                    captureMode = snap.captureMode,
+                    minZoom = minZ,
+                    maxZoom = maxZ
                 )
             }
             frame.recycle()
@@ -1179,28 +1243,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun applyScanLensSuggestion() {
         val scan = _state.value.scanResult ?: return
-        pushCameraSnapshot()
-        if (_state.value.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT &&
-            _state.value.activeLens?.kind?.isFront != true
-        ) {
-            setZoomRatio(scan.recommendedZoomRatio)
-        } else if (scan.recommendedLens == LensKind.TELEPHOTO &&
-            scan.recommendedZoomRatio > 3.2f &&
-            _state.value.activeLens?.kind?.isFront != true
-        ) {
-            setZoomRatio(scan.recommendedZoomRatio)
-        } else {
-            selectLens(scan.recommendedLens)
-        }
-        val step = _state.value.activeLens?.evStep ?: (1f / 3f)
-        if (scan.recommendedEv != 0f) {
-            setEvSteps((scan.recommendedEv / step).toInt())
-        }
-        val eqMm = com.framedmoto.camera.data.Edge50UltraProfile.equivalentFocalMm(
-            scan.recommendedZoomRatio,
-            _state.value.activeLens?.kind?.isFront == true
-        )
-        showBanner("Switched to ${eqMm}mm")
+        applyScanRecommendation(scan)
     }
 
     fun clearScan() {
