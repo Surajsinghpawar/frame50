@@ -34,7 +34,7 @@ object BestFrameScorer {
         if (frames.isEmpty()) return@withContext emptyList()
 
         val options = FaceDetectorOptions.Builder()
-            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+            .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
             .setClassificationMode(FaceDetectorOptions.CLASSIFICATION_MODE_ALL)
             .setMinFaceSize(0.08f)
             .build()
@@ -42,7 +42,7 @@ object BestFrameScorer {
 
         try {
             val scored = frames.mapIndexed { idx, frame ->
-                val bmp = decodeScaled(frame.filePath, maxEdge = 960)
+                val bmp = decodeScaled(frame.filePath, maxEdge = 640)
                 val updatedScore = if (bmp != null) {
                     try {
                         scoreBitmapWithFaces(bmp, frame.score.motionStabilityScore, detector)

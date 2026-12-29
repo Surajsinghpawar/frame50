@@ -117,6 +117,19 @@ fun BurstPickerScreen(
                     fontFamily = FontFamily.Monospace
                 )
             }
+            Text(
+                "SHOOT",
+                color = FrameColors.Bg,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(FrameColors.Amber)
+                    .clickable(onClick = onBack)
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            )
+            Spacer(Modifier.width(6.dp))
         }
 
         // Large Selected Frame Preview

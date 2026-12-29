@@ -147,6 +147,9 @@ fun CameraScreen(
     onSetManualFocus: (Float?) -> Unit,
     onSetWhiteBalance: (WhiteBalancePreset) -> Unit,
     onToggleRaw: () -> Unit,
+    onToggleSingleBurst: () -> Unit = {},
+    onOpenRecentBurst: () -> Unit = {},
+    onDismissRecentBurst: () -> Unit = {},
     onCapture: () -> Unit,
     onOpenLibrary: () -> Unit,
     onOpenInspector: () -> Unit,
@@ -173,16 +176,31 @@ fun CameraScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Top minimal telemetry bar
+        // Top minimal telemetry bar (clean, balanced spacing; Camera2 Inspector lives in Settings)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(horizontal = 10.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onCycleFlash) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(if (state.flashMode == FlashMode.OFF) FrameColors.SurfaceHigh else FrameColors.Amber.copy(alpha = 0.2f))
+                        .border(
+                            0.7.dp,
+                            if (state.flashMode == FlashMode.OFF) FrameColors.Border else FrameColors.Amber,
+                            CircleShape
+                        )
+                        .clickable(onClick = onCycleFlash),
+                    contentAlignment = Alignment.Center
+                ) {
                     Icon(
                         when (state.flashMode) {
                             FlashMode.OFF -> Icons.Rounded.FlashOff
@@ -192,22 +210,22 @@ fun CameraScreen(
                         },
                         contentDescription = "Flash",
                         tint = if (state.flashMode == FlashMode.OFF) FrameColors.Cream else FrameColors.Amber,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                 }
                 Text(
                     state.aspectRatio.label,
                     color = FrameColors.Cream,
-                    fontSize = 11.sp,
+                    fontSize = 10.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(FrameColors.SurfaceHigh)
+                        .border(0.7.dp, FrameColors.Border, RoundedCornerShape(8.dp))
                         .clickable(onClick = onCycleAspect)
-                        .padding(horizontal = 8.dp, vertical = 4.dp)
+                        .padding(horizontal = 9.dp, vertical = 6.dp)
                 )
-                Spacer(Modifier.width(5.dp))
                 Text(
                     state.qualityMode.label,
                     color = if (state.qualityMode == CaptureQualityMode.QUALITY) FrameColors.Bg else FrameColors.Cream,
@@ -215,14 +233,18 @@ fun CameraScreen(
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(
                             if (state.qualityMode == CaptureQualityMode.QUALITY) FrameColors.Amber else FrameColors.SurfaceHigh
                         )
+                        .border(
+                            0.7.dp,
+                            if (state.qualityMode == CaptureQualityMode.QUALITY) FrameColors.Amber else FrameColors.Border,
+                            RoundedCornerShape(8.dp)
+                        )
                         .clickable(onClick = onToggleQualityMode)
-                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
                 )
-                Spacer(Modifier.width(5.dp))
                 Text(
                     if (state.rawEnabled) "DNG" else "JPG",
                     color = if (state.rawEnabled) FrameColors.Bg else FrameColors.Muted,
@@ -230,18 +252,27 @@ fun CameraScreen(
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(if (state.rawEnabled) FrameColors.Mint else FrameColors.SurfaceHigh)
+                        .border(
+                            0.7.dp,
+                            if (state.rawEnabled) FrameColors.Mint else FrameColors.Border,
+                            RoundedCornerShape(8.dp)
+                        )
                         .clickable(onClick = onToggleRaw)
-                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                        .padding(horizontal = 8.dp, vertical = 6.dp)
                 )
-                Spacer(Modifier.width(5.dp))
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(RoundedCornerShape(8.dp))
                         .background(if (state.timerMode != TimerMode.OFF) FrameColors.Amber else FrameColors.SurfaceHigh)
+                        .border(
+                            0.7.dp,
+                            if (state.timerMode != TimerMode.OFF) FrameColors.Amber else FrameColors.Border,
+                            RoundedCornerShape(8.dp)
+                        )
                         .clickable(onClick = onCycleTimer)
-                        .padding(horizontal = 6.dp, vertical = 4.dp),
+                        .padding(horizontal = 7.dp, vertical = 6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
@@ -261,29 +292,44 @@ fun CameraScreen(
                 }
             }
 
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconButton(onClick = onCycleGrid) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(if (state.gridMode == GridMode.OFF) FrameColors.SurfaceHigh else FrameColors.Amber.copy(alpha = 0.2f))
+                        .border(
+                            0.7.dp,
+                            if (state.gridMode == GridMode.OFF) FrameColors.Border else FrameColors.Amber,
+                            CircleShape
+                        )
+                        .clickable(onClick = onCycleGrid),
+                    contentAlignment = Alignment.Center
+                ) {
                     Icon(
                         Icons.Rounded.GridOn,
                         contentDescription = "Grid",
                         tint = if (state.gridMode == GridMode.OFF) FrameColors.Muted else FrameColors.Amber,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                 }
-                IconButton(onClick = onOpenInspector) {
-                    Icon(
-                        Icons.Rounded.Memory,
-                        contentDescription = "Camera2 Inspector",
-                        tint = FrameColors.Cream,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-                IconButton(onClick = onOpenSettings) {
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clip(CircleShape)
+                        .background(FrameColors.SurfaceHigh)
+                        .border(0.7.dp, FrameColors.Border, CircleShape)
+                        .clickable(onClick = onOpenSettings),
+                    contentAlignment = Alignment.Center
+                ) {
                     Icon(
                         Icons.Rounded.Settings,
                         contentDescription = "Settings",
                         tint = FrameColors.Cream,
-                        modifier = Modifier.size(20.dp)
+                        modifier = Modifier.size(17.dp)
                     )
                 }
             }
@@ -1056,34 +1102,79 @@ fun CameraScreen(
                     }
                 }
 
-                // Live Burst Capture Progress Overlay
+                // Compact top-center Burst Capture Progress Pill (keeps center viewfinder unobstructed!)
                 state.burstProgress?.let { bp ->
                     Column(
                         modifier = Modifier
-                            .align(Alignment.Center)
-                            .background(FrameColors.OverlayDark, RoundedCornerShape(14.dp))
-                            .border(1.dp, FrameColors.Amber, RoundedCornerShape(14.dp))
-                            .padding(horizontal = 18.dp, vertical = 12.dp),
+                            .align(Alignment.TopCenter)
+                            .padding(top = 48.dp)
+                            .background(FrameColors.OverlayDark.copy(alpha = 0.90f), RoundedCornerShape(16.dp))
+                            .border(1.dp, FrameColors.Amber, RoundedCornerShape(16.dp))
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Text(
                             bp.statusText,
                             color = FrameColors.Cream,
-                            fontSize = 12.sp,
+                            fontSize = 10.5.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold
                         )
-                        Spacer(Modifier.height(8.dp))
+                        Spacer(Modifier.height(5.dp))
                         val frac = if (bp.total > 0) (bp.captured.toFloat() / bp.total).coerceIn(0f, 1f) else 0f
                         androidx.compose.material3.LinearProgressIndicator(
                             progress = { frac },
                             color = FrameColors.Amber,
                             trackColor = FrameColors.SurfaceHigh,
                             modifier = Modifier
-                                .width(170.dp)
-                                .height(5.dp)
-                                .clip(RoundedCornerShape(3.dp))
+                                .width(136.dp)
+                                .height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
                         )
+                    }
+                }
+
+                // Floating non-blocking Post-Burst action pill ("BEST 86 · PICK 5 →")
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.recentBurstPill != null && state.burstProgress == null,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 48.dp)
+                ) {
+                    state.recentBurstPill?.let { pill ->
+                        Row(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(18.dp))
+                                .background(FrameColors.Mint)
+                                .clickable(onClick = onOpenRecentBurst)
+                                .padding(start = 12.dp, end = 8.dp, top = 6.dp, bottom = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                Icons.Rounded.AutoAwesome,
+                                contentDescription = null,
+                                tint = FrameColors.Bg,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                pill,
+                                color = FrameColors.Bg,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Icon(
+                                Icons.Rounded.Close,
+                                contentDescription = "Dismiss",
+                                tint = FrameColors.Bg.copy(alpha = 0.72f),
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clickable(onClick = onDismissRecentBurst)
+                            )
+                        }
                     }
                 }
 
@@ -1099,12 +1190,13 @@ fun CameraScreen(
                     Text(
                         msg,
                         color = if (state.cameraError != null) FrameColors.Danger else FrameColors.Cream,
-                        fontSize = 11.sp,
+                        fontSize = 10.5.sp,
                         fontFamily = FontFamily.Monospace,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
-                            .padding(bottom = if (showAutoCard) 68.dp else 12.dp)
-                            .background(FrameColors.OverlayDark.copy(alpha = 0.88f), RoundedCornerShape(8.dp))
+                            .padding(bottom = if (showAutoCard) 80.dp else 12.dp)
+                            .background(FrameColors.OverlayDark.copy(alpha = 0.90f), RoundedCornerShape(10.dp))
+                            .border(0.6.dp, FrameColors.Border, RoundedCornerShape(10.dp))
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }
@@ -1496,7 +1588,11 @@ fun CameraScreen(
                     .size(48.dp)
                     .clip(RoundedCornerShape(10.dp))
                     .background(FrameColors.SurfaceHigh)
-                    .border(1.dp, FrameColors.Border, RoundedCornerShape(10.dp))
+                    .border(
+                        1.dp,
+                        if (state.backgroundSaveCount > 0) FrameColors.Amber else FrameColors.Border,
+                        RoundedCornerShape(10.dp)
+                    )
                     .clickable(onClick = onOpenLibrary),
                 contentAlignment = Alignment.Center
             ) {
@@ -1510,6 +1606,20 @@ fun CameraScreen(
                     )
                 } else {
                     Icon(Icons.Rounded.PhotoLibrary, contentDescription = "Library", tint = FrameColors.Cream)
+                }
+                if (state.backgroundSaveCount > 0) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(FrameColors.OverlayDark.copy(alpha = 0.55f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator(
+                            color = FrameColors.Amber,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
                 }
             }
 
@@ -1530,7 +1640,7 @@ fun CameraScreen(
                 )
             }
 
-            // Shutter Button (lights up Mint when aligned + level)
+            // Shutter Button (lights up Mint when aligned + level, shows live count while bursting)
             Box(
                 modifier = Modifier
                     .size(72.dp)
@@ -1546,8 +1656,20 @@ fun CameraScreen(
                         .background(
                             if (state.isCapturing) FrameColors.Amber else shutterGlowColor,
                             CircleShape
+                        ),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val bp = state.burstProgress
+                    if (bp != null && bp.total > 0) {
+                        Text(
+                            "${bp.captured}/${bp.total}",
+                            color = FrameColors.Bg,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold
                         )
-                )
+                    }
+                }
             }
 
             // Front 21mm PDAF Selfie flip
@@ -1567,7 +1689,11 @@ fun CameraScreen(
                 )
             }
 
-            // Dynamic active capture mode badge
+            // Interactive Capture Mode Badge (tap to toggle instant 1× PHOTO ↔ fast ×N BURST right from camera!)
+            val canToggleSingleBurst = state.captureMode == CaptureMode.PHOTO &&
+                !state.rawEnabled &&
+                !state.settings.exposureBracketHdrEnabled &&
+                !(state.settings.multiFrameSuperResZoomEnabled && state.currentZoomRatio >= 2.5f)
             val (badgeTop, badgeBot, badgeColor) = when {
                 state.captureMode == CaptureMode.NIGHT -> Triple("6×", "NIGHT", FrameColors.Mint)
                 state.captureMode == CaptureMode.PORTRAIT -> Triple(String.format(Locale.US, "f/%.1f", state.portraitFStop), state.portraitLighting.shortLabel, FrameColors.Mint)
@@ -1575,11 +1701,23 @@ fun CameraScreen(
                 state.rawEnabled -> Triple("DNG", "SINGLE", FrameColors.Mint)
                 state.settings.exposureBracketHdrEnabled -> Triple("3×EV", "HDR", FrameColors.Amber)
                 state.settings.multiFrameSuperResZoomEnabled && state.currentZoomRatio >= 2.5f -> Triple("4×", "MF-SR", FrameColors.Mint)
+                state.settings.singleShotMode -> Triple("1×", "PHOTO", FrameColors.Mint)
                 else -> Triple("×${state.settings.burstFrameCount}", "BURST", FrameColors.Amber)
             }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.width(48.dp)
+                verticalArrangement = Arrangement.Center,
+                modifier = Modifier
+                    .width(52.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (canToggleSingleBurst) FrameColors.SurfaceHigh else Color.Transparent)
+                    .border(
+                        if (canToggleSingleBurst) 0.8.dp else 0.dp,
+                        if (canToggleSingleBurst) badgeColor.copy(alpha = 0.55f) else Color.Transparent,
+                        RoundedCornerShape(10.dp)
+                    )
+                    .clickable(enabled = canToggleSingleBurst && !state.isCapturing, onClick = onToggleSingleBurst)
+                    .padding(vertical = 6.dp)
             ) {
                 Text(
                     badgeTop,
@@ -1591,7 +1729,7 @@ fun CameraScreen(
                 Text(
                     badgeBot,
                     color = FrameColors.Muted,
-                    fontSize = 8.sp,
+                    fontSize = 7.5.sp,
                     fontFamily = FontFamily.Monospace
                 )
             }

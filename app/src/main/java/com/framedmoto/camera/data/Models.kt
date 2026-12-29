@@ -403,7 +403,9 @@ data class AppSettings(
     val multiFrameSuperResZoomEnabled: Boolean = false,
     val autoSceneEnhanceEnabled: Boolean = true,
     val shakeAndLowLightWarningsEnabled: Boolean = true,
-    val autoOfflineSceneSuggestEnabled: Boolean = true
+    val autoOfflineSceneSuggestEnabled: Boolean = true,
+    val singleShotMode: Boolean = false,
+    val autoOpenBurstPicker: Boolean = false
 ) {
     companion object {
         val BURST_OPTIONS = listOf(10, 15, 20, 30, 50)

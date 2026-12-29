@@ -30,7 +30,9 @@ class SettingsStore(context: Context) {
             multiFrameSuperResZoomEnabled = prefs.getBoolean("adv_mf_sr_zoom", false),
             autoSceneEnhanceEnabled = prefs.getBoolean("adv_scene_enhance", true),
             shakeAndLowLightWarningsEnabled = prefs.getBoolean("adv_warnings", true),
-            autoOfflineSceneSuggestEnabled = prefs.getBoolean("auto_offline_suggest", true)
+            autoOfflineSceneSuggestEnabled = prefs.getBoolean("auto_offline_suggest", true),
+            singleShotMode = prefs.getBoolean("single_shot_mode", false),
+            autoOpenBurstPicker = prefs.getBoolean("auto_open_burst_picker", false)
         )
     }
 
@@ -52,6 +54,8 @@ class SettingsStore(context: Context) {
             .putBoolean("adv_scene_enhance", settings.autoSceneEnhanceEnabled)
             .putBoolean("adv_warnings", settings.shakeAndLowLightWarningsEnabled)
             .putBoolean("auto_offline_suggest", settings.autoOfflineSceneSuggestEnabled)
+            .putBoolean("single_shot_mode", settings.singleShotMode)
+            .putBoolean("auto_open_burst_picker", settings.autoOpenBurstPicker)
             .apply()
     }
 }

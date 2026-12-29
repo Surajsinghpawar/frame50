@@ -96,6 +96,9 @@ data class CameraUiState(
     val isLevel: Boolean = true,
     val isCapturing: Boolean = false,
     val burstProgress: com.framedmoto.camera.data.BurstProgress? = null,
+    val backgroundSaveCount: Int = 0,
+    val recentBurstRecord: CapturedPhotoRecord? = null,
+    val recentBurstPill: String? = null,
     val activeRecord: CapturedPhotoRecord? = null,
     val libraryRecords: List<CapturedPhotoRecord> = emptyList(),
     val canUndoRecord: Boolean = false,
@@ -134,6 +137,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var timerJob: Job? = null
     private var proTelemetryJob: Job? = null
     private var autoSuggestJob: Job? = null
+    private var recentBurstPillJob: Job? = null
     private var autoSuggestTick: Int = 0
     private var lastAiAutoFocusMs: Long = 0L
 
@@ -1386,10 +1390,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Single-shot path for RAW+JPEG (or Advanced #2 RAW-assisted fallback) and Ultra HDR (JPEG_R)
+        // Single-shot path for Single Mode, RAW+JPEG (or Advanced #2 RAW-assisted fallback), and Ultra HDR (JPEG_R)
         val wantRawCapture = _state.value.rawEnabled ||
             (settingsSnap.rawBurstMergeEnabled && _state.value.activeLens?.supportsRaw == true && activeMode == com.framedmoto.camera.data.CaptureMode.PHOTO)
         val isSingleShotMode = wantRawCapture ||
+            settingsSnap.singleShotMode ||
             activeMode == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR
         if (isSingleShotMode) {
             if (wantRawCapture && !cameraController.rawEnabled) {
@@ -1428,9 +1433,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         if (!_state.value.settings.autoOpenDevelop) {
                             val modeTag = when {
                                 frame.specs.isUltraHdr -> "Ultra HDR 10-bit"
-                                else -> "DNG+JPEG"
+                                wantRawCapture -> "DNG+JPEG"
+                                else -> "Shot"
                             }
-                            showBanner("Saved $modeTag ${frame.specs.lensName} ${frame.specs.focalEqMm}mm")
+                            showBanner("Saved $modeTag · ${frame.specs.lensName} ${frame.specs.focalEqMm}mm")
                         }
                     }.onFailure { err ->
                         _state.update { it.copy(isCapturing = false, burstProgress = null) }
@@ -1441,8 +1447,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Default: OOM-safe burst capture (10/15/20/30/50 frames, default 15; keeps only top 5 full-size)
+        // Fast OOM-safe burst capture (10/15/20/30/50 frames; keeps top 5 full-size, saves & ranks in background)
         val count = _state.value.settings.burstFrameCount.coerceIn(10, 50)
+        val captureAspect = _state.value.aspectRatio
+        val captureStamp = _state.value.settings.defaultDateStamp
+        val autoOpenPicker = _state.value.settings.autoOpenBurstPicker
         _state.update {
             it.copy(
                 isCapturing = true,
@@ -1450,7 +1459,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     captured = 0,
                     total = count,
                     keptTopCount = 0,
-                    statusText = "Starting burst 0/$count…"
+                    statusText = "BURST 0/$count"
                 )
             )
         }
@@ -1465,67 +1474,105 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             captured = captured,
                             total = total,
                             keptTopCount = kept,
-                            statusText = "Burst $captured/$total · Top $kept kept"
+                            statusText = "BURST $captured/$total · TOP $kept"
                         )
                     )
                 }
             },
             onComplete = { result ->
-                viewModelScope.launch {
-                    result.onSuccess { burstResult ->
-                        _state.update {
-                            it.copy(
-                                burstProgress = com.framedmoto.camera.data.BurstProgress(
-                                    captured = burstResult.totalCaptured,
-                                    total = burstResult.totalRequested,
-                                    keptTopCount = burstResult.topCandidates.size,
-                                    statusText = "Saving top ${burstResult.topCandidates.size}…"
-                                )
-                            )
-                        }
-                        val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
-                            aspectCrop = _state.value.aspectRatio,
-                            showDateStamp = _state.value.settings.defaultDateStamp,
-                            seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                // Immediately unlock shutter so user can snap the next shot right away!
+                result.onSuccess { burstResult ->
+                    _state.update {
+                        it.copy(
+                            isCapturing = false,
+                            burstProgress = null,
+                            backgroundSaveCount = it.backgroundSaveCount + 1
                         )
-                        val savedRecord = photoRepository.saveBurstCapture(burstResult, defaultRecipe)
-                        // Step 2: Re-rank top 5 with Laplacian, directional motion blur & ML Kit face detection
-                        val rankedFrames = com.framedmoto.camera.vision.BestFrameScorer.rankTopFrames(
-                            savedRecord.burstFrames
-                        ) { done, total ->
-                            _state.update {
-                                it.copy(
-                                    burstProgress = com.framedmoto.camera.data.BurstProgress(
-                                        captured = done,
-                                        total = total,
-                                        keptTopCount = total,
-                                        statusText = "Scoring faces & sharpness $done/$total…"
-                                    )
+                    }
+                    viewModelScope.launch {
+                        try {
+                            val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                                aspectCrop = captureAspect,
+                                showDateStamp = captureStamp,
+                                seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                            )
+                            val savedRecord = photoRepository.saveBurstCapture(burstResult, defaultRecipe)
+                            // Fast ML Kit face/eye/smile + directional blur re-ranking in background
+                            val rankedFrames = com.framedmoto.camera.vision.BestFrameScorer.rankTopFrames(
+                                savedRecord.burstFrames
+                            )
+                            val record = photoRepository.updateBurstRanking(savedRecord, rankedFrames)
+                            val best = rankedFrames.firstOrNull()
+                            val bestScore = best?.score?.totalScore?.toInt() ?: 0
+                            val faceNote = if ((best?.score?.faceCount ?: 0) > 0) " · ${best?.score?.faceCount}F" else ""
+                            val pillText = "BEST $bestScore$faceNote · PICK ${rankedFrames.size}"
+
+                            _state.update { cur ->
+                                val shouldAutoOpen = autoOpenPicker &&
+                                    rankedFrames.size > 1 &&
+                                    cur.screen == AppScreen.CAMERA &&
+                                    !cur.isCapturing
+                                cur.copy(
+                                    backgroundSaveCount = (cur.backgroundSaveCount - 1).coerceAtLeast(0),
+                                    activeRecord = record,
+                                    recentBurstRecord = if (!shouldAutoOpen && rankedFrames.size > 1) record else null,
+                                    recentBurstPill = if (!shouldAutoOpen && rankedFrames.size > 1) pillText else null,
+                                    screen = if (shouldAutoOpen) AppScreen.BURST_PICKER else cur.screen
                                 )
                             }
+                            refreshLibrary()
+                            if (!autoOpenPicker && rankedFrames.size > 1) {
+                                recentBurstPillJob?.cancel()
+                                recentBurstPillJob = viewModelScope.launch {
+                                    delay(6500L)
+                                    _state.update { it.copy(recentBurstPill = null) }
+                                }
+                            } else if (rankedFrames.size <= 1) {
+                                showBanner("Saved ${burstResult.totalCaptured}/${burstResult.totalRequested} · Best $bestScore")
+                            }
+                        } catch (t: Throwable) {
+                            _state.update {
+                                it.copy(backgroundSaveCount = (it.backgroundSaveCount - 1).coerceAtLeast(0))
+                            }
+                            showBanner("Burst save error: ${t.message}")
                         }
-                        val record = photoRepository.updateBurstRanking(savedRecord, rankedFrames)
-                        val best = rankedFrames.firstOrNull()
-                        val bestScore = best?.score?.totalScore?.toInt() ?: 0
-                        val faceNote = if ((best?.score?.faceCount ?: 0) > 0) " · ${best?.score?.faceCount} face(s)" else ""
-                        _state.update {
-                            it.copy(
-                                isCapturing = false,
-                                burstProgress = null,
-                                activeRecord = record,
-                                screen = if (rankedFrames.size > 1) AppScreen.BURST_PICKER
-                                else if (it.settings.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
-                            )
-                        }
-                        refreshLibrary()
-                        showBanner("Burst ${burstResult.totalCaptured}/${burstResult.totalRequested} · Best $bestScore$faceNote")
-                    }.onFailure { err ->
-                        _state.update { it.copy(isCapturing = false, burstProgress = null) }
-                        showBanner("Burst failed: ${err.message}")
                     }
+                }.onFailure { err ->
+                    _state.update { it.copy(isCapturing = false, burstProgress = null) }
+                    showBanner("Burst failed: ${err.message}")
                 }
             }
         )
+    }
+
+    fun toggleSingleBurstMode() {
+        val cur = _state.value.settings
+        val next = cur.copy(singleShotMode = !cur.singleShotMode)
+        settingsStore.save(next)
+        _state.update { it.copy(settings = next) }
+        showBanner(
+            if (next.singleShotMode) "Single-shot mode (instant)"
+            else "Fast Burst ×${next.burstFrameCount} (keeps top 5)"
+        )
+    }
+
+    fun openRecentBurstPicker() {
+        val rec = _state.value.recentBurstRecord ?: _state.value.activeRecord ?: return
+        if (rec.burstFrames.size > 1) {
+            recentBurstPillJob?.cancel()
+            _state.update {
+                it.copy(
+                    activeRecord = rec,
+                    recentBurstPill = null,
+                    screen = AppScreen.BURST_PICKER
+                )
+            }
+        }
+    }
+
+    fun dismissRecentBurstPill() {
+        recentBurstPillJob?.cancel()
+        _state.update { it.copy(recentBurstPill = null) }
     }
 
     fun selectBurstFrame(frame: com.framedmoto.camera.data.BurstSavedFrame) {

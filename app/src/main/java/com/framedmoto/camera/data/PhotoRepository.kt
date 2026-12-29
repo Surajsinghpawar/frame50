@@ -465,7 +465,11 @@ class PhotoRepository(private val context: Context) {
         burstResult.topCandidates.forEachIndexed { idx, cand ->
             val target = File(burstDir, "frame_$idx.jpg")
             val thumb = File(burstDir, "thumb_$idx.jpg")
-            cand.tempFile.copyTo(target, overwrite = true)
+            // Fast O(1) rename on same cache/files volume; fallback to copy if needed
+            if (!cand.tempFile.renameTo(target)) {
+                cand.tempFile.copyTo(target, overwrite = true)
+                cand.tempFile.delete()
+            }
             bakeExifRotationIfNeeded(target)
             createThumbnail(target, thumb, maxEdge = 360)
             savedFrames.add(
@@ -478,8 +482,6 @@ class PhotoRepository(private val context: Context) {
                     shutterLabel = cand.shutterLabel
                 )
             )
-            // Delete temp file right after safe copy
-            cand.tempFile.delete()
         }
         // Remove empty temp burst folder
         burstResult.topCandidates.firstOrNull()?.tempFile?.parentFile?.deleteRecursively()
@@ -513,10 +515,14 @@ class PhotoRepository(private val context: Context) {
     ): CapturedPhotoRecord = withContext(Dispatchers.IO) {
         if (rankedFrames.isEmpty()) return@withContext record
         val dir = File(capturesDir, record.id)
+        val prevBestPath = record.burstFrames.firstOrNull()?.filePath
         val best = rankedFrames.first()
-        val originalFile = File(dir, "original.jpg")
-        File(best.filePath).copyTo(originalFile, overwrite = true)
-        createThumbnail(originalFile, File(dir, "thumb.jpg"), maxEdge = 480)
+        // Only rewrite original.jpg & thumb.jpg if ML Kit face ranking promoted a different winner
+        if (best.filePath != prevBestPath) {
+            val originalFile = File(dir, "original.jpg")
+            File(best.filePath).copyTo(originalFile, overwrite = true)
+            createThumbnail(originalFile, File(dir, "thumb.jpg"), maxEdge = 480)
+        }
         val updatedSpecs = record.specs.copy(iso = best.iso, shutterLabel = best.shutterLabel)
         val updated = record.copy(
             specs = updatedSpecs,

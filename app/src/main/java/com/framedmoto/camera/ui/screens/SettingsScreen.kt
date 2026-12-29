@@ -65,6 +65,8 @@ fun SettingsScreen(
     var autoSceneEnhance by remember(settings) { mutableStateOf(settings.autoSceneEnhanceEnabled) }
     var shakeWarnings by remember(settings) { mutableStateOf(settings.shakeAndLowLightWarningsEnabled) }
     var autoOfflineSuggest by remember(settings) { mutableStateOf(settings.autoOfflineSceneSuggestEnabled) }
+    var singleShotMode by remember(settings) { mutableStateOf(settings.singleShotMode) }
+    var autoOpenBurstPicker by remember(settings) { mutableStateOf(settings.autoOpenBurstPicker) }
 
     Column(
         modifier = Modifier
@@ -205,6 +207,18 @@ fun SettingsScreen(
                     }
                 }
                 Spacer(Modifier.height(10.dp))
+                ToggleRow(
+                    title = "Single-Shot Mode (instant)",
+                    subtitle = "Shoot 1 fast frame per tap (also toggleable from the camera screen)",
+                    checked = singleShotMode,
+                    onCheckedChange = { singleShotMode = it }
+                )
+                ToggleRow(
+                    title = "Auto-open Burst Picker after burst",
+                    subtitle = "Off = keep shooting nonstop & tap PICK 5 pill when ready",
+                    checked = autoOpenBurstPicker,
+                    onCheckedChange = { autoOpenBurstPicker = it }
+                )
                 ToggleRow(
                     title = "Capture RAW (DNG) + JPEG",
                     subtitle = "Single-shot DNG sidecar when Camera2 exposes RAW_SENSOR",
@@ -385,7 +399,9 @@ fun SettingsScreen(
                             multiFrameSuperResZoomEnabled = mfSrZoom,
                             autoSceneEnhanceEnabled = autoSceneEnhance,
                             shakeAndLowLightWarningsEnabled = shakeWarnings,
-                            autoOfflineSceneSuggestEnabled = autoOfflineSuggest
+                            autoOfflineSceneSuggestEnabled = autoOfflineSuggest,
+                            singleShotMode = singleShotMode,
+                            autoOpenBurstPicker = autoOpenBurstPicker
                         )
                     )
                     onBack()

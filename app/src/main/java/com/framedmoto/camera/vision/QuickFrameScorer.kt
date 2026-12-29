@@ -31,8 +31,8 @@ class QuickFrameScorer {
 
     fun scoreJpegBytes(jpegBytes: ByteArray): BurstFrameScore {
         val opts = BitmapFactory.Options().apply {
-            inSampleSize = 16 // ~256x192 on 4096x3072 Edge 50 Ultra frames (~192 KB RAM)
-            inPreferredConfig = Bitmap.Config.ARGB_8888
+            inSampleSize = 16 // ~256x192 on 4096x3072 Edge 50 Ultra frames (~96 KB RAM in RGB_565)
+            inPreferredConfig = Bitmap.Config.RGB_565
         }
         val preview = BitmapFactory.decodeByteArray(jpegBytes, 0, jpegBytes.size, opts)
             ?: return BurstFrameScore()
