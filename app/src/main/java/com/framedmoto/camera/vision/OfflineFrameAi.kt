@@ -9,7 +9,9 @@ import com.framedmoto.camera.data.ScanResult
 import com.framedmoto.camera.data.ScanSource
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
 import com.google.mlkit.vision.face.FaceDetectorOptions
+import com.google.mlkit.vision.label.ImageLabeler
 import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import kotlinx.coroutines.Dispatchers
@@ -28,8 +30,46 @@ import kotlin.math.min
  * 2) ML Kit Face Detection (16.1.7) -> pinpoints exact face/eye focus coordinates & Portrait headroom
  * 3) Laplacian local sharpness & exposure map -> measures whether the AI subject is actually in focus,
  *    scores true FrameReadiness (OPTIMAL green / ADJUST amber / POOR red), and guides AF targeting.
+ *
+ * ML Kit clients are cached as lazy singletons to avoid per-tick TFLite/XNNPack model reload churn
+ * (which previously caused ~700MB native heap allocation & GC stalls during live preview).
  */
 object OfflineFrameAi {
+
+    private val clientLock = Any()
+    @Volatile private var cachedFaceDetector: FaceDetector? = null
+    @Volatile private var cachedImageLabeler: ImageLabeler? = null
+
+    private fun faceDetector(): FaceDetector {
+        cachedFaceDetector?.let { return it }
+        synchronized(clientLock) {
+            cachedFaceDetector?.let { return it }
+            val opts = FaceDetectorOptions.Builder()
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
+                .setMinFaceSize(0.07f)
+                .build()
+            return FaceDetection.getClient(opts).also { cachedFaceDetector = it }
+        }
+    }
+
+    private fun imageLabeler(): ImageLabeler {
+        cachedImageLabeler?.let { return it }
+        synchronized(clientLock) {
+            cachedImageLabeler?.let { return it }
+            val opts = ImageLabelerOptions.Builder().setConfidenceThreshold(0.50f).build()
+            return ImageLabeling.getClient(opts).also { cachedImageLabeler = it }
+        }
+    }
+
+    /** Release cached ML Kit native interpreters (call on ViewModel teardown if desired). */
+    fun releaseClients() {
+        synchronized(clientLock) {
+            cachedFaceDetector?.let { runCatching { it.close() } }
+            cachedFaceDetector = null
+            cachedImageLabeler?.let { runCatching { it.close() } }
+            cachedImageLabeler = null
+        }
+    }
 
     data class FaceHint(
         val box: NormalizedBox,
@@ -320,17 +360,12 @@ object OfflineFrameAi {
 
     private suspend fun detectFaces(frame: Bitmap): List<FaceHint> =
         suspendCancellableCoroutine { cont ->
-            val opts = FaceDetectorOptions.Builder()
-                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-                .setMinFaceSize(0.07f)
-                .build()
-            val detector = FaceDetection.getClient(opts)
+            val detector = faceDetector()
             val input = InputImage.fromBitmap(frame, 0)
             val fw = frame.width.coerceAtLeast(1).toFloat()
             val fh = frame.height.coerceAtLeast(1).toFloat()
             detector.process(input)
                 .addOnSuccessListener { faces ->
-                    runCatching { detector.close() }
                     val hints = faces.map { f ->
                         val r = f.boundingBox
                         val nb = NormalizedBox(r.left / fw, r.top / fh, r.right / fw, r.bottom / fh).clamped()
@@ -343,24 +378,20 @@ object OfflineFrameAi {
                     if (cont.isActive) cont.resume(hints)
                 }
                 .addOnFailureListener {
-                    runCatching { detector.close() }
                     if (cont.isActive) cont.resume(emptyList())
                 }
         }
 
     private suspend fun detectTopLabels(frame: Bitmap): List<Pair<String, Float>> =
         suspendCancellableCoroutine { cont ->
-            val opts = ImageLabelerOptions.Builder().setConfidenceThreshold(0.50f).build()
-            val labeler = ImageLabeling.getClient(opts)
+            val labeler = imageLabeler()
             val input = InputImage.fromBitmap(frame, 0)
             labeler.process(input)
                 .addOnSuccessListener { labels ->
-                    runCatching { labeler.close() }
                     val sorted = labels.sortedByDescending { it.confidence }.take(5).map { it.text to it.confidence }
                     if (cont.isActive) cont.resume(sorted)
                 }
                 .addOnFailureListener {
-                    runCatching { labeler.close() }
                     if (cont.isActive) cont.resume(emptyList())
                 }
         }

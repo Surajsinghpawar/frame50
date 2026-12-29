@@ -25,6 +25,10 @@ class LevelSensorManager(
     private var smoothedPitch = 0f
     private val alpha = 0.16f
 
+    /** Snapped display/EXIF device rotation in degrees (0, 90, 180, 270). */
+    @Volatile var deviceRotationDeg: Int = 0
+        private set
+
     fun start() {
         accelSensor?.let {
             sensorManager.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
@@ -44,6 +48,17 @@ class LevelSensorManager(
         val roll = Math.toDegrees(atan2(-x.toDouble(), y.toDouble())).toFloat()
         val normXY = sqrt((x * x + y * y).toDouble()).toFloat().coerceAtLeast(0.001f)
         val pitch = Math.toDegrees(atan2(z.toDouble(), normXY.toDouble())).toFloat()
+
+        // Update discrete capture orientation when phone isn't nearly flat (|pitch| < 65 deg)
+        if (abs(pitch) < 65f && normXY > 3.0f) {
+            val angle = ((Math.toDegrees(atan2(-x.toDouble(), y.toDouble())) + 360.0) % 360.0)
+            deviceRotationDeg = when {
+                angle in 45.0..135.0 -> 270
+                angle in 135.0..225.0 -> 180
+                angle in 225.0..315.0 -> 90
+                else -> 0
+            }
+        }
 
         smoothedRoll += alpha * (roll - smoothedRoll)
         smoothedPitch += alpha * (pitch - smoothedPitch)

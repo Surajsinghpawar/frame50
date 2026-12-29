@@ -236,6 +236,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             stopProTelemetry()
             stopAutoSuggestLoop()
             cameraController.closeCamera()
+            textureViewRef?.clear()
+            textureViewRef = null
         }
     }
 
@@ -802,6 +804,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             showBanner("Switched to Photo RAW+JPEG")
             return
         }
+        // Reconfigure active session cleanly (reuses open CameraDevice) to attach/detach RAW_SENSOR stream
+        val tv = textureViewRef?.get()
+        val st = tv?.surfaceTexture
+        if (tv != null && st != null && lens != null && _state.value.captureMode == com.framedmoto.camera.data.CaptureMode.PHOTO) {
+            cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
+        }
         _state.update { it.copy(rawEnabled = next) }
         showBanner(if (next) "RAW+JPEG enabled" else "JPEG mode")
     }
@@ -1040,7 +1048,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             cameraController.captureNightStack(
                 frameCount = targetFrames,
-                deviceRotationDeg = 0,
+                deviceRotationDeg = levelSensor.deviceRotationDeg,
                 onProgress = { captured, total ->
                     _state.update {
                         it.copy(
@@ -1145,7 +1153,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 )
             }
-            cameraController.capturePhoto(deviceRotationDeg = 0) { result ->
+            cameraController.capturePhoto(deviceRotationDeg = levelSensor.deviceRotationDeg) { result ->
                 viewModelScope.launch {
                     result.onSuccess { frame ->
                         val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
@@ -1240,7 +1248,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
             cameraController.captureExposureBracket(
-                deviceRotationDeg = 0,
+                deviceRotationDeg = levelSensor.deviceRotationDeg,
                 onProgress = { captured, total ->
                     _state.update {
                         it.copy(
@@ -1322,7 +1330,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             cameraController.captureLockedSequence(
                 frameCount = 4,
                 tagLabel = "MF-SR",
-                deviceRotationDeg = 0,
+                deviceRotationDeg = levelSensor.deviceRotationDeg,
                 onProgress = { captured, total ->
                     _state.update {
                         it.copy(
@@ -1406,7 +1414,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     burstProgress = null
                 )
             }
-            cameraController.capturePhoto(deviceRotationDeg = 0) { result ->
+            cameraController.capturePhoto(deviceRotationDeg = levelSensor.deviceRotationDeg) { result ->
                 viewModelScope.launch {
                     result.onSuccess { frame ->
                         val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
@@ -1466,7 +1474,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.captureBurst(
             totalCount = count,
             maxKeep = 5,
-            deviceRotationDeg = 0,
+            deviceRotationDeg = levelSensor.deviceRotationDeg,
             onProgress = { captured, total, kept ->
                 _state.update {
                     it.copy(
@@ -1496,11 +1504,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 showDateStamp = captureStamp,
                                 seed = (System.currentTimeMillis() and 0xFFFF).toInt()
                             )
+                            val tSave = System.nanoTime()
                             val savedRecord = photoRepository.saveBurstCapture(burstResult, defaultRecipe)
+                            val saveMs = (System.nanoTime() - tSave) / 1_000_000L
                             // Fast ML Kit face/eye/smile + directional blur re-ranking in background
+                            val tRank = System.nanoTime()
                             val rankedFrames = com.framedmoto.camera.vision.BestFrameScorer.rankTopFrames(
                                 savedRecord.burstFrames
                             )
+                            val rankMs = (System.nanoTime() - tRank) / 1_000_000L
+                            android.util.Log.i("Frame50Cam2", "BURST post: save=${saveMs}ms mlkitRank=${rankMs}ms kept=${rankedFrames.size}")
                             val record = photoRepository.updateBurstRanking(savedRecord, rankedFrames)
                             val best = rankedFrames.firstOrNull()
                             val bestScore = best?.score?.totalScore?.toInt() ?: 0
@@ -1764,10 +1777,20 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun updateSettings(settings: AppSettings) {
+        val rawChanged = cameraController.rawEnabled != settings.captureRawWhenSupported
         settingsStore.save(settings)
         cameraController.rawEnabled = settings.captureRawWhenSupported
         cameraController.qualityMode = settings.qualityMode
-        cameraController.applyRepeatingRequest()
+        if (rawChanged) {
+            val tv = textureViewRef?.get()
+            val st = tv?.surfaceTexture
+            val lens = _state.value.activeLens
+            if (tv != null && st != null && lens != null && _state.value.screen == AppScreen.CAMERA) {
+                cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
+            }
+        } else {
+            cameraController.applyRepeatingRequest()
+        }
         _state.update {
             it.copy(
                 settings = settings,
@@ -1814,6 +1837,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         stopTrackingLoop()
         stopProTelemetry()
         stopAutoSuggestLoop()
+        textureViewRef?.clear()
+        textureViewRef = null
+        com.framedmoto.camera.vision.OfflineFrameAi.releaseClients()
         cameraController.release()
     }
 }

@@ -69,6 +69,18 @@ class Camera2Controller(private val context: Context) {
     private var previewRequestBuilder: CaptureRequest.Builder? = null
     @Volatile private var openGeneration: Int = 0
     @Volatile private var activeIsUltraHdr: Boolean = false
+    @Volatile private var activeHasRawStream: Boolean = false
+
+    // Cached camera capability tables (populated once per opened camera, avoids per-request scans)
+    private var cachedSupportsZsl: Boolean = false
+    private var cachedZoomRange: android.util.Range<Float>? = null
+    private var cachedNrModes: IntArray = IntArray(0)
+    private var cachedEdgeModes: IntArray = IntArray(0)
+    private var cachedAfModes: IntArray = IntArray(0)
+    private var cachedCaModes: IntArray = IntArray(0)
+    private var cachedShadingModes: IntArray = IntArray(0)
+    private var cachedHpModes: IntArray = IntArray(0)
+    private var cachedTmModes: IntArray = IntArray(0)
 
     var previewBufferSize: Size = Size(1440, 1080)
         private set
@@ -155,7 +167,8 @@ class Camera2Controller(private val context: Context) {
     private var burstChunkReceived: Int = 0
     private var burstMaxKeep: Int = 5
     private var burstTempDir: File? = null
-    private var burstTopList = mutableListOf<BurstCandidate>()
+    private val burstTopLock = Any()
+    private val burstTopList = mutableListOf<BurstCandidate>()
     private val burstScorer = QuickFrameScorer()
     private var burstOrientationDeg: Int = 90
     private var burstZoom: Float = 1.0f
@@ -168,6 +181,12 @@ class Camera2Controller(private val context: Context) {
     private var burstOnProgress: ((captured: Int, total: Int, kept: Int) -> Unit)? = null
     private var burstOnComplete: ((Result<BurstResult>) -> Unit)? = null
     private var burstTimeoutRunnable: Runnable? = null
+    // Per-burst timing telemetry (nanoseconds, logged to Frame50Cam2)
+    private var burstStartNs: Long = 0L
+    private var burstFirstImageNs: Long = 0L
+    private var burstLastImageNs: Long = 0L
+    private var burstTotalScoreMs: Long = 0L
+    private var burstTotalWriteMs: Long = 0L
 
     // Active computational Night Vision / Bracket HDR / SR Zoom sequence state (runs strictly on bgHandler)
     private var nightActive: Boolean = false
@@ -543,59 +562,54 @@ class Camera2Controller(private val context: Context) {
             ?: resolvedLenses.firstOrNull()
     }
 
-    @SuppressLint("MissingPermission")
-    fun openLens(
+    private fun cacheActiveCharacteristics(chars: CameraCharacteristics?) {
+        cachedSupportsZsl = chars?.availableCaptureRequestKeys?.any {
+            it.name == CaptureRequest.CONTROL_ENABLE_ZSL.name
+        } == true
+        cachedZoomRange = chars?.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        cachedNrModes = chars?.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
+        cachedEdgeModes = chars?.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
+        cachedAfModes = chars?.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+        cachedCaModes = chars?.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
+        cachedShadingModes = chars?.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
+        cachedHpModes = chars?.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
+        cachedTmModes = chars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
+    }
+
+    private fun effectiveSubLensForZoom(lens: ResolvedLens, zoom: Float): ResolvedLens {
+        if (lens.kind.isFront) return lens
+        val targetKind = when {
+            zoom <= 0.68f -> LensKind.ULTRAWIDE
+            zoom >= 2.60f -> LensKind.TELEPHOTO
+            else -> LensKind.WIDE
+        }
+        return lensForKind(targetKind) ?: lens
+    }
+
+    private fun configureOutputReaders(
         lens: ResolvedLens,
+        chars: CameraCharacteristics?,
         surfaceTexture: SurfaceTexture,
         previewWidth: Int,
-        previewHeight: Int
+        previewHeight: Int,
+        useUltraHdr: Boolean,
+        wantRawStream: Boolean
     ) {
-        startBackgroundThread()
-        val sameCameraId = cameraDevice != null && cameraDevice?.id == lens.cameraId
-        val sameValidSurface = previewSurfaceTexture === surfaceTexture && previewSurface?.isValid == true
-        val wantUltraHdr = captureMode == CaptureMode.ULTRA_HDR &&
-            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
-        val sameModeActive = activeIsUltraHdr == wantUltraHdr && captureSession != null
-
-        if (sameCameraId && sameValidSurface && sameModeActive) {
-            // Instant optical zoom-ratio lens switch on logical multi-camera (e.g. 0.5x ↔ 1x ↔ 3x)
-            // and instant PHOTO ↔ NIGHT switch with zero session reload!
-            activeLens = lens
-            digitalZoomRatio = lens.zoomRatio
-            applyRepeatingRequest()
-            onLensChanged?.invoke(lens)
-            return
-        }
-
-        closeCamera()
-        val myGen = openGeneration
-        activeLens = lens
-        previewSurfaceTexture = surfaceTexture
-        digitalZoomRatio = lens.zoomRatio
-
-        val chars = runCatching { cameraManager.getCameraCharacteristics(lens.cameraId) }.getOrNull()
-        activeCharacteristics = chars
         val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-
-        // Verify JPEG_R (Ultra HDR 10-bit gainmap) is supported on this cameraId
-        val jpegRSize = if (wantUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val jpegRSize = if (useUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             runCatching {
                 map?.getOutputSizes(ImageFormat.JPEG_R)?.maxByOrNull { it.width.toLong() * it.height.toLong() }
             }.getOrNull()
         } else null
-        val useUltraHdr = wantUltraHdr && jpegRSize != null
-        if (wantUltraHdr && !useUltraHdr) {
-            captureMode = CaptureMode.PHOTO
-            onModeFallback?.invoke(CaptureMode.PHOTO, "Ultra HDR not exposed on this lens — using PHOTO")
-        }
-
-        activeIsUltraHdr = useUltraHdr
 
         val previewCandidates = map?.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
         val previewSize = choosePreviewSize(previewCandidates, previewWidth, previewHeight)
         previewBufferSize = previewSize
         surfaceTexture.setDefaultBufferSize(previewSize.width, previewSize.height)
-        previewSurface = Surface(surfaceTexture)
+        if (previewSurface?.isValid != true || previewSurfaceTexture !== surfaceTexture) {
+            runCatching { previewSurface?.release() }
+            previewSurface = Surface(surfaceTexture)
+        }
 
         val stillFormat = if (useUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             ImageFormat.JPEG_R
@@ -606,8 +620,9 @@ class Camera2Controller(private val context: Context) {
             ?: map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height.toLong() }
             ?: Size(4096, 3072)
 
-        jpegReader?.close()
-        jpegReader = ImageReader.newInstance(stillSize.width, stillSize.height, stillFormat, 8).apply {
+        runCatching { jpegReader?.close() }
+        // Capacity 12 prevents backpressure stalls on 10-frame pipelined bursts
+        jpegReader = ImageReader.newInstance(stillSize.width, stillSize.height, stillFormat, 12).apply {
             setOnImageAvailableListener({ reader ->
                 val img = if (burstActive || nightActive) reader.acquireNextImage() else reader.acquireLatestImage()
                 if (img == null) return@setOnImageAvailableListener
@@ -629,10 +644,11 @@ class Camera2Controller(private val context: Context) {
             }, bgHandler)
         }
 
-        // Skip RAW_SENSOR in Ultra HDR sessions to satisfy HAL stream combinations
-        rawReader?.close()
+        // Only allocate RAW_SENSOR stream when user explicitly enables DNG (avoids wasted HAL pools)
+        runCatching { rawReader?.close() }
         rawReader = null
-        if (!useUltraHdr && lens.supportsRaw && chars != null) {
+        activeHasRawStream = false
+        if (wantRawStream && !useUltraHdr && lens.supportsRaw && chars != null) {
             val rawSizes = map?.getOutputSizes(ImageFormat.RAW_SENSOR)?.toList().orEmpty()
             val targetRaw = rawSizes.maxByOrNull { it.width.toLong() * it.height.toLong() }
             if (targetRaw != null) {
@@ -645,8 +661,86 @@ class Camera2Controller(private val context: Context) {
                         maybeFinalizeCapture()
                     }, bgHandler)
                 }
+                activeHasRawStream = true
             }
         }
+    }
+
+    @SuppressLint("MissingPermission")
+    fun openLens(
+        lens: ResolvedLens,
+        surfaceTexture: SurfaceTexture,
+        previewWidth: Int,
+        previewHeight: Int
+    ) {
+        startBackgroundThread()
+        val sameCameraId = cameraDevice != null && cameraDevice?.id == lens.cameraId
+        val sameValidSurface = previewSurfaceTexture === surfaceTexture && previewSurface?.isValid == true
+        val wantUltraHdr = captureMode == CaptureMode.ULTRA_HDR &&
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE
+        val wantRawStream = !wantUltraHdr && rawEnabled && lens.supportsRaw
+        val sameModeActive = activeIsUltraHdr == wantUltraHdr &&
+            activeHasRawStream == wantRawStream &&
+            captureSession != null
+
+        if (sameCameraId && sameValidSurface && sameModeActive) {
+            // Instant optical zoom-ratio lens switch on logical multi-camera (e.g. 0.5x ↔ 1x ↔ 3x)
+            // and instant PHOTO ↔ NIGHT switch with zero session reload!
+            activeLens = lens
+            digitalZoomRatio = lens.zoomRatio
+            applyRepeatingRequest()
+            onLensChanged?.invoke(lens)
+            return
+        }
+
+        val chars = runCatching { cameraManager.getCameraCharacteristics(lens.cameraId) }.getOrNull()
+        val map = chars?.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+        // Verify JPEG_R (Ultra HDR 10-bit gainmap) is supported on this cameraId
+        val jpegRSize = if (wantUltraHdr && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching {
+                map?.getOutputSizes(ImageFormat.JPEG_R)?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            }.getOrNull()
+        } else null
+        val useUltraHdr = wantUltraHdr && jpegRSize != null
+        if (wantUltraHdr && !useUltraHdr) {
+            captureMode = CaptureMode.PHOTO
+            onModeFallback?.invoke(CaptureMode.PHOTO, "Ultra HDR not exposed on this lens — using PHOTO")
+        }
+
+        // Fast path: reuse already-open CameraDevice on PHOTO ↔ UHDR or RAW toggles (~500ms faster!)
+        val existingCamera = cameraDevice
+        if (sameCameraId && sameValidSurface && existingCamera != null) {
+            val t0 = System.nanoTime()
+            val myGen = ++openGeneration
+            activeLens = lens
+            activeCharacteristics = chars
+            cacheActiveCharacteristics(chars)
+            activeIsUltraHdr = useUltraHdr
+            digitalZoomRatio = lens.zoomRatio
+            previewRequestBuilder = null
+            runCatching {
+                captureSession?.stopRepeating()
+                captureSession?.abortCaptures()
+                captureSession?.close()
+            }
+            captureSession = null
+            configureOutputReaders(lens, chars, surfaceTexture, previewWidth, previewHeight, useUltraHdr, wantRawStream)
+            createSession(existingCamera, myGen)
+            onLensChanged?.invoke(lens)
+            Log.i(tag, "Reconfigured session (reuse cam ${lens.cameraId}, uhdr=$useUltraHdr, raw=$activeHasRawStream) in ${(System.nanoTime() - t0) / 1_000_000}ms")
+            return
+        }
+
+        closeCamera()
+        val myGen = openGeneration
+        activeLens = lens
+        previewSurfaceTexture = surfaceTexture
+        digitalZoomRatio = lens.zoomRatio
+        activeCharacteristics = chars
+        cacheActiveCharacteristics(chars)
+        activeIsUltraHdr = useUltraHdr
+
+        configureOutputReaders(lens, chars, surfaceTexture, previewWidth, previewHeight, useUltraHdr, wantRawStream)
 
         try {
             cameraManager.openCamera(lens.cameraId, object : CameraDevice.StateCallback() {
@@ -712,6 +806,7 @@ class Camera2Controller(private val context: Context) {
                     rawReader != null -> {
                         rawReader?.close()
                         rawReader = null
+                        activeHasRawStream = false
                         createSession(camera, gen)
                     }
                     // Retry with standard JPEG if JPEG_R fails on a lens/session
@@ -925,17 +1020,18 @@ class Camera2Controller(private val context: Context) {
 
         val handler = bgHandler ?: return onComplete(Result.failure(IllegalStateException("Camera thread unavailable")))
         handler.post {
-            val baseIso = lastObservedIso.coerceIn(lens.isoMin, lens.isoMax)
-            val baseShutter = lastObservedShutterNs.coerceIn(lens.exposureMinNs, lens.exposureMaxNs)
-            val maxHandheldNs = if (lens.supportsOis) 250_000_000L else 200_000_000L
-            val capShutterNs = maxHandheldNs.coerceAtMost(lens.exposureMaxNs)
+            val subLens = effectiveSubLensForZoom(lens, digitalZoomRatio)
+            val baseIso = lastObservedIso.coerceIn(subLens.isoMin, subLens.isoMax)
+            val baseShutter = lastObservedShutterNs.coerceIn(subLens.exposureMinNs, subLens.exposureMaxNs)
+            val maxHandheldNs = if (subLens.supportsOis || lens.supportsOis) 250_000_000L else 200_000_000L
+            val capShutterNs = maxHandheldNs.coerceAtMost(subLens.exposureMaxNs)
 
             val useManual = lens.supportsManualSensor
             val targetShutterNs: Long
             val targetIso: Int
             if (isoManual != null || shutterNsManual != null) {
-                targetShutterNs = (shutterNsManual ?: baseShutter).coerceIn(lens.exposureMinNs, lens.exposureMaxNs)
-                targetIso = (isoManual ?: baseIso).coerceIn(lens.isoMin, lens.isoMax)
+                targetShutterNs = (shutterNsManual ?: baseShutter).coerceIn(subLens.exposureMinNs, subLens.exposureMaxNs)
+                targetIso = (isoManual ?: baseIso).coerceIn(subLens.isoMin, subLens.isoMax)
             } else {
                 val isDark = baseIso >= 600 || baseShutter >= 25_000_000L
                 val isVeryDark = baseIso >= 2400 || baseShutter >= 50_000_000L
@@ -950,7 +1046,7 @@ class Camera2Controller(private val context: Context) {
                     else -> 1.0
                 }
                 val computedIso = (baseIso.toDouble() * (baseShutter.toDouble() / targetShutterNs.toDouble()) * boost).toInt()
-                targetIso = computedIso.coerceIn(lens.isoMin, lens.isoMax)
+                targetIso = computedIso.coerceIn(subLens.isoMin, subLens.isoMax)
             }
 
             nightActive = true
@@ -1357,14 +1453,22 @@ class Camera2Controller(private val context: Context) {
             burstChunkExpected = 0
             burstChunkReceived = 0
             burstMaxKeep = maxKeep.coerceIn(1, 5)
-            burstTopList.forEach { it.tempFile.delete() }
-            burstTopList.clear()
+            synchronized(burstTopLock) {
+                burstTopList.forEach { it.tempFile.delete() }
+                burstTopList.clear()
+            }
             burstScorer.reset()
             burstOrientationDeg = computeJpegOrientation(lens, deviceRotationDeg)
             burstZoom = digitalZoomRatio
             burstLens = lens
             burstOnProgress = onProgress
             burstOnComplete = onComplete
+            burstStartNs = System.nanoTime()
+            burstFirstImageNs = 0L
+            burstLastImageNs = 0L
+            burstTotalScoreMs = 0L
+            burstTotalWriteMs = 0L
+            Log.i(tag, "BURST start: req=$burstTotalRequested keep=$burstMaxKeep zoom=${String.format(Locale.US, "%.2f", burstZoom)}x raw=$activeHasRawStream")
 
             val tmpDir = File(context.cacheDir, "burst_tmp/${System.currentTimeMillis()}").apply { mkdirs() }
             burstTempDir = tmpDir
@@ -1437,6 +1541,10 @@ class Camera2Controller(private val context: Context) {
 
     private fun handleBurstFrame(bytes: ByteArray) {
         if (!burstActive) return
+        val imgNs = System.nanoTime()
+        if (burstFirstImageNs == 0L) burstFirstImageNs = imgNs
+        val deltaPrevMs = if (burstLastImageNs > 0L) (imgNs - burstLastImageNs) / 1_000_000L else (imgNs - burstStartNs) / 1_000_000L
+        burstLastImageNs = imgNs
         burstTotalCaptured++
         burstChunkReceived++
         val frameIndex = burstTotalCaptured
@@ -1446,43 +1554,65 @@ class Camera2Controller(private val context: Context) {
         val maxKeep = burstMaxKeep
         val isoSnap = lastObservedIso
         val shutterSnap = Edge50UltraProfile.formatShutter(lastObservedShutterNs)
+        Log.d(tag, "BURST frame $frameIndex/$totalReq arrived (+${deltaPrevMs}ms, ${(imgNs - burstStartNs) / 1_000_000L}ms total, ${bytes.size / 1024}KB)")
 
         burstPendingIo++
         burstOnProgress?.invoke(frameIndex, totalReq, burstKeptCount)
 
         // Offload preview decode + Laplacian score + disk write off Camera2 callback thread
         burstIoExecutor.execute {
+            var scoreMs = 0L
+            var writeMs = 0L
             try {
                 if (myGen == burstGeneration && tmpDir != null) {
+                    val tScore = System.nanoTime()
                     val score = burstScorer.scoreJpegBytes(bytes)
-                    val lowest = burstTopList.minByOrNull { it.score.totalScore }
-                    val shouldKeep = burstTopList.size < maxKeep ||
-                        (lowest != null && score.totalScore > lowest.score.totalScore)
+                    scoreMs = (System.nanoTime() - tScore) / 1_000_000L
+                    var kept = false
+                    var written = false
+                    synchronized(burstTopLock) {
+                        val lowest = burstTopList.minByOrNull { it.score.totalScore }
+                        kept = burstTopList.size < maxKeep ||
+                            (lowest != null && score.totalScore > lowest.score.totalScore)
+                    }
 
-                    if (shouldKeep) {
+                    if (kept) {
+                        val tWrite = System.nanoTime()
                         val file = File(tmpDir, "cand_$frameIndex.jpg")
                         runCatching { file.writeBytes(bytes) }.onSuccess {
-                            val cand = BurstCandidate(
-                                tempFile = file,
-                                score = score,
-                                iso = isoSnap,
-                                shutterLabel = shutterSnap
-                            )
-                            burstTopList.add(cand)
-                            if (burstTopList.size > maxKeep) {
-                                val worst = burstTopList.minByOrNull { it.score.totalScore }
-                                if (worst != null) {
-                                    burstTopList.remove(worst)
-                                    worst.tempFile.delete()
+                            written = true
+                            writeMs = (System.nanoTime() - tWrite) / 1_000_000L
+                            synchronized(burstTopLock) {
+                                if (myGen == burstGeneration) {
+                                    burstTopList.add(
+                                        BurstCandidate(
+                                            tempFile = file,
+                                            score = score,
+                                            iso = isoSnap,
+                                            shutterLabel = shutterSnap
+                                        )
+                                    )
+                                    if (burstTopList.size > maxKeep) {
+                                        val worst = burstTopList.minByOrNull { it.score.totalScore }
+                                        if (worst != null) {
+                                            burstTopList.remove(worst)
+                                            worst.tempFile.delete()
+                                        }
+                                    }
+                                    burstKeptCount = burstTopList.size
+                                } else {
+                                    file.delete()
                                 }
                             }
-                            burstKeptCount = burstTopList.size
                         }
                     }
+                    Log.d(tag, "BURST io #$frameIndex score=${score.totalScore.toInt()} (${scoreMs}ms) write=${if (written) "${writeMs}ms" else "skip"}")
                 }
             } finally {
                 bgHandler?.post {
                     if (myGen != burstGeneration) return@post
+                    burstTotalScoreMs += scoreMs
+                    burstTotalWriteMs += writeMs
                     burstPendingIo = (burstPendingIo - 1).coerceAtLeast(0)
                     burstOnProgress?.invoke(burstTotalCaptured, burstTotalRequested, burstKeptCount)
                     if (burstAwaitingFinalize && burstPendingIo == 0) {
@@ -1527,16 +1657,22 @@ class Camera2Controller(private val context: Context) {
         burstOnComplete = null
         burstOnProgress = null
 
+        val sorted = synchronized(burstTopLock) {
+            val copy = burstTopList.sortedByDescending { it.score.totalScore }
+            burstTopList.clear()
+            copy
+        }
         if (callback == null) return
-        if (burstTopList.isEmpty() || lens == null) {
+        if (sorted.isEmpty() || lens == null) {
             burstTempDir?.deleteRecursively()
             burstTempDir = null
             callback(Result.failure(IllegalStateException("No burst frames captured")))
             return
         }
-
-        val sorted = burstTopList.sortedByDescending { it.score.totalScore }
-        burstTopList.clear()
+        val totalMs = if (burstStartNs > 0L) (System.nanoTime() - burstStartNs) / 1_000_000L else 0L
+        val firstMs = if (burstFirstImageNs > 0L && burstStartNs > 0L) (burstFirstImageNs - burstStartNs) / 1_000_000L else 0L
+        val spanMs = if (burstLastImageNs > burstFirstImageNs) (burstLastImageNs - burstFirstImageNs) / 1_000_000L else 0L
+        Log.i(tag, "BURST done: $burstTotalCaptured/$burstTotalRequested kept=${sorted.size} first=${firstMs}ms span=${spanMs}ms total=${totalMs}ms scoreSum=${burstTotalScoreMs}ms writeSum=${burstTotalWriteMs}ms")
         val best = sorted.first()
         val evVal = evSteps * lens.evStep
         val eqMm = Edge50UltraProfile.equivalentFocalMm(burstZoom, lens.kind.isFront)
@@ -1657,21 +1793,21 @@ class Camera2Controller(private val context: Context) {
 
     private fun configureRequestControls(builder: CaptureRequest.Builder, isStillCapture: Boolean) {
         val lens = activeLens ?: return
-        val chars = activeCharacteristics ?: return
+        val subLens = effectiveSubLensForZoom(lens, digitalZoomRatio)
 
         // Optical / logical zoom ratio (API 30+)
-        val zoomRange = chars.get(CameraCharacteristics.CONTROL_ZOOM_RATIO_RANGE)
+        val zoomRange = cachedZoomRange
         if (zoomRange != null) {
             val z = digitalZoomRatio.coerceIn(zoomRange.lower, zoomRange.upper)
             builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, z)
         }
 
-        // Manual ISO / Shutter vs Auto Exposure
+        // Manual ISO / Shutter vs Auto Exposure (clamped to active physical sub-camera limits)
         val wantsManual = (isoManual != null || shutterNsManual != null) && lens.supportsManualSensor
         if (wantsManual) {
             builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-            val iso = (isoManual ?: lastObservedIso).coerceIn(lens.isoMin, lens.isoMax)
-            val exp = (shutterNsManual ?: lastObservedShutterNs).coerceIn(lens.exposureMinNs, lens.exposureMaxNs)
+            val iso = (isoManual ?: lastObservedIso).coerceIn(subLens.isoMin, subLens.isoMax)
+            val exp = (shutterNsManual ?: lastObservedShutterNs).coerceIn(subLens.exposureMinNs, subLens.exposureMaxNs)
             builder.set(CaptureRequest.SENSOR_SENSITIVITY, iso)
             builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exp)
         } else {
@@ -1710,11 +1846,8 @@ class Camera2Controller(private val context: Context) {
         if (mfd != null && lens.minFocusDistance > 0f) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, mfd.coerceIn(0f, lens.minFocusDistance))
-        } else {
-            val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
-            if (afModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
-                builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-            }
+        } else if (cachedAfModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
+            builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
         }
 
         // Enable OIS on OV50H & 64MP 3x periscope
@@ -1732,39 +1865,32 @@ class Camera2Controller(private val context: Context) {
         // single shots in QUALITY mode still use full HIGH_QUALITY ISP.
         if (isStillCapture) {
             val isFast = qualityMode == CaptureQualityMode.FAST || burstActive
-            val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
-            if (isFast && nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
+            if (isFast && cachedNrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
-            } else if (nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+            } else if (cachedNrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
             }
-            val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
-            if (isFast && edgeModes.contains(CameraMetadata.EDGE_MODE_FAST)) {
+            if (isFast && cachedEdgeModes.contains(CameraMetadata.EDGE_MODE_FAST)) {
                 builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
-            } else if (edgeModes.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY)) {
+            } else if (cachedEdgeModes.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY)) {
                 builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
             }
             if (!isFast) {
-                val caModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
-                if (caModes.contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)) {
+                if (cachedCaModes.contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)) {
                     builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
                 }
-                val shadeModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
-                if (shadeModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY)) {
+                if (cachedShadingModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY)) {
                     builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
                 }
-                val hpModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
-                if (hpModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)) {
+                if (cachedHpModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)) {
                     builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
                 }
-                val tmModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
-                if (tmModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)) {
+                if (cachedTmModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)) {
                     builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
                 }
             }
             // Zero Shutter Lag: preferred in FAST mode where supported, disabled in strict QUALITY mode unless flash off
-            val hasZsl = chars.availableCaptureRequestKeys.any { it.name == CaptureRequest.CONTROL_ENABLE_ZSL.name }
-            if (hasZsl && !wantsManual && flashMode == FlashMode.OFF && !burstActive && !nightActive) {
+            if (cachedSupportsZsl && !wantsManual && flashMode == FlashMode.OFF && !burstActive && !nightActive) {
                 runCatching { builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, isFast) }
             }
         }
@@ -1824,6 +1950,10 @@ class Camera2Controller(private val context: Context) {
         burstLockedFocusDist = null
         burstOnProgress = null
         burstOnComplete = null
+        synchronized(burstTopLock) {
+            burstTopList.forEach { runCatching { it.tempFile.delete() } }
+            burstTopList.clear()
+        }
         nightTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
         nightTimeoutRunnable = null
         nightActive = false
@@ -1840,18 +1970,23 @@ class Camera2Controller(private val context: Context) {
         runCatching { pendingRawImage?.close() }
         pendingRawImage = null
         previewRequestBuilder = null
+        runCatching {
+            captureSession?.stopRepeating()
+            captureSession?.abortCaptures()
+        }
         runCatching { captureSession?.close() }
         captureSession = null
         activeIsUltraHdr = false
+        activeHasRawStream = false
         runCatching { cameraDevice?.close() }
         cameraDevice = null
-        runCatching { previewSurface?.release() }
-        previewSurface = null
-        previewSurfaceTexture = null
         runCatching { jpegReader?.close() }
         jpegReader = null
         runCatching { rawReader?.close() }
         rawReader = null
+        runCatching { previewSurface?.release() }
+        previewSurface = null
+        previewSurfaceTexture = null
     }
 
     fun release() {
