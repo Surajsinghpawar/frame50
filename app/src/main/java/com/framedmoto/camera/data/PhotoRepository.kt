@@ -339,6 +339,61 @@ class PhotoRepository(private val context: Context) {
             }
         }
 
+    suspend fun createMultiShareIntent(records: List<CapturedPhotoRecord>): Intent? =
+        withContext(Dispatchers.IO) {
+            if (records.isEmpty()) return@withContext null
+            val uris = ArrayList<Uri>(records.size)
+            records.forEach { rec ->
+                val src = loadScaledBitmap(rec.originalPath, maxEdge = 2048) ?: return@forEach
+                val rendered = FilmLabEngine.render(src, rec.recipe, rec.specs, isPreview = false)
+                if (rendered != src) src.recycle()
+                val outFile = File(exportsCacheDir, "share_${rec.id}.jpg")
+                FileOutputStream(outFile).use { out ->
+                    rendered.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                }
+                rendered.recycle()
+                copyExifTags(File(rec.originalPath), outFile)
+                uris.add(FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", outFile))
+            }
+            if (uris.isEmpty()) return@withContext null
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                type = "image/jpeg"
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        }
+
+    suspend fun deleteBurstFrames(
+        record: CapturedPhotoRecord,
+        removeIndices: Set<Int>
+    ): CapturedPhotoRecord = withContext(Dispatchers.IO) {
+        if (removeIndices.isEmpty()) return@withContext record
+        val remaining = record.burstFrames.filterIndexed { idx, _ -> idx !in removeIndices }
+        if (remaining.isEmpty()) return@withContext record
+        record.burstFrames.forEachIndexed { idx, f ->
+            if (idx in removeIndices) {
+                runCatching { File(f.filePath).delete() }
+                runCatching { File(f.thumbPath).delete() }
+            }
+        }
+        val reindexed = remaining.mapIndexed { newIdx, f -> f.copy(index = newIdx) }
+        val dir = File(capturesDir, record.id)
+        val updated = record.copy(burstFrames = reindexed)
+        writeBurstFramesJson(dir, reindexed)
+        writeJsonFiles(dir, updated)
+        updated
+    }
+
+    suspend fun exportSelectedBurstFrames(
+        record: CapturedPhotoRecord,
+        indices: Set<Int>,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+    ): Int = withContext(Dispatchers.IO) {
+        val subset = record.burstFrames.filterIndexed { idx, _ -> idx in indices }
+        if (subset.isEmpty()) return@withContext 0
+        exportBurstFramesToGallery(record.copy(burstFrames = subset), onProgress)
+    }
+
     fun loadScaledBitmap(path: String, maxEdge: Int): Bitmap? {
         val file = File(path)
         if (!file.exists()) return null

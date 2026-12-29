@@ -1864,6 +1864,80 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun exportSelectedBurstFrames(
+        record: CapturedPhotoRecord,
+        indices: Set<Int>,
+        onProgress: (Int, Int) -> Unit,
+        onDone: (Int) -> Unit
+    ) {
+        viewModelScope.launch {
+            val saved = photoRepository.exportSelectedBurstFrames(record, indices, onProgress)
+            onDone(saved)
+            showBanner(
+                if (saved > 0) "Saved $saved/${indices.size} burst frames → Pictures/Frame50"
+                else "No frames exported"
+            )
+        }
+    }
+
+    fun deleteBurstFrames(record: CapturedPhotoRecord, indices: Set<Int>) {
+        viewModelScope.launch {
+            val updated = photoRepository.deleteBurstFrames(record, indices)
+            _state.update { it.copy(activeRecord = updated) }
+            refreshLibrary()
+            showBanner("Removed ${indices.size} burst frame(s)")
+        }
+    }
+
+    fun exportRecordsBatch(
+        records: List<CapturedPhotoRecord>,
+        onProgress: (Int, Int) -> Unit,
+        onDone: (Int) -> Unit
+    ) {
+        viewModelScope.launch {
+            var saved = 0
+            records.forEachIndexed { idx, rec ->
+                val uri = photoRepository.exportToGallery(rec, rec.recipe)
+                if (uri != null) saved++
+                onProgress(idx + 1, records.size)
+            }
+            onDone(saved)
+            showBanner("Saved $saved/${records.size} photos → Pictures/Frame50")
+        }
+    }
+
+    fun deleteRecordsBatch(records: List<CapturedPhotoRecord>) {
+        if (records.isEmpty()) return
+        val ids = records.map { it.id }.toSet()
+        viewModelScope.launch {
+            records.forEach { photoRepository.deleteRecord(it) }
+            recordUndoStack.removeAll { it.id in ids }
+            recordRedoStack.removeAll { it.id in ids }
+            _state.update {
+                if (it.activeRecord?.id in ids) {
+                    it.copy(
+                        activeRecord = null,
+                        canUndoRecord = false,
+                        canRedoRecord = false,
+                        recordHistoryLabel = ""
+                    )
+                } else it
+            }
+            refreshLibrary()
+            showBanner("Deleted ${records.size} photo(s)")
+        }
+    }
+
+    fun createMultiShareIntent(
+        records: List<CapturedPhotoRecord>,
+        onReady: (android.content.Intent?) -> Unit
+    ) {
+        viewModelScope.launch {
+            val intent = photoRepository.createMultiShareIntent(records)
+            onReady(intent)
+        }
+    }
+
     private fun pushRecordUndo(previous: CapturedPhotoRecord?) {
         if (previous != null) {
             recordUndoStack.addLast(previous)

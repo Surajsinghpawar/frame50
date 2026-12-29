@@ -2,10 +2,12 @@ package com.framedmoto.camera.ui.screens
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,11 +25,15 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Checklist
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -59,6 +65,7 @@ import com.framedmoto.camera.ui.theme.FrameColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun BurstPickerScreen(
     record: CapturedPhotoRecord,
@@ -66,6 +73,8 @@ fun BurstPickerScreen(
     onSelectFrame: (BurstSavedFrame) -> Unit,
     onMergeTopFrames: ((String, Float) -> Unit, (Boolean, String?) -> Unit) -> Unit = { _, done -> done(false, null) },
     onSaveAllFrames: ((Int, Int) -> Unit, (Int) -> Unit) -> Unit = { _, done -> done(0) },
+    onSaveSelectedFrames: (Set<Int>, (Int, Int) -> Unit, (Int) -> Unit) -> Unit = { _, _, done -> done(0) },
+    onDeleteSelectedFrames: (Set<Int>) -> Unit = {},
     onBack: () -> Unit
 ) {
     val frames = record.burstFrames
@@ -78,6 +87,8 @@ fun BurstPickerScreen(
     var exportDone by remember { mutableIntStateOf(0) }
     var exportTotal by remember { mutableIntStateOf(0) }
     var exportNotice by remember { mutableStateOf<String?>(null) }
+    var multiSelect by remember(record.id) { mutableStateOf(false) }
+    var checkedIndices by remember(record.id, frames.size) { mutableStateOf(setOf<Int>()) }
 
     var previewBmp by remember(activeFrame?.filePath) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(activeFrame?.filePath) {
@@ -122,6 +133,23 @@ fun BurstPickerScreen(
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace
                 )
+            }
+            if (frames.size >= 2) {
+                IconButton(onClick = {
+                    if (multiSelect) {
+                        multiSelect = false
+                        checkedIndices = emptySet()
+                    } else {
+                        multiSelect = true
+                        checkedIndices = setOf(selectedIdx)
+                    }
+                }) {
+                    Icon(
+                        if (multiSelect) Icons.Rounded.Close else Icons.Rounded.Checklist,
+                        contentDescription = if (multiSelect) "Exit multi-select" else "Select multiple frames",
+                        tint = if (multiSelect) FrameColors.Amber else FrameColors.Cream
+                    )
+                }
             }
             Text(
                 "SHOOT",
@@ -257,7 +285,7 @@ fun BurstPickerScreen(
             }
         }
 
-        // Top-5 Filmstrip Picker
+        // Top-5 Filmstrip Picker (hold or tap Checklist icon for multi-select)
         LazyRow(
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -265,6 +293,7 @@ fun BurstPickerScreen(
         ) {
             itemsIndexed(frames) { idx, frame ->
                 val selected = idx == selectedIdx
+                val checked = idx in checkedIndices
                 val thumb by androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(
                     initialValue = null,
                     key1 = frame.thumbPath
@@ -280,15 +309,28 @@ fun BurstPickerScreen(
                         .clip(RoundedCornerShape(10.dp))
                         .background(FrameColors.Surface)
                         .border(
-                            width = if (selected) 2.5.dp else 1.dp,
+                            width = if ((multiSelect && checked) || (!multiSelect && selected)) 2.5.dp else 1.dp,
                             color = when {
-                                selected && idx == 0 -> FrameColors.Mint
-                                selected -> FrameColors.Amber
+                                multiSelect && checked -> FrameColors.Amber
+                                !multiSelect && selected && idx == 0 -> FrameColors.Mint
+                                !multiSelect && selected -> FrameColors.Amber
                                 else -> FrameColors.Border
                             },
                             shape = RoundedCornerShape(10.dp)
                         )
-                        .clickable { selectedIdx = idx }
+                        .combinedClickable(
+                            onClick = {
+                                if (multiSelect) {
+                                    checkedIndices = if (checked) checkedIndices - idx else checkedIndices + idx
+                                }
+                                selectedIdx = idx
+                            },
+                            onLongClick = {
+                                multiSelect = true
+                                checkedIndices = if (checked) checkedIndices - idx else checkedIndices + idx
+                                selectedIdx = idx
+                            }
+                        )
                 ) {
                     val thumbLocal = thumb
                     if (thumbLocal != null) {
@@ -298,6 +340,22 @@ fun BurstPickerScreen(
                             contentScale = ContentScale.Crop,
                             modifier = Modifier.fillMaxSize()
                         )
+                    }
+                    if (multiSelect) {
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(4.dp)
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .background(if (checked) FrameColors.Amber else FrameColors.OverlayDark.copy(alpha = 0.7f))
+                                .border(1.2.dp, if (checked) FrameColors.Amber else FrameColors.Cream, CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (checked) {
+                                Icon(Icons.Rounded.Check, contentDescription = null, tint = FrameColors.Bg, modifier = Modifier.size(11.dp))
+                            }
+                        }
                     }
                     Text(
                         if (idx == 0) "★ ${frame.score.totalScore.toInt()}" else "${frame.score.totalScore.toInt()}",
@@ -315,114 +373,181 @@ fun BurstPickerScreen(
             }
         }
 
-        // Confirm + Merge HDR + Batch Export Actions
+        // Confirm + Merge HDR + Batch/Multi-Select Actions
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (frames.size >= 2) {
-                Button(
-                    onClick = {
-                        isExportingAll = true
-                        exportDone = 0
-                        exportTotal = frames.size
-                        exportNotice = null
-                        onSaveAllFrames(
-                            { done, total ->
-                                exportDone = done
-                                exportTotal = total
-                            },
-                            { saved ->
-                                isExportingAll = false
-                                exportNotice = "Saved $saved/${frames.size} frames to Pictures/Frame50"
-                            }
-                        )
-                    },
-                    enabled = !isMerging && !isExportingAll,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = FrameColors.SurfaceHigh,
-                        contentColor = FrameColors.Cream
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(40.dp)
-                        .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
+            if (multiSelect) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(15.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        when {
-                            isExportingAll -> "SAVING $exportDone/$exportTotal…"
-                            exportNotice != null -> exportNotice!!.uppercase()
-                            else -> "SAVE ALL TOP ${frames.size}"
+                    Button(
+                        onClick = {
+                            if (checkedIndices.isNotEmpty() && checkedIndices.size < frames.size) {
+                                onDeleteSelectedFrames(checkedIndices)
+                                checkedIndices = emptySet()
+                                multiSelect = false
+                                selectedIdx = 0
+                            }
                         },
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace,
-                        letterSpacing = 0.6.sp
-                    )
+                        enabled = !isExportingAll && checkedIndices.isNotEmpty() && checkedIndices.size < frames.size,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = FrameColors.SurfaceHigh,
+                            contentColor = FrameColors.Danger
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(46.dp)
+                            .border(1.dp, FrameColors.Danger.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                    ) {
+                        Icon(Icons.Rounded.Delete, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("DROP (${checkedIndices.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                    }
+                    Button(
+                        onClick = {
+                            isExportingAll = true
+                            exportDone = 0
+                            exportTotal = checkedIndices.size
+                            exportNotice = null
+                            val snap = checkedIndices
+                            onSaveSelectedFrames(
+                                snap,
+                                { done, total -> exportDone = done; exportTotal = total },
+                                { saved ->
+                                    isExportingAll = false
+                                    exportNotice = "Saved $saved/${snap.size} selected"
+                                    multiSelect = false
+                                    checkedIndices = emptySet()
+                                }
+                            )
+                        },
+                        enabled = !isExportingAll && checkedIndices.isNotEmpty(),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = FrameColors.Mint,
+                            contentColor = FrameColors.Bg
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.weight(1.4f).height(46.dp)
+                    ) {
+                        Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            if (isExportingAll) "SAVING $exportDone/$exportTotal…" else "SAVE SELECTED (${checkedIndices.size})",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    }
                 }
-            }
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
+            } else {
                 if (frames.size >= 2) {
                     Button(
                         onClick = {
-                            isMerging = true
-                            mergeLabel = "Aligning frames…"
-                            mergeProgress = 0.05f
-                            onMergeTopFrames(
-                                { label, frac ->
-                                    mergeLabel = label
-                                    mergeProgress = frac
+                            isExportingAll = true
+                            exportDone = 0
+                            exportTotal = frames.size
+                            exportNotice = null
+                            onSaveAllFrames(
+                                { done, total ->
+                                    exportDone = done
+                                    exportTotal = total
                                 },
-                                { _, _ -> isMerging = false }
+                                { saved ->
+                                    isExportingAll = false
+                                    exportNotice = "Saved $saved/${frames.size} frames to Pictures/Frame50"
+                                }
                             )
                         },
                         enabled = !isMerging && !isExportingAll,
                         colors = ButtonDefaults.buttonColors(
                             containerColor = FrameColors.SurfaceHigh,
-                            contentColor = FrameColors.Amber
+                            contentColor = FrameColors.Cream
                         ),
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .border(1.dp, FrameColors.Amber.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                            .fillMaxWidth()
+                            .height(40.dp)
+                            .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
                     ) {
+                        Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(15.dp))
+                        Spacer(Modifier.width(6.dp))
                         Text(
-                            "MERGE HDR",
+                            when {
+                                isExportingAll -> "SAVING $exportDone/$exportTotal…"
+                                exportNotice != null -> exportNotice!!.uppercase()
+                                else -> "SAVE ALL TOP ${frames.size}"
+                            },
                             fontSize = 11.sp,
                             fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
                             letterSpacing = 0.6.sp
                         )
                     }
                 }
-                Button(
-                    onClick = { activeFrame?.let(onSelectFrame) },
-                    enabled = activeFrame != null && !isMerging && !isExportingAll,
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = if (selectedIdx == 0) FrameColors.Mint else FrameColors.Amber,
-                        contentColor = FrameColors.Bg
-                    ),
-                    shape = RoundedCornerShape(12.dp),
-                    modifier = Modifier
-                        .weight(1.4f)
-                        .height(48.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        if (selectedIdx == 0) "USE BEST" else "USE #${selectedIdx + 1}",
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.8.sp
-                    )
+                    if (frames.size >= 2) {
+                        Button(
+                            onClick = {
+                                isMerging = true
+                                mergeLabel = "Aligning frames…"
+                                mergeProgress = 0.05f
+                                onMergeTopFrames(
+                                    { label, frac ->
+                                        mergeLabel = label
+                                        mergeProgress = frac
+                                    },
+                                    { _, _ -> isMerging = false }
+                                )
+                            },
+                            enabled = !isMerging && !isExportingAll,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = FrameColors.SurfaceHigh,
+                                contentColor = FrameColors.Amber
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .border(1.dp, FrameColors.Amber.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                        ) {
+                            Text(
+                                "MERGE HDR",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.6.sp
+                            )
+                        }
+                    }
+                    Button(
+                        onClick = { activeFrame?.let(onSelectFrame) },
+                        enabled = activeFrame != null && !isMerging && !isExportingAll,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (selectedIdx == 0) FrameColors.Mint else FrameColors.Amber,
+                            contentColor = FrameColors.Bg
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1.4f)
+                            .height(48.dp)
+                    ) {
+                        Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            if (selectedIdx == 0) "USE BEST" else "USE #${selectedIdx + 1}",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.8.sp
+                        )
+                    }
                 }
             }
         }

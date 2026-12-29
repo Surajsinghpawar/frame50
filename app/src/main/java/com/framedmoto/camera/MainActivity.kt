@@ -206,6 +206,8 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     onSelectFrame = { frame -> viewModel.selectBurstFrame(frame) },
                     onMergeTopFrames = { onProg, onDone -> viewModel.mergeTopBurstFrames(rec, onProg, onDone) },
                     onSaveAllFrames = { onProg, onDone -> viewModel.exportAllBurstFrames(rec, onProg, onDone) },
+                    onSaveSelectedFrames = { idxs, onProg, onDone -> viewModel.exportSelectedBurstFrames(rec, idxs, onProg, onDone) },
+                    onDeleteSelectedFrames = { idxs -> viewModel.deleteBurstFrames(rec, idxs) },
                     onBack = { viewModel.navigateTo(AppScreen.CAMERA) }
                 )
             } else {
@@ -249,6 +251,9 @@ private fun Frame50App(viewModel: CameraViewModel) {
                         PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
                     )
                 },
+                onBatchExport = viewModel::exportRecordsBatch,
+                onBatchDelete = viewModel::deleteRecordsBatch,
+                onBatchShare = viewModel::createMultiShareIntent,
                 onBack = { viewModel.navigateTo(AppScreen.CAMERA) }
             )
         }

@@ -11,9 +11,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -70,6 +71,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -175,6 +177,8 @@ fun CameraScreen(
     onOpenInspector: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
+    val latestZoom by rememberUpdatedState(state.currentZoomRatio)
+    val latestIsFront by rememberUpdatedState(state.activeLens?.kind?.isFront == true)
     var showProDrawer by remember { mutableStateOf(false) }
     var showPoseDrawer by remember { mutableStateOf(false) }
     var focusIndicator by remember { mutableStateOf<Offset?>(null) }
@@ -262,20 +266,39 @@ fun CameraScreen(
                                 }
                             )
                         } else {
-                            detectTapGestures { pos ->
-                                if (size.width > 0 && size.height > 0) {
-                                    focusIndicator = Offset(pos.x / size.width, pos.y / size.height)
-                                    onTapFocus(pos.x / size.width, pos.y / size.height)
+                            detectTapGestures(
+                                onTap = { pos ->
+                                    if (size.width > 0 && size.height > 0) {
+                                        focusIndicator = Offset(pos.x / size.width, pos.y / size.height)
+                                        onTapFocus(pos.x / size.width, pos.y / size.height)
+                                    }
+                                },
+                                onDoubleTap = {
+                                    val cur = latestZoom
+                                    val target = when {
+                                        latestIsFront -> if (cur < 1.5f) 2.0f else 1.0f
+                                        cur < 0.8f -> 1.0f
+                                        cur < 1.7f -> 2.0f
+                                        else -> 1.0f
+                                    }
+                                    onSetZoomRatio(target)
                                 }
-                            }
+                            )
                         }
                     }
                     .pointerInput(state.drawFrameMode) {
                         if (!state.drawFrameMode) {
-                            detectTransformGestures { _, _, zoom, _ ->
-                                if (abs(zoom - 1f) > 0.02f) {
-                                    onPinchZoom(zoom)
-                                }
+                            awaitEachGesture {
+                                do {
+                                    val event = awaitPointerEvent()
+                                    if (event.changes.count { it.pressed } >= 2) {
+                                        val zoomDelta = event.calculateZoom()
+                                        if (zoomDelta.isFinite() && abs(zoomDelta - 1f) > 0.004f) {
+                                            onPinchZoom(zoomDelta)
+                                            event.changes.forEach { it.consume() }
+                                        }
+                                    }
+                                } while (event.changes.any { it.pressed })
                             }
                         }
                     }
@@ -844,7 +867,7 @@ private fun BoxScope.ViewfinderTelemetryOverlay(
                 else -> "f/1.6"
             }
             Text(
-                "$zStr · ${eqMm}mm · $ap · ${if (lens.supportsRaw) "RAW" else lens.kind.mpLabel}",
+                "$zStr · ${eqMm}mm · $ap · ${if (state.rawEnabled && lens.supportsRaw) "DNG" else lens.kind.mpLabel}",
                 color = FrameColors.Cream,
                 fontSize = 10.sp,
                 fontFamily = FontFamily.Monospace,
@@ -1529,21 +1552,24 @@ private fun PortraitDrawer(
     onSetPortraitFStop: (Float) -> Unit,
     onSelectPortraitLighting: (PortraitLighting) -> Unit
 ) {
+    val stops = com.framedmoto.camera.editor.PortraitBlurEngine.F_STOPS
+    val activeStopIdx = com.framedmoto.camera.editor.PortraitBlurEngine.fStopToStopIndex(state.portraitFStop)
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(FrameColors.Surface)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp)
+            .padding(horizontal = 12.dp, vertical = 5.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                 PortraitFocalLength.entries.forEach { focal ->
-                    val selected = state.portraitFocalLength == focal
+                    val selected = abs(state.currentZoomRatio - focal.zoomRatio) < 0.25f &&
+                        state.activeLens?.kind?.isFront != true
                     Text(
                         focal.label,
                         color = if (selected) FrameColors.Bg else FrameColors.Cream,
@@ -1554,7 +1580,7 @@ private fun PortraitDrawer(
                             .clip(RoundedCornerShape(8.dp))
                             .background(if (selected) FrameColors.Amber else FrameColors.SurfaceHigh)
                             .clickable { onSelectPortraitFocal(focal) }
-                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
                     )
                 }
             }
@@ -1569,15 +1595,21 @@ private fun PortraitDrawer(
         Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Text("BOKEH", color = FrameColors.Muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(42.dp))
             Slider(
-                value = state.portraitFStop,
-                onValueChange = onSetPortraitFStop,
-                valueRange = 1.4f..16f,
+                value = activeStopIdx.toFloat(),
+                onValueChange = { idx ->
+                    val clamped = idx.toInt().coerceIn(0, stops.lastIndex)
+                    onSetPortraitFStop(stops[clamped])
+                },
+                valueRange = 0f..stops.lastIndex.toFloat(),
+                steps = stops.size - 2,
                 colors = SliderDefaults.colors(
                     thumbColor = FrameColors.Mint,
                     activeTrackColor = FrameColors.Mint,
-                    inactiveTrackColor = FrameColors.SurfaceHigh
+                    inactiveTrackColor = FrameColors.SurfaceHigh,
+                    activeTickColor = Color.Transparent,
+                    inactiveTickColor = Color.Transparent
                 ),
-                modifier = Modifier.weight(1f).height(26.dp)
+                modifier = Modifier.weight(1f)
             )
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -1586,14 +1618,14 @@ private fun PortraitDrawer(
                 Text(
                     style.label,
                     color = if (active) FrameColors.Bg else FrameColors.Cream,
-                    fontSize = 10.sp,
+                    fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier
                         .clip(RoundedCornerShape(8.dp))
                         .background(if (active) FrameColors.Mint else FrameColors.SurfaceHigh)
                         .clickable { onSelectPortraitLighting(style) }
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
                 )
             }
         }

@@ -145,7 +145,7 @@ object OpenCvMergeEngine {
             val refFloat = Mat()
             refBgr.convertTo(refFloat, CvType.CV_32FC3, 1.0 / 255.0)
             accSum = refFloat.clone()
-            accWeight = Mat.ones(h, w, CvType.CV_32FC3)
+            accWeight = Mat(h, w, CvType.CV_32FC3, Scalar(1.0, 1.0, 1.0))
 
             for (i in 1 until alignedBgr.size) {
                 val curFloat = Mat()

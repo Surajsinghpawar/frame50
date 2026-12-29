@@ -167,7 +167,7 @@ object NightStackEngine {
             val h = ref.rows()
             val w = ref.cols()
             accSum = refFloat.clone()
-            accWeight = Mat.ones(h, w, CvType.CV_32FC3)
+            accWeight = Mat(h, w, CvType.CV_32FC3, Scalar(1.0, 1.0, 1.0))
 
             val diff = Mat()
             val grayDiff = Mat()
