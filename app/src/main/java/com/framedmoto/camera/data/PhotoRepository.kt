@@ -190,9 +190,28 @@ class PhotoRepository(private val context: Context) {
                     val rendered = FilmLabEngine.render(src, recipe, record.specs, isPreview = false)
                     if (rendered != src) src.recycle()
                     resolver.openOutputStream(uri)?.use { out ->
-                        rendered.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                        rendered.compress(Bitmap.CompressFormat.JPEG, 97, out)
                     }
                     rendered.recycle()
+                    // Preserve original EXIF metadata (make, model, exposure, ISO, focal length, date, GPS if present)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        runCatching {
+                            resolver.openFileDescriptor(uri, "rw")?.use { pfd ->
+                                val tmpCopy = File(exportsCacheDir, "exif_tmp_${System.currentTimeMillis()}.jpg")
+                                try {
+                                    resolver.openInputStream(uri)?.use { inp -> tmpCopy.writeBytes(inp.readBytes()) }
+                                    if (tmpCopy.exists() && tmpCopy.length() > 0L) {
+                                        copyExifTags(File(record.originalPath), tmpCopy)
+                                        java.io.FileOutputStream(pfd.fileDescriptor).use { fout ->
+                                            tmpCopy.inputStream().use { inp -> inp.copyTo(fout) }
+                                        }
+                                    }
+                                } finally {
+                                    tmpCopy.delete()
+                                }
+                            }
+                        }
+                    }
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                     values.clear()
@@ -237,9 +256,10 @@ class PhotoRepository(private val context: Context) {
 
             val outFile = File(exportsCacheDir, "share_${record.id}.jpg")
             FileOutputStream(outFile).use { out ->
-                rendered.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                rendered.compress(Bitmap.CompressFormat.JPEG, 94, out)
             }
             rendered.recycle()
+            copyExifTags(File(record.originalPath), outFile)
 
             val uri = FileProvider.getUriForFile(
                 context,
@@ -348,6 +368,9 @@ class PhotoRepository(private val context: Context) {
             put("isImported", s.isImported)
             put("isUltraHdr", s.isUltraHdr)
             put("isNightVision", s.isNightVision)
+            put("qualityMode", s.qualityMode)
+            put("captureTag", s.captureTag)
+            put("detectedScenes", JSONArray(s.detectedScenes))
         }
         File(dir, "metadata.json").writeText(metaJson.toString(2))
     }
@@ -359,6 +382,10 @@ class PhotoRepository(private val context: Context) {
         if (!original.exists() || !metaFile.exists()) return null
 
         val m = JSONObject(metaFile.readText())
+        val scenesArr = m.optJSONArray("detectedScenes")
+        val parsedScenes = if (scenesArr != null) {
+            (0 until scenesArr.length()).mapNotNull { idx -> scenesArr.optString(idx).takeIf { it.isNotBlank() } }
+        } else emptyList()
         val specs = ShotExifSpecs(
             deviceLabel = m.optString("deviceLabel", "EDGE 50 ULTRA"),
             lensName = m.optString("lensName", "OV50H"),
@@ -371,7 +398,10 @@ class PhotoRepository(private val context: Context) {
             isRawCaptured = m.optBoolean("isRawCaptured", false),
             isImported = m.optBoolean("isImported", false),
             isUltraHdr = m.optBoolean("isUltraHdr", false),
-            isNightVision = m.optBoolean("isNightVision", false)
+            isNightVision = m.optBoolean("isNightVision", false),
+            qualityMode = m.optString("qualityMode", ""),
+            captureTag = m.optString("captureTag", ""),
+            detectedScenes = parsedScenes
         )
 
         val recipeFile = File(dir, "recipe.json")
@@ -529,8 +559,9 @@ class PhotoRepository(private val context: Context) {
         val dir = File(capturesDir, id).apply { mkdirs() }
         val originalFile = File(dir, "original.jpg")
         FileOutputStream(originalFile).use { out ->
-            editedBitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
+            editedBitmap.compress(Bitmap.CompressFormat.JPEG, 97, out)
         }
+        copyExifTags(File(sourceRecord.originalPath), originalFile)
         val thumbFile = File(dir, "thumb.jpg")
         createThumbnail(originalFile, thumbFile, maxEdge = 480)
 
@@ -538,7 +569,8 @@ class PhotoRepository(private val context: Context) {
         val updatedSpecs = sourceRecord.specs.copy(
             lensName = "$cleanBaseName · $tagLabel",
             captureTimeMillis = System.currentTimeMillis(),
-            isRawCaptured = false
+            isRawCaptured = false,
+            captureTag = tagLabel
         )
         val recipe = if (keepRecipe) sourceRecord.recipe else EditRecipe(
             aspectCrop = sourceRecord.recipe.aspectCrop,
@@ -556,6 +588,51 @@ class PhotoRepository(private val context: Context) {
         )
         writeJsonFiles(dir, newRecord)
         newRecord
+    }
+
+    private fun copyExifTags(src: File, dst: File) {
+        if (!src.exists() || !dst.exists()) return
+        runCatching {
+            val from = ExifInterface(src.absolutePath)
+            val to = ExifInterface(dst.absolutePath)
+            val tags = arrayOf(
+                ExifInterface.TAG_MAKE,
+                ExifInterface.TAG_MODEL,
+                ExifInterface.TAG_DATETIME,
+                ExifInterface.TAG_DATETIME_ORIGINAL,
+                ExifInterface.TAG_DATETIME_DIGITIZED,
+                ExifInterface.TAG_EXPOSURE_TIME,
+                ExifInterface.TAG_F_NUMBER,
+                ExifInterface.TAG_APERTURE_VALUE,
+                ExifInterface.TAG_PHOTOGRAPHIC_SENSITIVITY,
+                ExifInterface.TAG_ISO_SPEED_RATINGS,
+                ExifInterface.TAG_FOCAL_LENGTH,
+                ExifInterface.TAG_FOCAL_LENGTH_IN_35MM_FILM,
+                ExifInterface.TAG_WHITE_BALANCE,
+                ExifInterface.TAG_FLASH,
+                ExifInterface.TAG_EXPOSURE_BIAS_VALUE,
+                ExifInterface.TAG_METERING_MODE,
+                ExifInterface.TAG_COLOR_SPACE,
+                ExifInterface.TAG_GPS_LATITUDE,
+                ExifInterface.TAG_GPS_LATITUDE_REF,
+                ExifInterface.TAG_GPS_LONGITUDE,
+                ExifInterface.TAG_GPS_LONGITUDE_REF,
+                ExifInterface.TAG_GPS_ALTITUDE,
+                ExifInterface.TAG_GPS_ALTITUDE_REF
+            )
+            var changed = false
+            for (tag in tags) {
+                val v = from.getAttribute(tag)
+                if (!v.isNullOrEmpty()) {
+                    to.setAttribute(tag, v)
+                    changed = true
+                }
+            }
+            if (changed) {
+                to.setAttribute(ExifInterface.TAG_SOFTWARE, "Frame50 2.0")
+                to.saveAttributes()
+            }
+        }
     }
 
     private fun bakeExifRotationIfNeeded(file: File) {

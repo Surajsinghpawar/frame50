@@ -17,8 +17,8 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 12
-        versionName = "1.9.1-night-fix"
+        versionCode = 13
+        versionName = "2.0.0-pro-suite"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -90,9 +90,11 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.google.mlkit:face-detection:16.1.7")
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
+    implementation("com.google.mlkit:image-labeling:17.0.9")
     implementation("org.opencv:opencv:4.13.0")
     implementation("com.google.ai.edge.litert:litert:2.0.3")
     implementation("com.google.firebase:firebase-ai:18.0.0")
     implementation("com.google.firebase:firebase-appcheck-playintegrity:20.0.0")
     implementation("com.google.firebase:firebase-appcheck-debug:20.0.0")
+    testImplementation("junit:junit:4.13.2")
 }

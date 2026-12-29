@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -82,14 +83,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.framedmoto.camera.data.CaptureMode
+import com.framedmoto.camera.data.CaptureQualityMode
 import com.framedmoto.camera.data.Edge50UltraProfile
 import com.framedmoto.camera.data.FlashMode
 import com.framedmoto.camera.data.GridMode
 import com.framedmoto.camera.data.LensKind
 import com.framedmoto.camera.data.NormalizedBox
+import com.framedmoto.camera.data.PortraitFocalLength
+import com.framedmoto.camera.data.PortraitLighting
 import com.framedmoto.camera.data.TimerMode
 import com.framedmoto.camera.data.WhiteBalancePreset
 import com.framedmoto.camera.ui.CameraUiState
+import com.framedmoto.camera.ui.components.ZoomScrollWheel
 import com.framedmoto.camera.ui.theme.FrameColors
 import com.framedmoto.camera.vision.PoseGuide
 import com.framedmoto.camera.vision.PoseLibrary
@@ -112,6 +117,11 @@ fun CameraScreen(
     onCycleGrid: () -> Unit,
     onCycleFlash: () -> Unit,
     onCycleTimer: () -> Unit = {},
+    onToggleQualityMode: () -> Unit = {},
+    onSelectPortraitFocal: (PortraitFocalLength) -> Unit = {},
+    onSetPortraitFStop: (Float) -> Unit = {},
+    onSelectPortraitLighting: (PortraitLighting) -> Unit = {},
+    onApplyAutoSuggestion: () -> Unit = {},
     onToggleAeAfLock: () -> Unit = {},
     onToggleHistogram: () -> Unit = {},
     onToggleFocusPeaking: () -> Unit = {},
@@ -191,7 +201,22 @@ fun CameraScreen(
                         .clickable(onClick = onCycleAspect)
                         .padding(horizontal = 8.dp, vertical = 4.dp)
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    state.qualityMode.label,
+                    color = if (state.qualityMode == CaptureQualityMode.QUALITY) FrameColors.Bg else FrameColors.Cream,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (state.qualityMode == CaptureQualityMode.QUALITY) FrameColors.Amber else FrameColors.SurfaceHigh
+                        )
+                        .clickable(onClick = onToggleQualityMode)
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
+                )
+                Spacer(Modifier.width(5.dp))
                 Text(
                     if (state.rawEnabled) "DNG" else "JPG",
                     color = if (state.rawEnabled) FrameColors.Bg else FrameColors.Muted,
@@ -204,7 +229,7 @@ fun CameraScreen(
                         .clickable(onClick = onToggleRaw)
                         .padding(horizontal = 7.dp, vertical = 4.dp)
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(5.dp))
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(6.dp))
@@ -553,6 +578,61 @@ fun CameraScreen(
                                 .background(FrameColors.OverlayDark, RoundedCornerShape(5.dp))
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
                         )
+                    }
+                    // Advanced #5: Live Shake & Low-Light warnings
+                    state.shakeWarning?.let { warn ->
+                        Row(
+                            modifier = Modifier
+                                .background(FrameColors.Danger.copy(alpha = 0.85f), RoundedCornerShape(6.dp))
+                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text(warn, color = Color.White, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    state.lowLightWarning?.let { warn ->
+                        Row(
+                            modifier = Modifier
+                                .background(FrameColors.OverlayDark, RoundedCornerShape(6.dp))
+                                .border(1.dp, FrameColors.Amber.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                .clickable { onSelectCaptureMode(CaptureMode.NIGHT) }
+                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = FrameColors.Amber, modifier = Modifier.size(11.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text(warn, color = FrameColors.Amber, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                    // Live Offline Auto-Suggest Scene Pill (runs automatically on camera open!)
+                    if (state.scanResult == null && state.settings.autoOfflineSceneSuggestEnabled) {
+                        state.autoSuggestion?.let { sug ->
+                            val diffLens = state.activeLens?.kind != null && state.activeLens.kind != sug.recommendedLens
+                            val sugText = if (diffLens) {
+                                "AUTO: ${sug.subjectLabel} · Try ${sug.recommendedLens.zoomLabel}"
+                            } else {
+                                "AUTO: ${sug.subjectLabel} · ${sug.compositionRule}"
+                            }
+                            Text(
+                                sugText,
+                                color = if (diffLens) FrameColors.Bg else FrameColors.Mint,
+                                fontSize = 9.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (diffLens) FrameColors.Amber else FrameColors.OverlayDark)
+                                    .border(
+                                        1.dp,
+                                        if (diffLens) FrameColors.Amber else FrameColors.Mint.copy(alpha = 0.55f),
+                                        RoundedCornerShape(6.dp)
+                                    )
+                                    .clickable(onClick = onApplyAutoSuggestion)
+                                    .padding(horizontal = 7.dp, vertical = 3.dp)
+                            )
+                        }
                     }
                 }
 
@@ -1009,121 +1089,147 @@ fun CameraScreen(
             }
         }
 
-        // Optical Lens Switcher Row (0.5x 12mm · 1x 23mm · 3x 72mm · 6x 144mm) + Scan Button
+        // Portrait Mode Stock-Style Controls (24/35/50/85mm · f/1.4–f/16 aperture · Natural/Studio/Contour/Stage/Mono)
+        AnimatedVisibility(visible = state.captureMode == CaptureMode.PORTRAIT) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(FrameColors.Surface)
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        PortraitFocalLength.entries.forEach { focal ->
+                            val selected = state.portraitFocalLength == focal
+                            Text(
+                                focal.label,
+                                color = if (selected) FrameColors.Bg else FrameColors.Cream,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (selected) FrameColors.Amber else FrameColors.SurfaceHigh)
+                                    .clickable { onSelectPortraitFocal(focal) }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+                    }
+                    Text(
+                        String.format(Locale.US, "f/%.1f", state.portraitFStop),
+                        color = FrameColors.Mint,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("BOKEH", color = FrameColors.Muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(42.dp))
+                    Slider(
+                        value = state.portraitFStop,
+                        onValueChange = onSetPortraitFStop,
+                        valueRange = 1.4f..16f,
+                        colors = SliderDefaults.colors(
+                            thumbColor = FrameColors.Mint,
+                            activeTrackColor = FrameColors.Mint,
+                            inactiveTrackColor = FrameColors.SurfaceHigh
+                        ),
+                        modifier = Modifier.weight(1f).height(26.dp)
+                    )
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    items(PortraitLighting.entries) { style ->
+                        val active = state.portraitLighting == style
+                        Text(
+                            style.label,
+                            color = if (active) FrameColors.Bg else FrameColors.Cream,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (active) FrameColors.Mint else FrameColors.SurfaceHigh)
+                                .clickable { onSelectPortraitLighting(style) }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Tactile Rotary Zoom Scroll Wheel + AI SCAN Button Row
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(
-                modifier = Modifier
-                    .background(FrameColors.SurfaceHigh, RoundedCornerShape(22.dp))
-                    .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                val z = state.currentZoomRatio
-                val isFront = activeLens?.kind?.isFront == true
-                listOf(LensKind.ULTRAWIDE, LensKind.WIDE, LensKind.TELEPHOTO).forEach { kind ->
-                    val selected = !isFront && when (kind) {
-                        LensKind.ULTRAWIDE -> z < 0.75f
-                        LensKind.WIDE -> z in 0.75f..2.3f
-                        LensKind.TELEPHOTO -> z in 2.3f..4.8f
-                        LensKind.SELFIE -> false
-                    }
-                    Column(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(18.dp))
-                            .background(if (selected) FrameColors.Amber else Color.Transparent)
-                            .clickable { onSelectLens(kind) }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            kind.zoomLabel,
-                            color = if (selected) FrameColors.Bg else FrameColors.Cream,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        Text(
-                            "${kind.focalEqMm}mm",
-                            color = if (selected) FrameColors.Bg.copy(alpha = 0.8f) else FrameColors.Muted,
-                            fontSize = 8.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-                }
-                val is6x = !isFront && z > 4.8f
-                Column(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(if (is6x) FrameColors.Amber else Color.Transparent)
-                        .clickable { onSetZoomRatio(6.0f) }
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally
-                ) {
-                    Text(
-                        "6×",
-                        color = if (is6x) FrameColors.Bg else FrameColors.Cream,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                    Text(
-                        "144mm",
-                        color = if (is6x) FrameColors.Bg.copy(alpha = 0.8f) else FrameColors.Muted,
-                        fontSize = 8.sp,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-            }
+            val isFront = activeLens?.kind?.isFront == true
+            ZoomScrollWheel(
+                currentZoom = state.currentZoomRatio,
+                minZoom = activeLens?.minZoomRatio ?: if (isFront) 1.0f else 0.5f,
+                maxZoom = activeLens?.maxZoomRatio ?: if (isFront) 8.0f else 20.0f,
+                isFront = isFront,
+                hapticsEnabled = state.settings.hapticsEnabled,
+                onZoomChange = onSetZoomRatio,
+                modifier = Modifier.weight(1f)
+            )
 
-            // ✦ SCAN Button (Hybrid On-Device CV / Gemini Vision)
-            Row(
+            // ✦ AI SCAN Button (Deep Gemini Vision when enabled or subject-locking CV scan)
+            Column(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(22.dp))
+                    .clip(RoundedCornerShape(14.dp))
                     .background(FrameColors.SurfaceHigh)
                     .border(
                         1.5.dp,
                         if (state.scanResult != null) FrameColors.Mint else FrameColors.Amber,
-                        RoundedCornerShape(22.dp)
+                        RoundedCornerShape(14.dp)
                     )
                     .clickable(enabled = !state.isScanning, onClick = onScanClick)
-                    .padding(horizontal = 14.dp, vertical = 9.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
             ) {
                 if (state.isScanning) {
                     CircularProgressIndicator(
                         color = FrameColors.Amber,
                         strokeWidth = 2.dp,
-                        modifier = Modifier.size(14.dp)
+                        modifier = Modifier.size(16.dp)
                     )
                 } else {
                     Icon(
                         Icons.Rounded.AutoAwesome,
-                        contentDescription = "Scan composition",
+                        contentDescription = "AI Scan",
                         tint = if (state.scanResult != null) FrameColors.Mint else FrameColors.Amber,
-                        modifier = Modifier.size(16.dp)
+                        modifier = Modifier.size(18.dp)
                     )
                 }
-                Spacer(Modifier.width(5.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
-                    if (state.isScanning) "SCAN..." else "SCAN",
+                    if (state.isScanning) "..." else "AI SCAN",
                     color = FrameColors.Cream,
-                    fontSize = 11.sp,
+                    fontSize = 8.sp,
                     fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
+                    fontFamily = FontFamily.Monospace,
+                    letterSpacing = 0.5.sp
                 )
             }
         }
 
-        // Native Capture Mode Switcher (PHOTO = burst/RAW · UHDR = 10-bit JPEG_R · NIGHT = 6× Night Vision Stack)
+        // Redesigned Capture Mode Switcher (PHOTO · PORTRAIT · UHDR · NIGHT)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 2.dp),
+                .padding(horizontal = 14.dp, vertical = 2.dp),
             horizontalArrangement = Arrangement.Center,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1131,27 +1237,28 @@ fun CameraScreen(
                 modifier = Modifier
                     .background(FrameColors.SurfaceHigh, RoundedCornerShape(16.dp))
                     .padding(3.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 CaptureMode.entries.forEach { mode ->
                     val selected = state.captureMode == mode
                     val activeColor = when (mode) {
                         CaptureMode.NIGHT -> FrameColors.Mint
+                        CaptureMode.PORTRAIT -> FrameColors.Amber
                         CaptureMode.ULTRA_HDR -> FrameColors.Amber
                         CaptureMode.PHOTO -> FrameColors.Cream
                     }
                     Text(
                         mode.label,
                         color = if (selected) FrameColors.Bg else FrameColors.Muted,
-                        fontSize = 10.sp,
+                        fontSize = 9.5.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
-                        letterSpacing = 0.8.sp,
+                        letterSpacing = 0.6.sp,
                         modifier = Modifier
                             .clip(RoundedCornerShape(13.dp))
                             .background(if (selected) activeColor else Color.Transparent)
                             .clickable(enabled = !state.isCapturing) { onSelectCaptureMode(mode) }
-                            .padding(horizontal = 14.dp, vertical = 5.dp)
+                            .padding(horizontal = 12.dp, vertical = 5.dp)
                     )
                 }
             }
@@ -1161,7 +1268,7 @@ fun CameraScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp, vertical = 10.dp),
+                .padding(horizontal = 24.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
@@ -1211,7 +1318,7 @@ fun CameraScreen(
             // Shutter Button (lights up Mint when aligned + level)
             Box(
                 modifier = Modifier
-                    .size(74.dp)
+                    .size(72.dp)
                     .clip(CircleShape)
                     .border(3.5.dp, shutterGlowColor, CircleShape)
                     .clickable(enabled = !state.isCapturing, onClick = onCapture)
@@ -1245,20 +1352,29 @@ fun CameraScreen(
                 )
             }
 
-            // Quick spacer balance / count indicator
+            // Dynamic active capture mode badge
+            val (badgeTop, badgeBot, badgeColor) = when {
+                state.captureMode == CaptureMode.NIGHT -> Triple("6×", "NIGHT", FrameColors.Mint)
+                state.captureMode == CaptureMode.PORTRAIT -> Triple(String.format(Locale.US, "f/%.1f", state.portraitFStop), state.portraitLighting.shortLabel, FrameColors.Mint)
+                state.captureMode == CaptureMode.ULTRA_HDR -> Triple("10b", "UHDR", FrameColors.Amber)
+                state.rawEnabled -> Triple("DNG", "SINGLE", FrameColors.Mint)
+                state.settings.exposureBracketHdrEnabled -> Triple("3×EV", "HDR", FrameColors.Amber)
+                state.settings.multiFrameSuperResZoomEnabled && state.currentZoomRatio >= 2.5f -> Triple("4×", "MF-SR", FrameColors.Mint)
+                else -> Triple("×${state.settings.burstFrameCount}", "BURST", FrameColors.Amber)
+            }
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier.width(48.dp)
             ) {
                 Text(
-                    if (state.rawEnabled) "DNG" else "×${state.settings.burstFrameCount}",
-                    color = if (state.rawEnabled) FrameColors.Mint else FrameColors.Amber,
-                    fontSize = 12.sp,
+                    badgeTop,
+                    color = badgeColor,
+                    fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    if (state.rawEnabled) "SINGLE" else "BURST",
+                    badgeBot,
                     color = FrameColors.Muted,
                     fontSize = 8.sp,
                     fontFamily = FontFamily.Monospace

@@ -3,6 +3,7 @@ package com.framedmoto.camera.editor
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.util.Log
+import com.framedmoto.camera.data.PortraitLighting
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.SegmentationMask
@@ -13,19 +14,30 @@ import kotlinx.coroutines.withContext
 import java.nio.ByteOrder
 import kotlin.coroutines.resume
 import kotlin.math.max
+import kotlin.math.sqrt
 
 /**
- * On-device Portrait Blur using ML Kit Selfie Segmentation (16.0.0-beta6)
- * combined with Gaussian bokeh blur (OpenCV with pure-Kotlin fallback) and
- * smoothstep feathered edge blending.
+ * On-device Portrait Mode Engine using ML Kit Selfie Segmentation (16.0.0-beta6),
+ * f-stop aperture bokeh blur (f/1.4 -> f/16), and stock-camera lighting styles:
+ * Natural, Studio, Contour, Stage, and Stage Mono.
  */
 object PortraitBlurEngine {
 
     private const val TAG = "Frame50Portrait"
 
+    val F_STOPS = listOf(1.4f, 1.8f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11f, 16f)
+
+    fun fStopToBlurStrength(fStop: Float): Float {
+        // Maps f/1.4 (strong creamy bokeh = 1.0) -> f/16 (nearly sharp = 0.08)
+        val clamped = fStop.coerceIn(1.4f, 16f)
+        val logRatio = (kotlin.math.ln(clamped) - kotlin.math.ln(1.4f)) / (kotlin.math.ln(16f) - kotlin.math.ln(1.4f))
+        return (1.0f - logRatio * 0.92f).coerceIn(0.08f, 1.0f)
+    }
+
     suspend fun applyPortraitBlur(
         source: Bitmap,
-        blurStrength: Float = 0.65f
+        blurStrength: Float = 0.65f,
+        lighting: PortraitLighting = PortraitLighting.NATURAL
     ): Result<Bitmap> = withContext(Dispatchers.Default) {
         val options = SelfieSegmenterOptions.Builder()
             .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
@@ -50,22 +62,32 @@ object PortraitBlurEngine {
 
             // Verify there is actually a meaningful foreground subject
             val fgFraction = conf.count { it > 0.45f }.toFloat() / conf.size.coerceAtLeast(1)
-            Log.d(TAG, "Mask ${mw}x${mh}, fgFraction=$fgFraction, blurStrength=$blurStrength")
+            Log.d(TAG, "Mask ${mw}x${mh}, fgFraction=$fgFraction, blur=$blurStrength, lighting=${lighting.name}")
             if (fgFraction < 0.015f) {
                 return@withContext Result.failure(IllegalStateException("No portrait subject detected"))
             }
 
-            val radius = (blurStrength.coerceIn(0.1f, 1f) * (max(w, h) * 0.028f)).toInt().coerceIn(7, 48)
-            val blurredBg = OpenCvMergeEngine.blurBitmap(source, radius)
+            val radius = (blurStrength.coerceIn(0.08f, 1f) * (max(w, h) * 0.030f)).toInt().coerceIn(5, 52)
+            val blurredBg = if (lighting == PortraitLighting.STAGE || lighting == PortraitLighting.STAGE_MONO) {
+                null
+            } else {
+                OpenCvMergeEngine.blurBitmap(source, radius)
+            }
 
             val srcPx = IntArray(w * h)
             val bgPx = IntArray(w * h)
             val outPx = IntArray(w * h)
             source.getPixels(srcPx, 0, w, 0, 0, w, h)
-            blurredBg.getPixels(bgPx, 0, w, 0, 0, w, h)
-            blurredBg.recycle()
+            if (blurredBg != null) {
+                blurredBg.getPixels(bgPx, 0, w, 0, 0, w, h)
+                blurredBg.recycle()
+            }
 
-            // Bilinear mask sample + smoothstep edge feathering
+            val cx = w * 0.5f
+            val cy = h * 0.44f
+            val maxDist = sqrt(cx * cx + cy * cy).coerceAtLeast(1f)
+
+            // Bilinear mask sample + smoothstep edge feathering + lighting style
             for (y in 0 until h) {
                 val my = (y.toFloat() / h * (mh - 1)).coerceIn(0f, (mh - 1).toFloat())
                 val y0 = my.toInt()
@@ -92,10 +114,63 @@ object PortraitBlurEngine {
 
                     val idx = y * w + x
                     val s = srcPx[idx]
-                    val b = bgPx[idx]
-                    val r = (Color.red(b) + (Color.red(s) - Color.red(b)) * alpha).toInt().coerceIn(0, 255)
-                    val g = (Color.green(b) + (Color.green(s) - Color.green(b)) * alpha).toInt().coerceIn(0, 255)
-                    val bl = (Color.blue(b) + (Color.blue(s) - Color.blue(b)) * alpha).toInt().coerceIn(0, 255)
+                    var sr = Color.red(s).toFloat()
+                    var sg = Color.green(s).toFloat()
+                    var sb = Color.blue(s).toFloat()
+
+                    val br: Float
+                    val bg: Float
+                    val bb: Float
+
+                    when (lighting) {
+                        PortraitLighting.NATURAL -> {
+                            val b = bgPx[idx]
+                            br = Color.red(b).toFloat()
+                            bg = Color.green(b).toFloat()
+                            bb = Color.blue(b).toFloat()
+                        }
+                        PortraitLighting.STUDIO -> {
+                            // Subtle bright clean subject fill + soft bokeh background
+                            sr = (sr * 1.07f + 5f).coerceIn(0f, 255f)
+                            sg = (sg * 1.06f + 4f).coerceIn(0f, 255f)
+                            sb = (sb * 1.05f + 3f).coerceIn(0f, 255f)
+                            val b = bgPx[idx]
+                            br = Color.red(b).toFloat() * 0.96f
+                            bg = Color.green(b).toFloat() * 0.96f
+                            bb = Color.blue(b).toFloat() * 0.96f
+                        }
+                        PortraitLighting.CONTOUR -> {
+                            // Directional sculpted contrast on subject + softly dimmed background
+                            val dx = x - cx
+                            val dy = y - cy
+                            val radial = (sqrt(dx * dx + dy * dy) / maxDist).coerceIn(0f, 1f)
+                            val sculpt = (1.08f - radial * 0.24f).coerceIn(0.80f, 1.10f)
+                            sr = ((sr - 128f) * 1.14f + 128f) * sculpt
+                            sg = ((sg - 128f) * 1.14f + 128f) * sculpt
+                            sb = ((sb - 128f) * 1.14f + 128f) * sculpt
+                            val b = bgPx[idx]
+                            br = Color.red(b).toFloat() * 0.80f
+                            bg = Color.green(b).toFloat() * 0.80f
+                            bb = Color.blue(b).toFloat() * 0.80f
+                        }
+                        PortraitLighting.STAGE -> {
+                            // Subject cleanly lit against dramatic deep stage black
+                            sr = (sr * 1.06f).coerceIn(0f, 255f)
+                            sg = (sg * 1.05f).coerceIn(0f, 255f)
+                            sb = (sb * 1.04f).coerceIn(0f, 255f)
+                            br = 6f; bg = 6f; bb = 8f
+                        }
+                        PortraitLighting.STAGE_MONO -> {
+                            val lum = (0.299f * sr + 0.587f * sg + 0.114f * sb)
+                            val mono = (((lum - 128f) * 1.24f) + 132f).coerceIn(0f, 255f)
+                            sr = mono; sg = mono; sb = mono
+                            br = 4f; bg = 4f; bb = 5f
+                        }
+                    }
+
+                    val r = (br + (sr - br) * alpha).toInt().coerceIn(0, 255)
+                    val g = (bg + (sg - bg) * alpha).toInt().coerceIn(0, 255)
+                    val bl = (bb + (sb - bb) * alpha).toInt().coerceIn(0, 255)
                     outPx[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or bl
                 }
             }

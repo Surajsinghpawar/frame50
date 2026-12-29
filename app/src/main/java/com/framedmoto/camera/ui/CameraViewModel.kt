@@ -65,6 +65,14 @@ data class CameraUiState(
     val timerMode: com.framedmoto.camera.data.TimerMode = com.framedmoto.camera.data.TimerMode.OFF,
     val timerCountdownSec: Int = 0,
     val captureMode: com.framedmoto.camera.data.CaptureMode = com.framedmoto.camera.data.CaptureMode.PHOTO,
+    val qualityMode: com.framedmoto.camera.data.CaptureQualityMode = com.framedmoto.camera.data.CaptureQualityMode.QUALITY,
+    val portraitFocalLength: com.framedmoto.camera.data.PortraitFocalLength = com.framedmoto.camera.data.PortraitFocalLength.MM50,
+    val portraitFStop: Float = 2.0f,
+    val portraitLighting: com.framedmoto.camera.data.PortraitLighting = com.framedmoto.camera.data.PortraitLighting.NATURAL,
+    val autoSuggestion: ScanResult? = null,
+    val shakeWarning: String? = null,
+    val lowLightWarning: String? = null,
+    val showZoomWheel: Boolean = true,
     val aeAfLocked: Boolean = false,
     val showHistogram: Boolean = false,
     val showFocusPeaking: Boolean = false,
@@ -107,6 +115,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             settings = initialSettings,
             aspectRatio = initialSettings.defaultAspect,
             rawEnabled = initialSettings.captureRawWhenSupported,
+            qualityMode = initialSettings.qualityMode,
             availableLenses = cameraController.resolvedLenses,
             capabilityReport = cameraController.capabilityReport,
             activeLens = cameraController.lensForKind(LensKind.WIDE)
@@ -119,12 +128,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var bannerJob: Job? = null
     private var timerJob: Job? = null
     private var proTelemetryJob: Job? = null
+    private var autoSuggestJob: Job? = null
 
     private val levelSensor = LevelSensorManager(application) { roll, _, level ->
         _state.update { it.copy(rollDeg = roll, isLevel = level) }
     }
 
     init {
+        cameraController.qualityMode = initialSettings.qualityMode
         cameraController.onLensChanged = { lens ->
             _state.update {
                 it.copy(
@@ -161,6 +172,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         levelSensor.stop()
         stopTrackingLoop()
         stopProTelemetry()
+        stopAutoSuggestLoop()
         timerJob?.cancel()
         timerJob = null
         cameraController.closeCamera()
@@ -172,14 +184,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val st = tv.surfaceTexture ?: return
         val lens = _state.value.activeLens ?: cameraController.lensForKind(LensKind.WIDE) ?: return
         cameraController.rawEnabled = _state.value.rawEnabled
+        cameraController.qualityMode = _state.value.qualityMode
         cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
         tv.post { cameraController.applyCenterCropTransform(tv) }
         startProTelemetryIfNeeded()
+        startAutoSuggestLoop()
     }
 
     fun onTextureDestroyed(surfaceTexture: SurfaceTexture) {
         if (cameraController.isUsingSurfaceTexture(surfaceTexture)) {
             stopProTelemetry()
+            stopAutoSuggestLoop()
             cameraController.closeCamera()
         }
     }
@@ -191,12 +206,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (cameraController.isCameraActiveOn(st)) return
         val lens = _state.value.activeLens ?: cameraController.lensForKind(LensKind.WIDE) ?: return
         cameraController.rawEnabled = _state.value.rawEnabled
+        cameraController.qualityMode = _state.value.qualityMode
         cameraController.openLens(lens, st, tv.width.coerceAtLeast(1080), tv.height.coerceAtLeast(1440))
         tv.post { cameraController.applyCenterCropTransform(tv) }
         if (_state.value.scanResult != null) {
             startTrackingLoop()
         }
         startProTelemetryIfNeeded()
+        startAutoSuggestLoop()
     }
 
     fun onPreviewSizeChanged(tv: TextureView) {
@@ -212,6 +229,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (screen != AppScreen.CAMERA) {
             stopTrackingLoop()
             stopProTelemetry()
+            stopAutoSuggestLoop()
             if (previous == AppScreen.CAMERA) {
                 cameraController.closeCamera()
             }
@@ -401,6 +419,113 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         proTelemetryJob = null
     }
 
+    private fun startAutoSuggestLoop() {
+        if (autoSuggestJob?.isActive == true) return
+        autoSuggestJob = viewModelScope.launch {
+            delay(800L) // give preview stream a beat to warm up AE telemetry
+            while (isActive && _state.value.screen == AppScreen.CAMERA) {
+                val s = _state.value
+                val tv = textureViewRef?.get()
+                if (!s.isCapturing && tv != null && tv.isAvailable) {
+                    // 1) Live Shake & Low-Light Warnings (Advanced #5)
+                    val iso = cameraController.lastObservedIso
+                    val shutterNs = cameraController.lastObservedShutterNs
+                    val hasOis = s.activeLens?.supportsOis == true
+                    val shakeWarn = if (s.settings.shakeAndLowLightWarningsEnabled) {
+                        val minSafeShutterNs = if (hasOis) 1_000_000_000L / 15L else 1_000_000_000L / 40L
+                        if (shutterNs > minSafeShutterNs) {
+                            "Hold steady · ${com.framedmoto.camera.data.Edge50UltraProfile.formatShutter(shutterNs)}"
+                        } else null
+                    } else null
+                    val lowLightWarn = if (s.settings.shakeAndLowLightWarningsEnabled && iso >= 1600) {
+                        if (s.captureMode == com.framedmoto.camera.data.CaptureMode.PHOTO) {
+                            "Low light · ISO $iso · Try NIGHT"
+                        } else {
+                            "Low light · ISO $iso"
+                        }
+                    } else null
+
+                    // 2) Live Offline Auto-Scene Suggest (fixes offline framing not running automatically!)
+                    var suggestion: ScanResult? = null
+                    if (s.settings.autoOfflineSceneSuggestEnabled && s.scanResult == null && !s.drawFrameMode) {
+                        val bmp = runCatching { tv.getBitmap(192, 256) }.getOrNull()
+                        if (bmp != null) {
+                            val lensKind = s.activeLens?.kind ?: LensKind.WIDE
+                            suggestion = withContext(Dispatchers.Default) {
+                                CompositionScanner.scanOnDevice(bmp, lensKind)
+                            }
+                            bmp.recycle()
+                        }
+                    }
+
+                    _state.update {
+                        it.copy(
+                            autoSuggestion = if (it.scanResult == null) suggestion else null,
+                            shakeWarning = shakeWarn,
+                            lowLightWarning = lowLightWarn,
+                            liveIso = iso,
+                            liveShutterNs = shutterNs
+                        )
+                    }
+                }
+                delay(1500L)
+            }
+        }
+    }
+
+    private fun stopAutoSuggestLoop() {
+        autoSuggestJob?.cancel()
+        autoSuggestJob = null
+    }
+
+    fun applyAutoSuggestion() {
+        val sug = _state.value.autoSuggestion ?: return
+        if (_state.value.activeLens?.kind != sug.recommendedLens) {
+            selectLens(sug.recommendedLens)
+        }
+        val step = _state.value.activeLens?.evStep ?: (1f / 3f)
+        if (sug.recommendedEv != 0f) {
+            setEvSteps((sug.recommendedEv / step).toInt())
+        }
+        showBanner("Applied: ${sug.subjectLabel} · ${sug.recommendedLens.zoomLabel}")
+    }
+
+    fun toggleQualityMode() {
+        val next = if (_state.value.qualityMode == com.framedmoto.camera.data.CaptureQualityMode.QUALITY) {
+            com.framedmoto.camera.data.CaptureQualityMode.FAST
+        } else {
+            com.framedmoto.camera.data.CaptureQualityMode.QUALITY
+        }
+        cameraController.qualityMode = next
+        cameraController.applyRepeatingRequest()
+        val updatedSettings = _state.value.settings.copy(qualityMode = next)
+        settingsStore.save(updatedSettings)
+        _state.update { it.copy(qualityMode = next, settings = updatedSettings) }
+        showBanner("${next.label} mode · ${next.subtitle}")
+    }
+
+    fun selectPortraitFocalLength(focal: com.framedmoto.camera.data.PortraitFocalLength) {
+        _state.update { it.copy(portraitFocalLength = focal) }
+        if (_state.value.activeLens?.kind?.isFront == true) {
+            selectLens(LensKind.WIDE)
+        }
+        setZoomRatio(focal.zoomRatio)
+        showBanner("Portrait ${focal.label}")
+    }
+
+    fun setPortraitFStop(fStop: Float) {
+        _state.update { it.copy(portraitFStop = fStop.coerceIn(1.4f, 16f)) }
+    }
+
+    fun selectPortraitLighting(lighting: com.framedmoto.camera.data.PortraitLighting) {
+        _state.update { it.copy(portraitLighting = lighting) }
+        showBanner("Lighting: ${lighting.label}")
+    }
+
+    fun toggleZoomWheel() {
+        _state.update { it.copy(showZoomWheel = !it.showZoomWheel) }
+    }
+
     fun selectCaptureMode(mode: com.framedmoto.camera.data.CaptureMode) {
         val previous = _state.value.captureMode
         if (mode == previous) return
@@ -416,6 +541,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 cameraError = null
             )
         }
+        if (mode == com.framedmoto.camera.data.CaptureMode.PORTRAIT) {
+            setZoomRatio(_state.value.portraitFocalLength.zoomRatio)
+        }
         val needSessionReopen = previous == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR ||
             mode == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR
         if (needSessionReopen) {
@@ -429,7 +557,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
         showBanner(
             when (mode) {
-                com.framedmoto.camera.data.CaptureMode.PHOTO -> "Photo mode (burst / RAW)"
+                com.framedmoto.camera.data.CaptureMode.PHOTO -> "Photo mode (burst / RAW / HDR)"
+                com.framedmoto.camera.data.CaptureMode.PORTRAIT -> "Portrait mode · ${_state.value.portraitFocalLength.label} · f/${String.format(java.util.Locale.US, "%.1f", _state.value.portraitFStop)}"
                 com.framedmoto.camera.data.CaptureMode.ULTRA_HDR -> "Ultra HDR 10-bit (JPEG_R)"
                 com.framedmoto.camera.data.CaptureMode.NIGHT -> "Night Vision Stack (6× long exposure)"
             }
@@ -762,10 +891,263 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Single-shot path for RAW+JPEG and Ultra HDR (JPEG_R)
-        val isSingleShotMode = _state.value.rawEnabled ||
+        // Portrait Mode: crisp original + on-device ML Kit bokeh & stock lighting style (keeps original untouched!)
+        if (activeMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT) {
+            val fStop = _state.value.portraitFStop
+            val lighting = _state.value.portraitLighting
+            val blurStrength = com.framedmoto.camera.editor.PortraitBlurEngine.fStopToBlurStrength(fStop)
+            _state.update {
+                it.copy(
+                    isCapturing = true,
+                    burstProgress = com.framedmoto.camera.data.BurstProgress(
+                        captured = 0, total = 2, keptTopCount = 0,
+                        statusText = "Portrait · f/${String.format(java.util.Locale.US, "%.1f", fStop)} ${lighting.shortLabel}…"
+                    )
+                )
+            }
+            cameraController.capturePhoto(deviceRotationDeg = 0) { result ->
+                viewModelScope.launch {
+                    result.onSuccess { frame ->
+                        val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                            aspectCrop = _state.value.aspectRatio,
+                            showDateStamp = _state.value.settings.defaultDateStamp,
+                            seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                        )
+                        val origRecord = photoRepository.saveCapture(
+                            jpegBytes = frame.jpegBytes,
+                            specs = frame.specs.copy(captureTag = "PORT f/${String.format(java.util.Locale.US, "%.1f", fStop)}"),
+                            initialRecipe = defaultRecipe,
+                            rawDngBytes = frame.rawDngBytes,
+                            rotationCorrectionDeg = frame.orientationDeg
+                        )
+                        _state.update {
+                            it.copy(
+                                burstProgress = com.framedmoto.camera.data.BurstProgress(
+                                    captured = 1, total = 2, keptTopCount = 1,
+                                    statusText = "Applying ${lighting.label} bokeh…"
+                                )
+                            )
+                        }
+                        val srcBmp = withContext(Dispatchers.IO) {
+                            photoRepository.loadScaledBitmap(origRecord.originalPath, maxEdge = 2200)
+                        }
+                        val finalRecord = if (srcBmp != null) {
+                            val blurRes = com.framedmoto.camera.editor.PortraitBlurEngine.applyPortraitBlur(
+                                source = srcBmp,
+                                blurStrength = blurStrength,
+                                lighting = lighting
+                            )
+                            srcBmp.recycle()
+                            val bokehBmp = blurRes.getOrNull()
+                            if (bokehBmp != null) {
+                                try {
+                                    photoRepository.saveDerivedEditAsNewRecord(
+                                        origRecord,
+                                        bokehBmp,
+                                        "f/${String.format(java.util.Locale.US, "%.1f", fStop)} ${lighting.shortLabel}"
+                                    )
+                                } finally {
+                                    bokehBmp.recycle()
+                                }
+                            } else {
+                                showBanner("No person detected — saved crisp original")
+                                origRecord
+                            }
+                        } else origRecord
+
+                        _state.update {
+                            it.copy(
+                                isCapturing = false,
+                                burstProgress = null,
+                                activeRecord = finalRecord,
+                                screen = if (it.settings.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
+                            )
+                        }
+                        refreshLibrary()
+                    }.onFailure { err ->
+                        _state.update { it.copy(isCapturing = false, burstProgress = null) }
+                        showBanner("Portrait failed: ${err.message}")
+                    }
+                }
+            }
+            return
+        }
+
+        // Advanced #1: Exposure Bracketing HDR (-2 / 0 / +2 EV merge)
+        val settingsSnap = _state.value.settings
+        if (activeMode == com.framedmoto.camera.data.CaptureMode.PHOTO &&
+            !_state.value.rawEnabled &&
+            settingsSnap.exposureBracketHdrEnabled
+        ) {
+            _state.update {
+                it.copy(
+                    isCapturing = true,
+                    burstProgress = com.framedmoto.camera.data.BurstProgress(
+                        captured = 0, total = 3, keptTopCount = 0,
+                        statusText = "Bracket HDR 0/3 (-2/0/+2 EV)…"
+                    )
+                )
+            }
+            cameraController.captureExposureBracket(
+                deviceRotationDeg = 0,
+                onProgress = { captured, total ->
+                    _state.update {
+                        it.copy(
+                            burstProgress = com.framedmoto.camera.data.BurstProgress(
+                                captured = captured, total = total, keptTopCount = captured,
+                                statusText = "Bracket HDR $captured/$total…"
+                            )
+                        )
+                    }
+                },
+                onComplete = { result ->
+                    viewModelScope.launch {
+                        result.onSuccess { res ->
+                            try {
+                                val merged = com.framedmoto.camera.editor.OpenCvMergeEngine.mergeExposureBracket(
+                                    framePaths = res.framePaths, maxEdge = 2400
+                                ) { label, _ ->
+                                    _state.update {
+                                        it.copy(burstProgress = com.framedmoto.camera.data.BurstProgress(3, 3, 3, label))
+                                    }
+                                }
+                                if (merged == null) {
+                                    _state.update { it.copy(isCapturing = false, burstProgress = null) }
+                                    showBanner("HDR merge failed")
+                                    return@launch
+                                }
+                                val jpegBytes = withContext(Dispatchers.Default) {
+                                    val out = java.io.ByteArrayOutputStream()
+                                    try {
+                                        merged.compress(Bitmap.CompressFormat.JPEG, 97, out)
+                                        out.toByteArray()
+                                    } finally {
+                                        if (!merged.isRecycled) merged.recycle()
+                                    }
+                                }
+                                val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                                    aspectCrop = _state.value.aspectRatio,
+                                    showDateStamp = settingsSnap.defaultDateStamp,
+                                    seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                                )
+                                val record = photoRepository.saveCapture(jpegBytes, res.specs, defaultRecipe)
+                                _state.update {
+                                    it.copy(
+                                        isCapturing = false, burstProgress = null,
+                                        activeRecord = record,
+                                        screen = if (settingsSnap.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
+                                    )
+                                }
+                                refreshLibrary()
+                                showBanner("Saved Bracket HDR (3× EV)")
+                            } finally {
+                                withContext(Dispatchers.IO) { runCatching { res.tempDir.deleteRecursively() } }
+                            }
+                        }.onFailure { err ->
+                            _state.update { it.copy(isCapturing = false, burstProgress = null) }
+                            showBanner("Bracket HDR failed: ${err.message}")
+                        }
+                    }
+                }
+            )
+            return
+        }
+
+        // Advanced #3: Multi-Frame Super-Resolution Zoom (activates automatically at >= 2.5x zoom)
+        if (activeMode == com.framedmoto.camera.data.CaptureMode.PHOTO &&
+            !_state.value.rawEnabled &&
+            settingsSnap.multiFrameSuperResZoomEnabled &&
+            _state.value.currentZoomRatio >= 2.5f
+        ) {
+            _state.update {
+                it.copy(
+                    isCapturing = true,
+                    burstProgress = com.framedmoto.camera.data.BurstProgress(
+                        captured = 0, total = 4, keptTopCount = 0,
+                        statusText = "MF-SR Zoom 0/4…"
+                    )
+                )
+            }
+            cameraController.captureLockedSequence(
+                frameCount = 4,
+                tagLabel = "MF-SR",
+                deviceRotationDeg = 0,
+                onProgress = { captured, total ->
+                    _state.update {
+                        it.copy(
+                            burstProgress = com.framedmoto.camera.data.BurstProgress(
+                                captured = captured, total = total, keptTopCount = captured,
+                                statusText = "MF-SR Zoom $captured/$total…"
+                            )
+                        )
+                    }
+                },
+                onComplete = { result ->
+                    viewModelScope.launch {
+                        result.onSuccess { res ->
+                            try {
+                                val merged = com.framedmoto.camera.editor.OpenCvMergeEngine.alignAndMergeFrames(
+                                    framePaths = res.framePaths, maxEdge = 2400
+                                ) { label, _ ->
+                                    _state.update {
+                                        it.copy(burstProgress = com.framedmoto.camera.data.BurstProgress(4, 4, 4, label))
+                                    }
+                                }
+                                if (merged == null) {
+                                    _state.update { it.copy(isCapturing = false, burstProgress = null) }
+                                    showBanner("Super-Res merge failed")
+                                    return@launch
+                                }
+                                val sharpened = com.framedmoto.camera.editor.OpenCvMergeEngine.autoEnhanceAndSharpen(
+                                    source = merged, sharpenStrength = 0.34f, autoExposureColor = false
+                                )
+                                merged.recycle()
+                                val jpegBytes = withContext(Dispatchers.Default) {
+                                    val out = java.io.ByteArrayOutputStream()
+                                    try {
+                                        sharpened.compress(Bitmap.CompressFormat.JPEG, 97, out)
+                                        out.toByteArray()
+                                    } finally {
+                                        if (!sharpened.isRecycled) sharpened.recycle()
+                                    }
+                                }
+                                val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                                    aspectCrop = _state.value.aspectRatio,
+                                    showDateStamp = settingsSnap.defaultDateStamp,
+                                    seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                                )
+                                val record = photoRepository.saveCapture(jpegBytes, res.specs, defaultRecipe)
+                                _state.update {
+                                    it.copy(
+                                        isCapturing = false, burstProgress = null,
+                                        activeRecord = record,
+                                        screen = if (settingsSnap.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
+                                    )
+                                }
+                                refreshLibrary()
+                                showBanner("Saved Multi-Frame SR (${String.format(java.util.Locale.US, "%.1f×", _state.value.currentZoomRatio)})")
+                            } finally {
+                                withContext(Dispatchers.IO) { runCatching { res.tempDir.deleteRecursively() } }
+                            }
+                        }.onFailure { err ->
+                            _state.update { it.copy(isCapturing = false, burstProgress = null) }
+                            showBanner("MF-SR failed: ${err.message}")
+                        }
+                    }
+                }
+            )
+            return
+        }
+
+        // Single-shot path for RAW+JPEG (or Advanced #2 RAW-assisted fallback) and Ultra HDR (JPEG_R)
+        val wantRawCapture = _state.value.rawEnabled ||
+            (settingsSnap.rawBurstMergeEnabled && _state.value.activeLens?.supportsRaw == true && activeMode == com.framedmoto.camera.data.CaptureMode.PHOTO)
+        val isSingleShotMode = wantRawCapture ||
             activeMode == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR
         if (isSingleShotMode) {
+            if (wantRawCapture && !cameraController.rawEnabled) {
+                cameraController.rawEnabled = true
+            }
             _state.update {
                 it.copy(
                     isCapturing = true,
@@ -1009,11 +1391,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun updateSettings(settings: AppSettings) {
         settingsStore.save(settings)
         cameraController.rawEnabled = settings.captureRawWhenSupported
+        cameraController.qualityMode = settings.qualityMode
+        cameraController.applyRepeatingRequest()
         _state.update {
             it.copy(
                 settings = settings,
                 rawEnabled = settings.captureRawWhenSupported,
-                aspectRatio = settings.defaultAspect
+                qualityMode = settings.qualityMode,
+                aspectRatio = settings.defaultAspect,
+                autoSuggestion = if (!settings.autoOfflineSceneSuggestEnabled) null else it.autoSuggestion,
+                shakeWarning = if (!settings.shakeAndLowLightWarningsEnabled) null else it.shakeWarning,
+                lowLightWarning = if (!settings.shakeAndLowLightWarningsEnabled) null else it.lowLightWarning
             )
         }
         showBanner("Settings saved")
@@ -1049,6 +1437,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         super.onCleared()
         levelSensor.stop()
         stopTrackingLoop()
+        stopProTelemetry()
+        stopAutoSuggestLoop()
         cameraController.release()
     }
 }

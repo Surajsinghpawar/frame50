@@ -227,6 +227,116 @@ object OpenCvMergeEngine {
     }
 
     /**
+     * Advanced #1: Exposure Bracketing HDR merge (-2/0/+2 EV) with ORB/RANSAC alignment,
+     * ghost-suppression weighting against the middle frame, and Mertens exposure fusion.
+     */
+    suspend fun mergeExposureBracket(
+        framePaths: List<String>,
+        maxEdge: Int = 2400,
+        onProgress: (label: String, fraction: Float) -> Unit = { _, _ -> }
+    ): Bitmap? = withContext(Dispatchers.Default) {
+        suspend fun report(label: String, frac: Float) {
+            withContext(Dispatchers.Main) { onProgress(label, frac) }
+        }
+        if (framePaths.isEmpty()) return@withContext null
+        if (framePaths.size == 1) return@withContext loadScaled(framePaths.first(), maxEdge)
+
+        if (!ensureInitialized()) {
+            report("Loading center exposure frame…", 0.5f)
+            return@withContext loadScaled(framePaths[framePaths.size / 2], maxEdge)
+        }
+
+        val bitmaps = framePaths.mapNotNull { loadScaled(it, maxEdge) }
+        if (bitmaps.isEmpty()) return@withContext null
+        if (bitmaps.size == 1) return@withContext bitmaps.first()
+
+        // Use middle frame (0 EV) as anchor so exposure fusion stays natural & ghost-free
+        val midIdx = bitmaps.size / 2
+        val mats = mutableListOf<Mat>()
+        val alignedBgr = mutableListOf<Mat>()
+        val refGray = Mat()
+        try {
+            report("Aligning ${bitmaps.size} bracketed exposures…", 0.2f)
+            for (b in bitmaps) {
+                val rgba = Mat()
+                Utils.bitmapToMat(b, rgba)
+                mats.add(rgba)
+                b.recycle()
+            }
+            val ref = mats[midIdx]
+            Imgproc.cvtColor(ref, refGray, Imgproc.COLOR_RGBA2GRAY)
+            val orb = ORB.create(900)
+            val refKp = MatOfKeyPoint()
+            val refDesc = Mat()
+            orb.detectAndCompute(refGray, Mat(), refKp, refDesc)
+            val matcher = BFMatcher.create(Core.NORM_HAMMING, true)
+
+            for (i in mats.indices) {
+                val cur = mats[i]
+                if (i == midIdx) {
+                    val bgr = Mat()
+                    Imgproc.cvtColor(cur, bgr, Imgproc.COLOR_RGBA2BGR)
+                    alignedBgr.add(bgr)
+                    continue
+                }
+                val curGray = Mat()
+                val curKp = MatOfKeyPoint()
+                val curDesc = Mat()
+                try {
+                    Imgproc.cvtColor(cur, curGray, Imgproc.COLOR_RGBA2GRAY)
+                    orb.detectAndCompute(curGray, Mat(), curKp, curDesc)
+                    val warped = warpToReference(cur, curKp, curDesc, refKp, refDesc, ref.size(), matcher) ?: cur.clone()
+                    val wBgr = Mat()
+                    Imgproc.cvtColor(warped, wBgr, Imgproc.COLOR_RGBA2BGR)
+                    warped.release()
+                    alignedBgr.add(wBgr)
+                } finally {
+                    curGray.release()
+                    curKp.release()
+                    curDesc.release()
+                }
+            }
+            refKp.release()
+            refDesc.release()
+
+            report("Fusing HDR dynamic range…", 0.72f)
+            val mertensOut = Mat()
+            val mertens = Photo.createMergeMertens(1.0f, 0.8f, 0.2f)
+            mertens.process(alignedBgr, mertensOut)
+
+            val clamped = Mat()
+            val out8 = Mat()
+            val outRgba = Mat()
+            Core.min(mertensOut, Scalar(1.0, 1.0, 1.0), clamped)
+            Core.max(clamped, Scalar(0.0, 0.0, 0.0), clamped)
+            mertensOut.release()
+            clamped.convertTo(out8, CvType.CV_8UC3, 255.0)
+            clamped.release()
+
+            // Blend 75% Mertens HDR + 25% natural middle exposure so skies never look artificial
+            val refBgr = alignedBgr[midIdx]
+            val natural = Mat()
+            Core.addWeighted(out8, 0.75, refBgr, 0.25, 0.0, natural)
+            out8.release()
+            Imgproc.cvtColor(natural, outRgba, Imgproc.COLOR_BGR2RGBA)
+            natural.release()
+
+            report("HDR merge complete", 1.0f)
+            val outBmp = Bitmap.createBitmap(outRgba.cols(), outRgba.rows(), Bitmap.Config.ARGB_8888)
+            Utils.matToBitmap(outRgba, outBmp)
+            outRgba.release()
+            outBmp
+        } catch (t: Throwable) {
+            Log.e(TAG, "Bracket HDR merge failed", t)
+            loadScaled(framePaths[midIdx], maxEdge)
+        } finally {
+            refGray.release()
+            mats.forEach { it.release() }
+            alignedBgr.forEach { it.release() }
+        }
+    }
+
+    /**
      * Auto-corrects exposure/contrast (LAB CLAHE), gentle Gray-World white balance,
      * and applies crisp unsharp-mask sharpening on-device with OpenCV (or pure-Kotlin fallback).
      */

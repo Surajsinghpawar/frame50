@@ -77,10 +77,14 @@ import com.framedmoto.camera.data.CapturedPhotoRecord
 import com.framedmoto.camera.data.EditRecipe
 import com.framedmoto.camera.data.FrameStyle
 import com.framedmoto.camera.data.PhotoRepository
+import com.framedmoto.camera.data.PortraitLighting
+import com.framedmoto.camera.data.SceneAnalysis
+import com.framedmoto.camera.data.SceneTag
 import com.framedmoto.camera.editor.FilmLabEngine
 import com.framedmoto.camera.editor.FilmPresets
 import com.framedmoto.camera.editor.OpenCvMergeEngine
 import com.framedmoto.camera.editor.PortraitBlurEngine
+import com.framedmoto.camera.editor.SceneEnhanceEngine
 import com.framedmoto.camera.editor.SuperResEngine
 import com.framedmoto.camera.ui.components.BeforeAfterSlider
 import com.framedmoto.camera.ui.components.CloudConsentDialog
@@ -92,6 +96,7 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 
 private enum class LabTab(val label: String) {
+    SCENE("Scene"),
     LOOKS("Looks"),
     LIGHT("Light"),
     COLOR("Color"),
@@ -105,6 +110,7 @@ fun DevelopScreen(
     record: CapturedPhotoRecord,
     repository: PhotoRepository,
     cloudAiEditEnabled: Boolean = false,
+    autoSceneEnhanceEnabled: Boolean = true,
     onSaveRecipe: (EditRecipe) -> Unit,
     onExport: (EditRecipe, (Boolean) -> Unit) -> Unit,
     onOpenBurstPicker: () -> Unit = {},
@@ -121,7 +127,7 @@ fun DevelopScreen(
     var undoStack by remember(record.id) { mutableStateOf<List<EditRecipe>>(emptyList()) }
     var redoStack by remember(record.id) { mutableStateOf<List<EditRecipe>>(emptyList()) }
     var dragStartRecipe by remember(record.id) { mutableStateOf<EditRecipe?>(null) }
-    var activeTab by remember { mutableStateOf(LabTab.LOOKS) }
+    var activeTab by remember { mutableStateOf(if (autoSceneEnhanceEnabled) LabTab.SCENE else LabTab.LOOKS) }
     var splitCompareEnabled by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
 
@@ -178,7 +184,14 @@ fun DevelopScreen(
     var sharpenStrength by remember { mutableFloatStateOf(0.48f) }
     var autoExposureColor by remember { mutableStateOf(true) }
     var portraitBlurStrength by remember { mutableFloatStateOf(0.65f) }
+    var portraitLighting by remember { mutableStateOf(PortraitLighting.NATURAL) }
     var showCloudConsentDialog by remember { mutableStateOf(false) }
+
+    // Auto Scene Enhance state (ML Kit + multi-tag adaptive blending)
+    var sceneAnalysis by remember(record.id) { mutableStateOf<SceneAnalysis?>(null) }
+    var selectedSceneTags by remember(record.id) { mutableStateOf<List<SceneTag>>(emptyList()) }
+    var sceneStrength by remember(record.id) { mutableFloatStateOf(if (autoSceneEnhanceEnabled) 0.72f else 0f) }
+    var isAnalyzingScene by remember(record.id) { mutableStateOf(false) }
 
     val originalVersion = java.io.File(record.originalPath).lastModified()
     var sourceBitmap by remember(record.id, originalVersion) { mutableStateOf<Bitmap?>(null) }
@@ -192,13 +205,31 @@ fun DevelopScreen(
         }
     }
 
-    // Re-render non-destructively whenever recipe changes (tiny debounce for smooth drag)
-    LaunchedEffect(sourceBitmap, recipe) {
+    // Automatically detect scene tags on-device (offline ML Kit Image Labeling + Face + Signal stats)
+    LaunchedEffect(sourceBitmap) {
+        val src = sourceBitmap ?: return@LaunchedEffect
+        isAnalyzingScene = true
+        val analysis = SceneEnhanceEngine.analyze(src, record.specs)
+        sceneAnalysis = analysis
+        selectedSceneTags = analysis.tags
+        isAnalyzingScene = false
+    }
+
+    // Re-render non-destructively whenever recipe, scene tags, or scene strength change
+    LaunchedEffect(sourceBitmap, recipe, sceneAnalysis, selectedSceneTags, sceneStrength, activeTab) {
         val src = sourceBitmap ?: return@LaunchedEffect
         delay(35L)
         isRendering = true
         val rendered = withContext(Dispatchers.Default) {
-            FilmLabEngine.render(src, recipe, record.specs, isPreview = true)
+            val base = if (activeTab == LabTab.SCENE && sceneAnalysis != null && sceneStrength > 0.01f) {
+                val p = SceneEnhanceEngine.computeAdaptiveParams(sceneAnalysis!!, selectedSceneTags, sceneStrength)
+                SceneEnhanceEngine.applyAdaptiveEnhance(src, p)
+            } else {
+                src
+            }
+            val filmOut = FilmLabEngine.render(base, recipe, record.specs, isPreview = true)
+            if (base !== src && filmOut !== base) base.recycle()
+            filmOut
         }
         previewBitmap = rendered
         isRendering = false
@@ -546,6 +577,146 @@ fun DevelopScreen(
 
             // Tab Body
             when (activeTab) {
+                LabTab.SCENE -> {
+                    val analysis = sceneAnalysis
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column {
+                                Text(
+                                    if (isAnalyzingScene) "ANALYZING SCENE…"
+                                    else if (analysis?.isLowConfidence == true) "LOW CONFIDENCE · GENTLE AUTO"
+                                    else "DETECTED: ${selectedSceneTags.joinToString(" + ") { it.label.uppercase() }}",
+                                    color = if (analysis?.isLowConfidence == true) FrameColors.Amber else FrameColors.Mint,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace
+                                )
+                                analysis?.let { a ->
+                                    Text(
+                                        "Conf ${(a.confidence * 100).toInt()}% · Luma ${(a.brightness * 100).toInt()}% · Noise ${(a.noiseEstimate * 100).toInt()}% · Warm ${String.format(Locale.US, "%+.2f", a.warmth)}",
+                                        color = FrameColors.Muted,
+                                        fontSize = 9.sp,
+                                        fontFamily = FontFamily.Monospace
+                                    )
+                                }
+                            }
+                            Text(
+                                "ORIGINAL",
+                                color = if (sceneStrength < 0.02f) FrameColors.Bg else FrameColors.Cream,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                fontFamily = FontFamily.Monospace,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(if (sceneStrength < 0.02f) FrameColors.Cream else FrameColors.SurfaceHigh)
+                                    .clickable {
+                                        sceneStrength = 0f
+                                        performReset()
+                                    }
+                                    .padding(horizontal = 9.dp, vertical = 5.dp)
+                            )
+                        }
+
+                        // Multi-tag selector (tap up to 3 scenes to blend, e.g. Portrait + Night)
+                        Text(
+                            "Tap up to 3 tags to blend (auto-scaled to photo light & noise):",
+                            color = FrameColors.Muted,
+                            fontSize = 9.sp
+                        )
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(SceneTag.entries) { tag ->
+                                val selected = selectedSceneTags.contains(tag)
+                                Text(
+                                    tag.label,
+                                    color = if (selected) FrameColors.Bg else FrameColors.Cream,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) FrameColors.Mint else FrameColors.SurfaceHigh)
+                                        .clickable {
+                                            selectedSceneTags = if (selected) {
+                                                val next = selectedSceneTags - tag
+                                                if (next.isEmpty()) listOf(SceneTag.OTHER) else next
+                                            } else {
+                                                val cleaned = selectedSceneTags.filter { it != SceneTag.OTHER }
+                                                if (tag == SceneTag.OTHER) listOf(SceneTag.OTHER)
+                                                else (cleaned + tag).takeLast(3)
+                                            }
+                                            if (sceneStrength < 0.05f) sceneStrength = 0.72f
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
+
+                        LabSlider("Enhance Strength", sceneStrength, 0f..1.0f) { sceneStrength = it }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            StudioActionButton(
+                                icon = Icons.Rounded.Compare,
+                                title = if (splitCompareEnabled) "SLIDER ON" else "BEFORE / AFTER",
+                                subtitle = "Drag split line",
+                                enabled = !isProcessingStudio,
+                                highlight = splitCompareEnabled,
+                                modifier = Modifier.weight(1f),
+                                onClick = { splitCompareEnabled = !splitCompareEnabled }
+                            )
+                            StudioActionButton(
+                                icon = Icons.Rounded.AutoAwesome,
+                                title = "SAVE ENHANCED",
+                                subtitle = "New copy · keeps orig",
+                                enabled = !isProcessingStudio && sceneAnalysis != null && sceneStrength > 0.02f,
+                                highlight = true,
+                                accent = true,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    val an = sceneAnalysis ?: return@StudioActionButton
+                                    scope.launch {
+                                        isProcessingStudio = true
+                                        studioLabel = "Saving Auto Scene Enhanced copy…"
+                                        studioProgress = -1f
+                                        var src: Bitmap? = null
+                                        var out: Bitmap? = null
+                                        try {
+                                            src = withContext(Dispatchers.IO) {
+                                                repository.loadScaledBitmap(record.originalPath, maxEdge = 2800)
+                                            }
+                                            if (src != null) {
+                                                val params = SceneEnhanceEngine.computeAdaptiveParams(an, selectedSceneTags, sceneStrength)
+                                                out = SceneEnhanceEngine.applyAdaptiveEnhance(src, params)
+                                                val tagLabel = selectedSceneTags.joinToString("+") { it.shortLabel }
+                                                val newRec = repository.saveDerivedEditAsNewRecord(record, out, tagLabel)
+                                                onDerivedRecordCreated(newRec, "Saved $tagLabel enhanced copy")
+                                            }
+                                        } catch (t: Throwable) {
+                                            Toast.makeText(context, "Scene enhance failed: ${t.message}", Toast.LENGTH_SHORT).show()
+                                        } finally {
+                                            src?.recycle()
+                                            out?.recycle()
+                                            isProcessingStudio = false
+                                            studioProgress = -1f
+                                        }
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
                 LabTab.LOOKS -> {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
@@ -871,12 +1042,13 @@ fun DevelopScreen(
                                             } else {
                                                 val result = PortraitBlurEngine.applyPortraitBlur(
                                                     source = src,
-                                                    blurStrength = portraitBlurStrength
+                                                    blurStrength = portraitBlurStrength,
+                                                    lighting = portraitLighting
                                                 )
                                                 result.onSuccess { bmp ->
                                                     out = bmp
-                                                    val newRec = repository.saveDerivedEditAsNewRecord(record, bmp, "BOKEH")
-                                                    onDerivedRecordCreated(newRec, "Saved Portrait Blur as new file")
+                                                    val newRec = repository.saveDerivedEditAsNewRecord(record, bmp, "BOKEH-${portraitLighting.shortLabel}")
+                                                    onDerivedRecordCreated(newRec, "Saved Portrait (${portraitLighting.label})")
                                                 }.onFailure { err ->
                                                     Toast.makeText(
                                                         context,
@@ -981,6 +1153,23 @@ fun DevelopScreen(
 
                         LabSlider("Sharpen Strength", sharpenStrength, 0f..1.0f) { sharpenStrength = it }
                         LabSlider("Portrait Blur", portraitBlurStrength, 0.1f..1.0f) { portraitBlurStrength = it }
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            items(PortraitLighting.entries) { style ->
+                                val selected = portraitLighting == style
+                                Text(
+                                    style.label,
+                                    color = if (selected) FrameColors.Bg else FrameColors.Cream,
+                                    fontSize = 10.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(if (selected) FrameColors.Mint else FrameColors.SurfaceHigh)
+                                        .clickable { portraitLighting = style }
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
 
                         StudioActionButton(
                             icon = Icons.Rounded.CloudUpload,

@@ -9,6 +9,9 @@ class SettingsStore(context: Context) {
         val aspectName = prefs.getString("default_aspect", AspectRatioMode.R4_5.name)
         val aspect = runCatching { AspectRatioMode.valueOf(aspectName ?: "") }
             .getOrDefault(AspectRatioMode.R4_5)
+        val qName = prefs.getString("quality_mode", CaptureQualityMode.QUALITY.name)
+        val quality = runCatching { CaptureQualityMode.valueOf(qName ?: "") }
+            .getOrDefault(CaptureQualityMode.QUALITY)
         val rawBurst = prefs.getInt("burst_frame_count", 15)
         val validBurst = if (rawBurst in AppSettings.BURST_OPTIONS) rawBurst else 15
         return AppSettings(
@@ -20,7 +23,14 @@ class SettingsStore(context: Context) {
             autoOpenDevelop = prefs.getBoolean("auto_open_develop", true),
             hapticsEnabled = prefs.getBoolean("haptics", true),
             burstFrameCount = validBurst,
-            cloudAiEditEnabled = prefs.getBoolean("cloud_ai_edit_enabled", false)
+            cloudAiEditEnabled = prefs.getBoolean("cloud_ai_edit_enabled", false),
+            qualityMode = quality,
+            exposureBracketHdrEnabled = prefs.getBoolean("adv_bracket_hdr", false),
+            rawBurstMergeEnabled = prefs.getBoolean("adv_raw_burst", false),
+            multiFrameSuperResZoomEnabled = prefs.getBoolean("adv_mf_sr_zoom", false),
+            autoSceneEnhanceEnabled = prefs.getBoolean("adv_scene_enhance", true),
+            shakeAndLowLightWarningsEnabled = prefs.getBoolean("adv_warnings", true),
+            autoOfflineSceneSuggestEnabled = prefs.getBoolean("auto_offline_suggest", true)
         )
     }
 
@@ -35,6 +45,13 @@ class SettingsStore(context: Context) {
             .putBoolean("haptics", settings.hapticsEnabled)
             .putInt("burst_frame_count", settings.burstFrameCount)
             .putBoolean("cloud_ai_edit_enabled", settings.cloudAiEditEnabled)
+            .putString("quality_mode", settings.qualityMode.name)
+            .putBoolean("adv_bracket_hdr", settings.exposureBracketHdrEnabled)
+            .putBoolean("adv_raw_burst", settings.rawBurstMergeEnabled)
+            .putBoolean("adv_mf_sr_zoom", settings.multiFrameSuperResZoomEnabled)
+            .putBoolean("adv_scene_enhance", settings.autoSceneEnhanceEnabled)
+            .putBoolean("adv_warnings", settings.shakeAndLowLightWarningsEnabled)
+            .putBoolean("auto_offline_suggest", settings.autoOfflineSceneSuggestEnabled)
             .apply()
     }
 }

@@ -105,11 +105,76 @@ enum class TimerMode(val label: String, val seconds: Int) {
     T10("10s", 10)
 }
 
+enum class CaptureQualityMode(val label: String, val subtitle: String) {
+    QUALITY("QUAL", "Max ISP + NR + Align"),
+    FAST("FAST", "Zero Shutter Lag")
+}
+
 enum class CaptureMode(val label: String) {
     PHOTO("PHOTO"),
+    PORTRAIT("PORTRAIT"),
     ULTRA_HDR("UHDR"),
     NIGHT("NIGHT")
 }
+
+enum class PortraitFocalLength(val label: String, val mm: Int, val zoomRatio: Float) {
+    MM24("24mm", 24, 1.0f),
+    MM35("35mm", 35, 1.52f),
+    MM50("50mm", 50, 2.17f),
+    MM85("85mm", 85, 3.70f)
+}
+
+enum class PortraitLighting(val label: String, val shortLabel: String) {
+    NATURAL("Natural", "NAT"),
+    STUDIO("Studio", "STU"),
+    CONTOUR("Contour", "CON"),
+    STAGE("Stage", "STG"),
+    STAGE_MONO("Stage Mono", "MONO")
+}
+
+enum class SceneTag(val label: String, val shortLabel: String) {
+    PORTRAIT("Portrait", "PORT"),
+    GROUP("Group", "GRP"),
+    PETS_KIDS("Pets & Kids", "PET/KID"),
+    LANDSCAPE("Landscape", "LAND"),
+    FOOD("Food", "FOOD"),
+    NIGHT("Night", "NIGHT"),
+    INDOOR_LOW_LIGHT("Indoor Low Light", "LOW-LT"),
+    SUNSET("Sunset", "SUNSET"),
+    BACKLIT("Backlit", "BACKLIT"),
+    DOCUMENT("Document", "DOC"),
+    CLOSE_UP("Close-up", "MACRO"),
+    ACTION("Action", "ACTION"),
+    OTHER("General", "AUTO")
+}
+
+data class SceneAnalysis(
+    val tags: List<SceneTag> = listOf(SceneTag.OTHER),
+    val confidence: Float = 0.4f,
+    val brightness: Float = 0.5f,     // 0..1 mean luma
+    val noiseEstimate: Float = 0.1f,  // 0..1 high-freq noise proxy
+    val warmth: Float = 0f,           // -1..1 (cool..warm cast)
+    val saturation: Float = 0.3f,     // 0..1 mean sat
+    val dynamicRange: Float = 0.6f,   // 0..1 p95-p05
+    val isLowConfidence: Boolean = true,
+    val mlLabels: List<String> = emptyList(),
+    val faceCount: Int = 0
+)
+
+data class SceneEnhancementParams(
+    val exposure: Float = 0f,
+    val contrast: Float = 0f,
+    val highlights: Float = 0f,
+    val shadows: Float = 0f,
+    val temperature: Float = 0f,
+    val tint: Float = 0f,
+    val saturation: Float = 0f,
+    val vibrance: Float = 0f,
+    val sharpen: Float = 0.25f,
+    val denoise: Float = 0.15f,
+    val clarity: Float = 0f,
+    val isDocumentClean: Boolean = false
+)
 
 enum class AspectRatioMode(val label: String, val ratioWidth: Float, val ratioHeight: Float) {
     R3_4("3:4", 3f, 4f),
@@ -256,11 +321,16 @@ data class ShotExifSpecs(
     val isRawCaptured: Boolean = false,
     val isImported: Boolean = false,
     val isUltraHdr: Boolean = false,
-    val isNightVision: Boolean = false
+    val isNightVision: Boolean = false,
+    val qualityMode: String = "",
+    val captureTag: String = "",
+    val detectedScenes: List<String> = emptyList()
 ) {
     val compactSpecLine: String
         get() = buildString {
             append("$lensName · ${focalEqMm}mm · $aperture · $shutterLabel · ISO $iso · $evLabel")
+            if (qualityMode.isNotEmpty()) append(" · $qualityMode")
+            if (captureTag.isNotEmpty()) append(" · $captureTag")
             if (isUltraHdr) append(" · UHDR")
             if (isNightVision) append(" · NIGHT")
         }
@@ -312,7 +382,14 @@ data class AppSettings(
     val autoOpenDevelop: Boolean = true,
     val hapticsEnabled: Boolean = true,
     val burstFrameCount: Int = 15,
-    val cloudAiEditEnabled: Boolean = false
+    val cloudAiEditEnabled: Boolean = false,
+    val qualityMode: CaptureQualityMode = CaptureQualityMode.QUALITY,
+    val exposureBracketHdrEnabled: Boolean = false,
+    val rawBurstMergeEnabled: Boolean = false,
+    val multiFrameSuperResZoomEnabled: Boolean = false,
+    val autoSceneEnhanceEnabled: Boolean = true,
+    val shakeAndLowLightWarningsEnabled: Boolean = true,
+    val autoOfflineSceneSuggestEnabled: Boolean = true
 ) {
     companion object {
         val BURST_OPTIONS = listOf(10, 15, 20, 30, 50)

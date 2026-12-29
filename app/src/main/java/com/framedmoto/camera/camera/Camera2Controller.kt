@@ -33,6 +33,7 @@ import android.view.TextureView
 import com.framedmoto.camera.data.BurstFrameScore
 import com.framedmoto.camera.data.CameraCapabilityInfo
 import com.framedmoto.camera.data.CaptureMode
+import com.framedmoto.camera.data.CaptureQualityMode
 import com.framedmoto.camera.data.Edge50UltraProfile
 import com.framedmoto.camera.data.FlashMode
 import com.framedmoto.camera.data.LensKind
@@ -79,6 +80,7 @@ class Camera2Controller(private val context: Context) {
 
     // Live manual parameters
     var captureMode: CaptureMode = CaptureMode.PHOTO
+    var qualityMode: CaptureQualityMode = CaptureQualityMode.QUALITY
     var isoManual: Int? = null
     var shutterNsManual: Long? = null
     var evSteps: Int = 0
@@ -89,10 +91,12 @@ class Camera2Controller(private val context: Context) {
     var rawEnabled: Boolean = false
     var aeAfLocked: Boolean = false
 
-    // Last observed AE telemetry for EXIF Specs frame
+    // Last observed AE/AF telemetry for EXIF Specs, warnings, and burst lock
     @Volatile var lastObservedIso: Int = 100
         private set
     @Volatile var lastObservedShutterNs: Long = 1_000_000_000L / 125L
+        private set
+    @Volatile var lastObservedFocusDist: Float = 0f
         private set
 
     // Pending capture callback state (holds raw Image until CaptureResult arrives to prevent race drops)
@@ -143,6 +147,8 @@ class Camera2Controller(private val context: Context) {
 
     // Active chunked burst capture state (runs strictly on bgHandler)
     private var burstActive: Boolean = false
+    private var burstLockActive: Boolean = false
+    private var burstLockedFocusDist: Float? = null
     private var burstTotalRequested: Int = 0
     private var burstTotalCaptured: Int = 0
     private var burstChunkExpected: Int = 0
@@ -158,7 +164,7 @@ class Camera2Controller(private val context: Context) {
     private var burstOnComplete: ((Result<BurstResult>) -> Unit)? = null
     private var burstTimeoutRunnable: Runnable? = null
 
-    // Active computational Night Vision stack state (runs strictly on bgHandler)
+    // Active computational Night Vision / Bracket HDR / SR Zoom sequence state (runs strictly on bgHandler)
     private var nightActive: Boolean = false
     private var nightTargetCount: Int = 6
     private var nightCapturedCount: Int = 0
@@ -173,6 +179,9 @@ class Camera2Controller(private val context: Context) {
     private var nightOnProgress: ((captured: Int, total: Int) -> Unit)? = null
     private var nightOnComplete: ((Result<NightStackResult>) -> Unit)? = null
     private var nightTimeoutRunnable: Runnable? = null
+    private var seqEvOffsets: IntArray = intArrayOf()
+    private var seqTagLabel: String = "NIGHT"
+    private var seqIsNightMode: Boolean = true
 
     init {
         probeAllCameras()
@@ -588,12 +597,9 @@ class Camera2Controller(private val context: Context) {
         } else {
             ImageFormat.JPEG
         }
-        val stillSize = if (useUltraHdr && jpegRSize != null) {
-            jpegRSize
-        } else {
-            map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height.toLong() }
-                ?: Size(4096, 3072)
-        }
+        val stillSize = jpegRSize?.takeIf { useUltraHdr }
+            ?: map?.getOutputSizes(ImageFormat.JPEG)?.maxByOrNull { it.width.toLong() * it.height.toLong() }
+            ?: Size(4096, 3072)
 
         jpegReader?.close()
         jpegReader = ImageReader.newInstance(stillSize.width, stillSize.height, stillFormat, 4).apply {
@@ -750,6 +756,7 @@ class Camera2Controller(private val context: Context) {
                 ) {
                     result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastObservedIso = it }
                     result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastObservedShutterNs = it }
+                    result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { if (it >= 0f) lastObservedFocusDist = it }
                 }
             }, bgHandler)
         }.onFailure {
@@ -953,11 +960,113 @@ class Camera2Controller(private val context: Context) {
             nightLens = lens
             nightOnProgress = onProgress
             nightOnComplete = onComplete
+            seqEvOffsets = intArrayOf()
+            seqTagLabel = "NIGHT"
+            seqIsNightMode = true
 
             val tmpDir = File(context.cacheDir, "night_tmp/${System.currentTimeMillis()}").apply { mkdirs() }
             nightTempDir = tmpDir
 
             Log.i(tag, "Starting Night Stack ${nightTargetCount}x on ${lens.kind.shortSpec}: ISO $nightTargetIso, ${Edge50UltraProfile.formatShutter(nightTargetShutterNs)} (base ISO $baseIso, ${Edge50UltraProfile.formatShutter(baseShutter)})")
+            submitNextNightFrame()
+        }
+    }
+
+    /**
+     * Advanced #1: Captures 3 exposure-bracketed frames (-2 EV, 0 EV, +2 EV clamped to HAL range)
+     * with locked white balance and focus for ghost-free Mertens HDR merge.
+     */
+    fun captureExposureBracket(
+        deviceRotationDeg: Int = 0,
+        onProgress: (captured: Int, total: Int) -> Unit,
+        onComplete: (Result<NightStackResult>) -> Unit
+    ) {
+        val camera = cameraDevice
+        val session = captureSession
+        val lens = activeLens
+        val jSurface = jpegReader?.surface
+        if (camera == null || session == null || lens == null || jSurface == null) {
+            onComplete(Result.failure(IllegalStateException("Camera is not ready")))
+            return
+        }
+        if (burstActive || nightActive) {
+            onComplete(Result.failure(IllegalStateException("Capture already running")))
+            return
+        }
+        val handler = bgHandler ?: return onComplete(Result.failure(IllegalStateException("Camera thread unavailable")))
+        handler.post {
+            val step = lens.evStep.coerceAtLeast(0.16f)
+            val twoStops = (2.0f / step).toInt().coerceAtLeast(2)
+            val lowEv = (evSteps - twoStops).coerceIn(lens.evMin, lens.evMax)
+            val midEv = evSteps.coerceIn(lens.evMin, lens.evMax)
+            val highEv = (evSteps + twoStops).coerceIn(lens.evMin, lens.evMax)
+
+            nightActive = true
+            nightTargetCount = 3
+            nightCapturedCount = 0
+            nightFramePaths.clear()
+            nightTargetIso = lastObservedIso.coerceIn(lens.isoMin, lens.isoMax)
+            nightTargetShutterNs = lastObservedShutterNs.coerceIn(lens.exposureMinNs, lens.exposureMaxNs)
+            nightUseManualExposure = false
+            nightOrientationDeg = computeJpegOrientation(lens, deviceRotationDeg)
+            nightZoom = digitalZoomRatio
+            nightLens = lens
+            nightOnProgress = onProgress
+            nightOnComplete = onComplete
+            seqEvOffsets = intArrayOf(lowEv, midEv, highEv)
+            seqTagLabel = "BRKT-HDR"
+            seqIsNightMode = false
+            burstLockedFocusDist = if (lens.minFocusDistance > 0f) lastObservedFocusDist.coerceIn(0f, lens.minFocusDistance) else null
+
+            nightTempDir = File(context.cacheDir, "bracket_tmp/${System.currentTimeMillis()}").apply { mkdirs() }
+            Log.i(tag, "Starting Exposure Bracket HDR: EV steps [${seqEvOffsets.joinToString()}]")
+            submitNextNightFrame()
+        }
+    }
+
+    /**
+     * Advanced #3 / #2: Captures [frameCount] aligned frames with AE/AWB/AF locked
+     * for Multi-Frame Super-Resolution Zoom (or RAW-assisted merge fallback).
+     */
+    fun captureLockedSequence(
+        frameCount: Int = 4,
+        tagLabel: String = "MF-SR",
+        deviceRotationDeg: Int = 0,
+        onProgress: (captured: Int, total: Int) -> Unit,
+        onComplete: (Result<NightStackResult>) -> Unit
+    ) {
+        val camera = cameraDevice
+        val session = captureSession
+        val lens = activeLens
+        val jSurface = jpegReader?.surface
+        if (camera == null || session == null || lens == null || jSurface == null) {
+            onComplete(Result.failure(IllegalStateException("Camera is not ready")))
+            return
+        }
+        if (burstActive || nightActive) {
+            onComplete(Result.failure(IllegalStateException("Capture already running")))
+            return
+        }
+        val handler = bgHandler ?: return onComplete(Result.failure(IllegalStateException("Camera thread unavailable")))
+        handler.post {
+            nightActive = true
+            nightTargetCount = frameCount.coerceIn(2, 6)
+            nightCapturedCount = 0
+            nightFramePaths.clear()
+            nightTargetIso = (isoManual ?: lastObservedIso).coerceIn(lens.isoMin, lens.isoMax)
+            nightTargetShutterNs = (shutterNsManual ?: lastObservedShutterNs).coerceIn(lens.exposureMinNs, lens.exposureMaxNs)
+            nightUseManualExposure = lens.supportsManualSensor && (isoManual != null || shutterNsManual != null)
+            nightOrientationDeg = computeJpegOrientation(lens, deviceRotationDeg)
+            nightZoom = digitalZoomRatio
+            nightLens = lens
+            nightOnProgress = onProgress
+            nightOnComplete = onComplete
+            seqEvOffsets = intArrayOf()
+            seqTagLabel = tagLabel
+            seqIsNightMode = false
+            burstLockedFocusDist = if (lens.minFocusDistance > 0f) lastObservedFocusDist.coerceIn(0f, lens.minFocusDistance) else null
+
+            nightTempDir = File(context.cacheDir, "seq_tmp/${System.currentTimeMillis()}").apply { mkdirs() }
             submitNextNightFrame()
         }
     }
@@ -981,7 +1090,7 @@ class Camera2Controller(private val context: Context) {
         try {
             val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
             builder.addTarget(jSurface)
-            builder.set(CaptureRequest.JPEG_QUALITY, 96.toByte())
+            builder.set(CaptureRequest.JPEG_QUALITY, 97.toByte())
             builder.set(CaptureRequest.JPEG_ORIENTATION, nightOrientationDeg)
             builder.set(CaptureRequest.CONTROL_MODE, CameraMetadata.CONTROL_MODE_AUTO)
 
@@ -990,28 +1099,44 @@ class Camera2Controller(private val context: Context) {
                 builder.set(CaptureRequest.CONTROL_ZOOM_RATIO, nightZoom.coerceIn(zoomRange.lower, zoomRange.upper))
             }
 
-            // Explicit long exposure for dark scenes (or max positive AE compensation fallback)
-            if (nightUseManualExposure) {
-                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
-                builder.set(CaptureRequest.SENSOR_SENSITIVITY, nightTargetIso)
-                builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, nightTargetShutterNs)
-                val frameDurationNs = maxOf(nightTargetShutterNs + 5_000_000L, 33_333_333L)
-                runCatching { builder.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs) }
-            } else {
-                builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
-                builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, lens.evMax)
+            // Exposure mode: Bracket EV offsets | Night manual long exposure | Locked AE sequence
+            when {
+                seqEvOffsets.isNotEmpty() -> {
+                    val idx = nightCapturedCount.coerceIn(0, seqEvOffsets.lastIndex)
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                    builder.set(CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION, seqEvOffsets[idx])
+                    builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
+                    builder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                }
+                nightUseManualExposure -> {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_OFF)
+                    builder.set(CaptureRequest.SENSOR_SENSITIVITY, nightTargetIso)
+                    builder.set(CaptureRequest.SENSOR_EXPOSURE_TIME, nightTargetShutterNs)
+                    val frameDurationNs = maxOf(nightTargetShutterNs + 5_000_000L, 33_333_333L)
+                    runCatching { builder.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs) }
+                    builder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                }
+                else -> {
+                    builder.set(CaptureRequest.CONTROL_AE_MODE, CameraMetadata.CONTROL_AE_MODE_ON)
+                    builder.set(
+                        CaptureRequest.CONTROL_AE_EXPOSURE_COMPENSATION,
+                        if (seqIsNightMode) lens.evMax else evSteps.coerceIn(lens.evMin, lens.evMax)
+                    )
+                    builder.set(CaptureRequest.CONTROL_AE_LOCK, !seqIsNightMode)
+                    builder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
+                }
             }
 
-            // Always turn flash off for natural Night Vision stacking
+            // Always turn flash off for multi-frame stacking / bracketing
             builder.set(CaptureRequest.FLASH_MODE, CameraMetadata.FLASH_MODE_OFF)
 
-            // Disable ZSL so HAL captures fresh long-exposure sensor frames instead of cached dark preview frames
+            // Disable ZSL for fresh bracket/long-exposure frames
             val hasZsl = chars.availableCaptureRequestKeys.any { it.name == CaptureRequest.CONTROL_ENABLE_ZSL.name }
             if (hasZsl) {
                 runCatching { builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, false) }
             }
 
-            // Keep white balance, manual focus, and OIS consistent across all stacked frames
+            // Keep white balance, focus, and OIS consistent across all stacked frames
             val awbMode = when (wbPreset) {
                 WhiteBalancePreset.AUTO -> CameraMetadata.CONTROL_AWB_MODE_AUTO
                 WhiteBalancePreset.DAYLIGHT -> CameraMetadata.CONTROL_AWB_MODE_DAYLIGHT
@@ -1021,10 +1146,10 @@ class Camera2Controller(private val context: Context) {
                 WhiteBalancePreset.SHADE -> CameraMetadata.CONTROL_AWB_MODE_SHADE
             }
             builder.set(CaptureRequest.CONTROL_AWB_MODE, awbMode)
-            val mfd = focusDistanceManual
-            if (mfd != null && lens.minFocusDistance > 0f) {
+            val lockedMfd = focusDistanceManual ?: if (!seqIsNightMode) burstLockedFocusDist else null
+            if (lockedMfd != null && lens.minFocusDistance > 0f) {
                 builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
-                builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, mfd.coerceIn(0f, lens.minFocusDistance))
+                builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, lockedMfd.coerceIn(0f, lens.minFocusDistance))
             } else {
                 val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
                 if (afModes.contains(CameraMetadata.CONTROL_AF_MODE_CONTINUOUS_PICTURE)) {
@@ -1070,17 +1195,17 @@ class Camera2Controller(private val context: Context) {
             }, bgHandler)
 
             nightTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
-            val timeoutMs = maxOf(3000L, (nightTargetShutterNs / 1_000_000L) * 4L + 1500L)
+            val timeoutMs = maxOf(3200L, (nightTargetShutterNs / 1_000_000L) * 4L + 1600L)
             val timeout = Runnable {
                 if (nightActive) {
-                    Log.w(tag, "Night stack frame ${nightCapturedCount + 1}/$nightTargetCount timed out; finalizing with $nightCapturedCount frame(s)")
+                    Log.w(tag, "Sequence frame ${nightCapturedCount + 1}/$nightTargetCount timed out; finalizing with $nightCapturedCount frame(s)")
                     finalizeNightStack()
                 }
             }
             nightTimeoutRunnable = timeout
             bgHandler?.postDelayed(timeout, timeoutMs)
         } catch (t: Throwable) {
-            Log.e(tag, "Night frame submit failed", t)
+            Log.e(tag, "Sequence frame submit failed", t)
             finalizeNightStack()
         }
     }
@@ -1093,11 +1218,11 @@ class Camera2Controller(private val context: Context) {
         nightCapturedCount++
         val tmpDir = nightTempDir
         if (tmpDir != null) {
-            val file = File(tmpDir, "night_${nightCapturedCount}.jpg")
+            val file = File(tmpDir, "seq_${nightCapturedCount}.jpg")
             runCatching { file.writeBytes(bytes) }.onSuccess {
                 nightFramePaths.add(file.absolutePath)
             }.onFailure {
-                Log.w(tag, "Failed writing night frame $nightCapturedCount", it)
+                Log.w(tag, "Failed writing sequence frame $nightCapturedCount", it)
             }
         }
         nightOnProgress?.invoke(nightCapturedCount, nightTargetCount)
@@ -1113,6 +1238,7 @@ class Camera2Controller(private val context: Context) {
         nightTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
         nightTimeoutRunnable = null
         nightActive = false
+        burstLockedFocusDist = null
 
         val callback = nightOnComplete
         val lens = nightLens
@@ -1121,11 +1247,14 @@ class Camera2Controller(private val context: Context) {
         val iso = nightTargetIso
         val shutterLabel = Edge50UltraProfile.formatShutter(nightTargetShutterNs)
         val zoom = nightZoom
+        val isNight = seqIsNightMode
+        val tagLbl = seqTagLabel
 
         nightOnComplete = null
         nightOnProgress = null
         nightFramePaths.clear()
         nightTempDir = null
+        seqEvOffsets = intArrayOf()
 
         // Restore live preview stream promptly
         applyRepeatingRequest()
@@ -1136,7 +1265,7 @@ class Camera2Controller(private val context: Context) {
         }
         if (paths.isEmpty() || lens == null || tmpDir == null) {
             tmpDir?.deleteRecursively()
-            callback(Result.failure(IllegalStateException("No Night Vision frames captured")))
+            callback(Result.failure(IllegalStateException("No frames captured")))
             return
         }
 
@@ -1164,7 +1293,9 @@ class Camera2Controller(private val context: Context) {
             isRawCaptured = false,
             isImported = false,
             isUltraHdr = false,
-            isNightVision = true
+            isNightVision = isNight,
+            qualityMode = qualityMode.label,
+            captureTag = tagLbl
         )
 
         callback(
@@ -1208,6 +1339,10 @@ class Camera2Controller(private val context: Context) {
         val handler = bgHandler ?: return onComplete(Result.failure(IllegalStateException("Camera thread unavailable")))
         handler.post {
             burstActive = true
+            burstLockActive = true
+            burstLockedFocusDist = if (lens.minFocusDistance > 0f) {
+                lastObservedFocusDist.coerceIn(0f, lens.minFocusDistance)
+            } else null
             burstTotalRequested = totalCount.coerceIn(1, 50)
             burstTotalCaptured = 0
             burstChunkExpected = 0
@@ -1344,11 +1479,14 @@ class Camera2Controller(private val context: Context) {
         burstTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
         burstTimeoutRunnable = null
         burstActive = false
+        burstLockActive = false
+        burstLockedFocusDist = null
 
         val callback = burstOnComplete
         val lens = burstLens
         burstOnComplete = null
         burstOnProgress = null
+        applyRepeatingRequest()
 
         if (callback == null) return
         if (burstTopList.isEmpty() || lens == null) {
@@ -1383,7 +1521,8 @@ class Camera2Controller(private val context: Context) {
             evLabel = String.format(Locale.US, "EV %+.1f", evVal),
             captureTimeMillis = System.currentTimeMillis(),
             isRawCaptured = false,
-            isImported = false
+            isImported = false,
+            qualityMode = qualityMode.label
         )
 
         callback(
@@ -1461,7 +1600,8 @@ class Camera2Controller(private val context: Context) {
             isRawCaptured = raw != null,
             isImported = false,
             isUltraHdr = pendingIsUltraHdr,
-            isNightVision = false
+            isNightVision = false,
+            qualityMode = qualityMode.label
         )
 
         callback(
@@ -1526,8 +1666,8 @@ class Camera2Controller(private val context: Context) {
         }
         builder.set(CaptureRequest.CONTROL_AWB_MODE, awbMode)
 
-        // Manual focus vs continuous photo AF
-        val mfd = focusDistanceManual
+        // Manual focus vs burst focus lock vs continuous photo AF
+        val mfd = focusDistanceManual ?: if (burstLockActive) burstLockedFocusDist else null
         if (mfd != null && lens.minFocusDistance > 0f) {
             builder.set(CaptureRequest.CONTROL_AF_MODE, CameraMetadata.CONTROL_AF_MODE_OFF)
             builder.set(CaptureRequest.LENS_FOCUS_DISTANCE, mfd.coerceIn(0f, lens.minFocusDistance))
@@ -1543,46 +1683,48 @@ class Camera2Controller(private val context: Context) {
             builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CameraMetadata.LENS_OPTICAL_STABILIZATION_MODE_ON)
         }
 
-        // Native AE/AF lock support (keep locked exposure & WB while user reframes)
-        if (aeAfLocked) {
-            builder.set(CaptureRequest.CONTROL_AE_LOCK, true)
-            builder.set(CaptureRequest.CONTROL_AWB_LOCK, true)
-        } else {
-            builder.set(CaptureRequest.CONTROL_AE_LOCK, false)
-            builder.set(CaptureRequest.CONTROL_AWB_LOCK, false)
-        }
+        // Lock AE & AWB when user locks exposure OR during a burst capture
+        val lockAeAwb = aeAfLocked || burstLockActive
+        builder.set(CaptureRequest.CONTROL_AE_LOCK, lockAeAwb)
+        builder.set(CaptureRequest.CONTROL_AWB_LOCK, lockAeAwb)
 
-        // Maximize native Camera2 ISP quality on still captures (NR, Edge, CA, Shading, Hot Pixel, Tonemap)
+        // Quality mode (max ISP HQ) vs Fast mode (Zero Shutter Lag + fast ISP)
         if (isStillCapture) {
+            val isFast = qualityMode == CaptureQualityMode.FAST
             val nrModes = chars.get(CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES) ?: IntArray(0)
-            if (nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
+            if (isFast && nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_FAST)) {
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_FAST)
+            } else if (nrModes.contains(CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)) {
                 builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CameraMetadata.NOISE_REDUCTION_MODE_HIGH_QUALITY)
             }
             val edgeModes = chars.get(CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES) ?: IntArray(0)
-            if (edgeModes.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY)) {
+            if (isFast && edgeModes.contains(CameraMetadata.EDGE_MODE_FAST)) {
+                builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_FAST)
+            } else if (edgeModes.contains(CameraMetadata.EDGE_MODE_HIGH_QUALITY)) {
                 builder.set(CaptureRequest.EDGE_MODE, CameraMetadata.EDGE_MODE_HIGH_QUALITY)
             }
-            val caModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
-            if (caModes.contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)) {
-                builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+            if (!isFast) {
+                val caModes = chars.get(CameraCharacteristics.COLOR_CORRECTION_AVAILABLE_ABERRATION_MODES) ?: IntArray(0)
+                if (caModes.contains(CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)) {
+                    builder.set(CaptureRequest.COLOR_CORRECTION_ABERRATION_MODE, CameraMetadata.COLOR_CORRECTION_ABERRATION_MODE_HIGH_QUALITY)
+                }
+                val shadeModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
+                if (shadeModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY)) {
+                    builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
+                }
+                val hpModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
+                if (hpModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)) {
+                    builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
+                }
+                val tmModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
+                if (tmModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)) {
+                    builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
+                }
             }
-            val shadeModes = chars.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
-            if (shadeModes.contains(CameraMetadata.SHADING_MODE_HIGH_QUALITY)) {
-                builder.set(CaptureRequest.SHADING_MODE, CameraMetadata.SHADING_MODE_HIGH_QUALITY)
-            }
-            val hpModes = chars.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
-            if (hpModes.contains(CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)) {
-                builder.set(CaptureRequest.HOT_PIXEL_MODE, CameraMetadata.HOT_PIXEL_MODE_HIGH_QUALITY)
-            }
-            val tmModes = chars.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
-            if (tmModes.contains(CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)) {
-                builder.set(CaptureRequest.TONEMAP_MODE, CameraMetadata.TONEMAP_MODE_HIGH_QUALITY)
-            }
-            // Zero Shutter Lag for faster, sharper AE-auto captures when flash is off
+            // Zero Shutter Lag: preferred in FAST mode where supported, disabled in strict QUALITY mode unless flash off
             val hasZsl = chars.availableCaptureRequestKeys.any { it.name == CaptureRequest.CONTROL_ENABLE_ZSL.name }
-            val wantsManual = (isoManual != null || shutterNsManual != null) && lens.supportsManualSensor
-            if (hasZsl && !wantsManual && flashMode == FlashMode.OFF && !burstActive) {
-                runCatching { builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, true) }
+            if (hasZsl && !wantsManual && flashMode == FlashMode.OFF && !burstActive && !nightActive) {
+                runCatching { builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, isFast) }
             }
         }
     }
@@ -1634,6 +1776,8 @@ class Camera2Controller(private val context: Context) {
         burstTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }
         burstTimeoutRunnable = null
         burstActive = false
+        burstLockActive = false
+        burstLockedFocusDist = null
         burstOnProgress = null
         burstOnComplete = null
         nightTimeoutRunnable?.let { bgHandler?.removeCallbacks(it) }

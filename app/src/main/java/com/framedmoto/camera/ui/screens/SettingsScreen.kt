@@ -58,6 +58,13 @@ fun SettingsScreen(
     var defaultAspect by remember(settings) { mutableStateOf(settings.defaultAspect) }
     var burstCount by remember(settings) { mutableStateOf(settings.burstFrameCount) }
     var cloudAiEditEnabled by remember(settings) { mutableStateOf(settings.cloudAiEditEnabled) }
+    var qualityMode by remember(settings) { mutableStateOf(settings.qualityMode) }
+    var bracketHdr by remember(settings) { mutableStateOf(settings.exposureBracketHdrEnabled) }
+    var rawBurst by remember(settings) { mutableStateOf(settings.rawBurstMergeEnabled) }
+    var mfSrZoom by remember(settings) { mutableStateOf(settings.multiFrameSuperResZoomEnabled) }
+    var autoSceneEnhance by remember(settings) { mutableStateOf(settings.autoSceneEnhanceEnabled) }
+    var shakeWarnings by remember(settings) { mutableStateOf(settings.shakeAndLowLightWarningsEnabled) }
+    var autoOfflineSuggest by remember(settings) { mutableStateOf(settings.autoOfflineSceneSuggestEnabled) }
 
     Column(
         modifier = Modifier
@@ -218,6 +225,91 @@ fun SettingsScreen(
                 )
             }
 
+            // Quality Mode & Advanced Computational Quality Switches
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(FrameColors.Surface, RoundedCornerShape(14.dp))
+                    .border(1.dp, FrameColors.Border, RoundedCornerShape(14.dp))
+                    .padding(14.dp)
+            ) {
+                Text(
+                    "QUALITY & ADVANCED FEATURES",
+                    color = FrameColors.Amber,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 1.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Text("Capture Priority", color = FrameColors.Cream, fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    com.framedmoto.camera.data.CaptureQualityMode.entries.forEach { qm ->
+                        val active = qm == qualityMode
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .background(
+                                    if (active) FrameColors.Amber else FrameColors.SurfaceHigh,
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .clickable { qualityMode = qm }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Text(
+                                qm.label,
+                                color = if (active) FrameColors.Bg else FrameColors.Cream,
+                                fontSize = 12.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                qm.subtitle,
+                                color = if (active) FrameColors.Bg.copy(alpha = 0.8f) else FrameColors.Muted,
+                                fontSize = 10.sp
+                            )
+                        }
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                ToggleRow(
+                    title = "Live Offline Auto-Scene Suggest",
+                    subtitle = "Auto-suggest lens & framing when camera opens (no internet)",
+                    checked = autoOfflineSuggest,
+                    onCheckedChange = { autoOfflineSuggest = it }
+                )
+                ToggleRow(
+                    title = "1. Exposure Bracketing HDR Merge",
+                    subtitle = "Shoots -2 / 0 / +2 EV locked frames & fuses dynamic range",
+                    checked = bracketHdr,
+                    onCheckedChange = { bracketHdr = it }
+                )
+                ToggleRow(
+                    title = "2. RAW Capture & Fallback",
+                    subtitle = "Saves DNG+JPEG on LEVEL_3 lenses, normal fallback otherwise",
+                    checked = rawBurst,
+                    onCheckedChange = { rawBurst = it }
+                )
+                ToggleRow(
+                    title = "3. Multi-Frame Super-Res Zoom",
+                    subtitle = "Aligns & merges 4 locked frames at ≥ 2.5× zoom",
+                    checked = mfSrZoom,
+                    onCheckedChange = { mfSrZoom = it }
+                )
+                ToggleRow(
+                    title = "4. Auto Scene Enhance (ML Kit)",
+                    subtitle = "Multi-tag scene detection & adaptive scaling in Film Lab",
+                    checked = autoSceneEnhance,
+                    onCheckedChange = { autoSceneEnhance = it }
+                )
+                ToggleRow(
+                    title = "5. Shake & Low-Light Warnings",
+                    subtitle = "Live HUD warnings for slow shutter & high ISO",
+                    checked = shakeWarnings,
+                    onCheckedChange = { shakeWarnings = it }
+                )
+            }
+
             // Optional Cloud AI Photo Editing (Firebase AI Logic + App Check)
             Column(
                 modifier = Modifier
@@ -286,7 +378,14 @@ fun SettingsScreen(
                             autoOpenDevelop = autoDevelop,
                             defaultAspect = defaultAspect,
                             burstFrameCount = burstCount,
-                            cloudAiEditEnabled = cloudAiEditEnabled
+                            cloudAiEditEnabled = cloudAiEditEnabled,
+                            qualityMode = qualityMode,
+                            exposureBracketHdrEnabled = bracketHdr,
+                            rawBurstMergeEnabled = rawBurst,
+                            multiFrameSuperResZoomEnabled = mfSrZoom,
+                            autoSceneEnhanceEnabled = autoSceneEnhance,
+                            shakeAndLowLightWarningsEnabled = shakeWarnings,
+                            autoOfflineSceneSuggestEnabled = autoOfflineSuggest
                         )
                     )
                     onBack()
