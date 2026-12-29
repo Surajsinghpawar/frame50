@@ -516,13 +516,22 @@ private fun CameraTopBar(
     onCycleGrid: () -> Unit,
     onOpenSettings: () -> Unit
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
+            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(FrameColors.Surface)
+            .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
     ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -671,6 +680,7 @@ private fun CameraTopBar(
                     modifier = Modifier.size(17.dp)
                 )
             }
+        }
         }
     }
 }
@@ -913,16 +923,29 @@ private fun BoxScope.ViewfinderTelemetryOverlay(
                 z >= 2.60f -> "f/2.4"
                 else -> "f/1.6"
             }
-            Text(
-                "$zStr · ${eqMm}mm · $ap · ${if (state.rawEnabled && lens.supportsRaw) "DNG" else lens.kind.mpLabel}",
-                color = FrameColors.Cream,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
                 modifier = Modifier
-                    .background(FrameColors.OverlayDark.copy(alpha = 0.78f), RoundedCornerShape(8.dp))
-                    .border(0.5.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
-            )
+                    .clip(CircleShape)
+                    .background(FrameColors.OverlayDark.copy(alpha = 0.88f))
+                    .border(1.dp, FrameColors.Border, CircleShape)
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(6.dp)
+                        .clip(CircleShape)
+                        .background(FrameColors.Amber)
+                )
+                Text(
+                    "$zStr · ${eqMm}mm · $ap · ${if (state.rawEnabled && lens.supportsRaw) "DNG" else lens.kind.mpLabel}",
+                    color = FrameColors.Cream,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium
+                )
+            }
         }
         if (state.showHistogram) {
             state.histogramData?.let { hd ->
@@ -980,9 +1003,13 @@ private fun BoxScope.ViewfinderRightRail(
 ) {
     Column(
         modifier = Modifier
-            .align(Alignment.TopEnd)
-            .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .align(Alignment.CenterEnd)
+            .padding(end = 8.dp)
+            .clip(RoundedCornerShape(24.dp))
+            .background(FrameColors.OverlayDark.copy(alpha = 0.86f))
+            .border(1.dp, FrameColors.Border, RoundedCornerShape(24.dp))
+            .padding(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         IconButton(
             onClick = onToggleDrawFrame,
@@ -1037,23 +1064,27 @@ private fun BoxScope.ViewfinderRightRail(
             )
         }
         if (state.canUndoCamera) {
-            IconButton(
-                onClick = onUndoCamera,
+            Box(
                 modifier = Modifier
                     .size(34.dp)
-                    .background(FrameColors.OverlayDark.copy(alpha = 0.85f), CircleShape)
+                    .clip(CircleShape)
+                    .background(FrameColors.Amber.copy(alpha = 0.16f))
                     .border(1.dp, FrameColors.Amber.copy(alpha = 0.65f), CircleShape)
+                    .clickable(onClick = onUndoCamera),
+                contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Undo camera change", tint = FrameColors.Amber, modifier = Modifier.size(17.dp))
             }
         }
         if (state.canRedoCamera) {
-            IconButton(
-                onClick = onRedoCamera,
+            Box(
                 modifier = Modifier
                     .size(34.dp)
-                    .background(FrameColors.OverlayDark.copy(alpha = 0.85f), CircleShape)
+                    .clip(CircleShape)
+                    .background(FrameColors.Mint.copy(alpha = 0.16f))
                     .border(1.dp, FrameColors.Mint.copy(alpha = 0.65f), CircleShape)
+                    .clickable(onClick = onRedoCamera),
+                contentAlignment = Alignment.Center
             ) {
                 Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "Redo camera change", tint = FrameColors.Mint, modifier = Modifier.size(17.dp))
             }
@@ -1626,46 +1657,43 @@ private fun PortraitDrawer(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 2.dp)
+            .clip(RoundedCornerShape(12.dp))
             .background(FrameColors.Surface)
-            .padding(horizontal = 12.dp, vertical = 5.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp)
+            .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
+            .padding(horizontal = 10.dp, vertical = 7.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Row(
+        LazyRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            LazyRow(
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                modifier = Modifier.weight(1f).padding(end = 8.dp)
-            ) {
-                items(PortraitFocalLength.entries) { focal ->
-                    val selected = abs(state.currentZoomRatio - focal.zoomRatio) < 0.22f &&
-                        state.activeLens?.kind?.isFront != true
-                    Text(
-                        focal.label,
-                        color = if (selected) FrameColors.Bg else FrameColors.Cream,
-                        fontSize = 10.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) FrameColors.Amber else FrameColors.SurfaceHigh)
-                            .clickable { onSelectPortraitFocal(focal) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
+            items(PortraitFocalLength.entries) { focal ->
+                val selected = abs(state.currentZoomRatio - focal.zoomRatio) < 0.22f &&
+                    state.activeLens?.kind?.isFront != true
+                Text(
+                    focal.label,
+                    color = if (selected) FrameColors.Bg else FrameColors.Cream,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) FrameColors.Amber else FrameColors.SurfaceHigh)
+                        .clickable { onSelectPortraitFocal(focal) }
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                )
             }
-            Text(
-                String.format(Locale.US, "f/%.1f", state.portraitFStop),
-                color = FrameColors.Mint,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold
-            )
         }
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            Text("BOKEH", color = FrameColors.Muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, modifier = Modifier.width(42.dp))
+        Column(modifier = Modifier.fillMaxWidth()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("APERTURE BOKEH", color = FrameColors.Muted, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                Text(String.format(Locale.US, "f/%.1f", state.portraitFStop), color = FrameColors.Amber, fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+            }
             Slider(
                 value = activeStopIdx.toFloat(),
                 onValueChange = { idx ->
@@ -1675,29 +1703,35 @@ private fun PortraitDrawer(
                 valueRange = 0f..stops.lastIndex.toFloat(),
                 steps = stops.size - 2,
                 colors = SliderDefaults.colors(
-                    thumbColor = FrameColors.Mint,
-                    activeTrackColor = FrameColors.Mint,
+                    thumbColor = FrameColors.Amber,
+                    activeTrackColor = FrameColors.Amber,
                     inactiveTrackColor = FrameColors.SurfaceHigh,
                     activeTickColor = Color.Transparent,
                     inactiveTickColor = Color.Transparent
                 ),
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.fillMaxWidth()
             )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                listOf("f/1.4", "f/2.8", "f/5.6", "f/11", "f/16").forEach { tick ->
+                    Text(tick, color = FrameColors.Muted, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace)
+                }
+            }
         }
         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             items(PortraitLighting.entries) { style ->
                 val active = state.portraitLighting == style
                 Text(
                     style.label,
-                    color = if (active) FrameColors.Bg else FrameColors.Cream,
+                    color = if (active) FrameColors.Amber else FrameColors.Muted,
                     fontSize = 9.5.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (active) FrameColors.Mint else FrameColors.SurfaceHigh)
+                        .clip(CircleShape)
+                        .background(if (active) FrameColors.Amber.copy(alpha = 0.16f) else FrameColors.SurfaceHigh)
+                        .border(1.dp, if (active) FrameColors.Amber else FrameColors.Border, CircleShape)
                         .clickable { onSelectPortraitLighting(style) }
-                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
                 )
             }
         }
@@ -1729,34 +1763,33 @@ private fun ZoomAndScanRow(
             modifier = Modifier.weight(1f)
         )
 
-        Column(
+        Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(14.dp))
+                .clip(CircleShape)
                 .background(FrameColors.SurfaceHigh)
-                .border(1.5.dp, if (state.scanResult != null) FrameColors.Mint else FrameColors.Amber, RoundedCornerShape(14.dp))
+                .border(1.dp, if (state.scanResult != null) FrameColors.Mint else FrameColors.Border, CircleShape)
                 .clickable(enabled = !state.isScanning, onClick = onScanClick)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             if (state.isScanning) {
-                CircularProgressIndicator(color = FrameColors.Amber, strokeWidth = 2.dp, modifier = Modifier.size(16.dp))
+                CircularProgressIndicator(color = FrameColors.Amber, strokeWidth = 2.dp, modifier = Modifier.size(15.dp))
             } else {
                 Icon(
                     Icons.Rounded.AutoAwesome,
                     contentDescription = "AI Scan",
                     tint = if (state.scanResult != null) FrameColors.Mint else FrameColors.Amber,
-                    modifier = Modifier.size(18.dp)
+                    modifier = Modifier.size(16.dp)
                 )
             }
-            Spacer(Modifier.height(2.dp))
             Text(
                 if (state.isScanning) "..." else "AI SCAN",
                 color = FrameColors.Cream,
-                fontSize = 8.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = 9.5.sp,
+                fontWeight = FontWeight.SemiBold,
                 fontFamily = FontFamily.Monospace,
-                letterSpacing = 0.5.sp
+                letterSpacing = 0.4.sp
             )
         }
     }
@@ -1771,37 +1804,37 @@ private fun CaptureModeBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 14.dp, vertical = 2.dp),
-        horizontalArrangement = Arrangement.Center,
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(
-            modifier = Modifier
-                .background(FrameColors.SurfaceHigh, RoundedCornerShape(16.dp))
-                .padding(3.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            CaptureMode.entries.forEach { mode ->
-                val selected = captureMode == mode
-                val activeColor = when (mode) {
-                    CaptureMode.NIGHT -> FrameColors.Mint
-                    CaptureMode.PORTRAIT -> FrameColors.Amber
-                    CaptureMode.ULTRA_HDR -> FrameColors.Amber
-                    CaptureMode.VIDEO -> FrameColors.Danger
-                    CaptureMode.PHOTO -> FrameColors.Cream
-                }
+        CaptureMode.entries.forEach { mode ->
+            val selected = captureMode == mode
+            val activeColor = when (mode) {
+                CaptureMode.NIGHT -> FrameColors.Mint
+                CaptureMode.VIDEO -> FrameColors.Danger
+                else -> FrameColors.Amber
+            }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier
+                    .clickable(enabled = !isCapturing) { onSelectCaptureMode(mode) }
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            ) {
                 Text(
                     mode.label,
-                    color = if (selected) FrameColors.Bg else FrameColors.Muted,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
+                    color = if (selected) activeColor else FrameColors.Muted,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
                     fontFamily = FontFamily.Monospace,
-                    letterSpacing = 0.4.sp,
+                    letterSpacing = 0.5.sp
+                )
+                Spacer(Modifier.height(2.dp))
+                Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(13.dp))
-                        .background(if (selected) activeColor else Color.Transparent)
-                        .clickable(enabled = !isCapturing) { onSelectCaptureMode(mode) }
-                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                        .width(if (selected) 24.dp else 0.dp)
+                        .height(2.dp)
+                        .background(if (selected) activeColor else Color.Transparent, RoundedCornerShape(1.dp))
                 )
             }
         }
@@ -1818,55 +1851,101 @@ private fun VideoDrawer(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .background(FrameColors.Surface)
-            .padding(horizontal = 12.dp, vertical = 7.dp),
+            .padding(horizontal = 10.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(FrameColors.Surface)
+                .border(1.dp, FrameColors.Border, CircleShape)
+                .padding(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
             VideoResolution.entries.forEach { res ->
-                Chip(res.label, state.videoResolution == res) { onSetVideoResolution(res) }
+                val sel = state.videoResolution == res
+                Text(
+                    res.label,
+                    color = if (sel) FrameColors.Bg else FrameColors.Muted,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (sel) FrameColors.Amber else Color.Transparent)
+                        .clickable { onSetVideoResolution(res) }
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                )
             }
         }
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier
+                .clip(CircleShape)
+                .background(FrameColors.Surface)
+                .border(1.dp, FrameColors.Border, CircleShape)
+                .padding(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
             VideoFps.entries.forEach { fps ->
                 val disabled60 = fps == VideoFps.FPS_60 && !state.supports60Fps
-                val selected = state.videoFps == fps && !disabled60
+                val sel = state.videoFps == fps && !disabled60
                 Text(
                     if (disabled60) "60×" else fps.label,
                     color = when {
-                        selected -> FrameColors.Bg
+                        sel -> FrameColors.Bg
                         disabled60 -> FrameColors.Muted.copy(alpha = 0.45f)
-                        else -> FrameColors.Cream
+                        else -> FrameColors.Muted
                     },
                     fontSize = 10.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(if (selected) FrameColors.Amber else FrameColors.SurfaceHigh)
+                        .clip(CircleShape)
+                        .background(if (sel) FrameColors.Amber else Color.Transparent)
                         .clickable { onSetVideoFps(fps) }
-                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
                 )
             }
         }
         val hlgSelected = state.videoHlg10Enabled && state.supportsHlg10
-        Text(
-            if (hlgSelected) "HLG10" else "SDR",
-            color = when {
-                hlgSelected -> FrameColors.Bg
-                !state.supportsHlg10 -> FrameColors.Muted.copy(alpha = 0.45f)
-                else -> FrameColors.Cream
-            },
-            fontSize = 10.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
+        Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(if (hlgSelected) FrameColors.Mint else FrameColors.SurfaceHigh)
-                .clickable(onClick = onToggleVideoHlg10)
-                .padding(horizontal = 9.dp, vertical = 5.dp)
-        )
+                .clip(CircleShape)
+                .background(FrameColors.Surface)
+                .border(1.dp, FrameColors.Border, CircleShape)
+                .padding(2.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                "HLG10",
+                color = when {
+                    hlgSelected -> FrameColors.Bg
+                    !state.supportsHlg10 -> FrameColors.Muted.copy(alpha = 0.45f)
+                    else -> FrameColors.Muted
+                },
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (hlgSelected) FrameColors.Amber else Color.Transparent)
+                    .clickable { if (!hlgSelected) onToggleVideoHlg10() }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+            Text(
+                "SDR",
+                color = if (!hlgSelected) FrameColors.Bg else FrameColors.Muted,
+                fontSize = 10.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (!hlgSelected) FrameColors.Amber else Color.Transparent)
+                    .clickable { if (hlgSelected) onToggleVideoHlg10() }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            )
+        }
     }
 }
 
@@ -1989,14 +2068,13 @@ private fun ShutterDeck(
             IconButton(
                 onClick = onCaptureVideoSnapshot,
                 modifier = Modifier
-                    .size(44.dp)
-                    .background(FrameColors.SurfaceHigh, CircleShape)
-                    .border(1.dp, FrameColors.Mint.copy(alpha = 0.7f), CircleShape)
+                    .size(46.dp)
+                    .background(FrameColors.Mint, CircleShape)
             ) {
                 Icon(
                     Icons.Rounded.PhotoCamera,
                     contentDescription = "Video snapshot",
-                    tint = FrameColors.Mint
+                    tint = FrameColors.Bg
                 )
             }
         } else {

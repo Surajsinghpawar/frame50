@@ -110,18 +110,25 @@ fun LibraryScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                    .clip(RoundedCornerShape(12.dp))
                     .background(FrameColors.Surface)
-                    .padding(horizontal = 8.dp, vertical = 10.dp),
+                    .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                IconButton(onClick = { exitSelectMode() }, enabled = !isWorking) {
-                    Icon(Icons.Rounded.Close, contentDescription = "Exit selection", tint = FrameColors.Cream)
-                }
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(FrameColors.Amber)
+                )
+                Spacer(Modifier.width(8.dp))
                 Text(
                     "${validSelectedIds.size} SELECTED",
-                    color = FrameColors.Amber,
+                    color = FrameColors.Cream,
                     fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                     fontFamily = FontFamily.Monospace,
                     modifier = Modifier.weight(1f)
                 )
@@ -131,16 +138,28 @@ fun LibraryScreen(
                     color = FrameColors.Cream,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
+                    fontWeight = FontWeight.SemiBold,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(CircleShape)
                         .background(FrameColors.SurfaceHigh)
+                        .border(1.dp, FrameColors.Border, CircleShape)
                         .clickable(enabled = !isWorking) {
                             selectedIds = if (allSelected) emptySet() else records.map { it.id }.toSet()
                         }
-                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .padding(horizontal = 12.dp, vertical = 6.dp)
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .size(32.dp)
+                        .clip(CircleShape)
+                        .background(FrameColors.SurfaceHigh)
+                        .border(1.dp, FrameColors.Border, CircleShape)
+                        .clickable(enabled = !isWorking) { exitSelectMode() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.Close, contentDescription = "Exit selection", tint = FrameColors.Cream, modifier = Modifier.size(17.dp))
+                }
             }
         } else {
             Row(
@@ -284,61 +303,81 @@ fun LibraryScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                    .clip(RoundedCornerShape(14.dp))
                     .background(FrameColors.Surface)
-                    .border(0.6.dp, FrameColors.Border)
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
+                    .border(1.dp, FrameColors.Border, RoundedCornerShape(14.dp))
+                    .padding(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                ActionButton(
-                    icon = Icons.Rounded.SaveAlt,
-                    label = "SAVE (${selectedRecords.size})",
-                    tint = FrameColors.Mint,
-                    enabled = hasSelection
+                Button(
+                    onClick = {
+                        isWorking = true
+                        workDone = 0
+                        workTotal = selectedRecords.size
+                        workLabel = "Exporting 0/${selectedRecords.size}…"
+                        onBatchExport(
+                            selectedRecords,
+                            { done, total ->
+                                workDone = done
+                                workTotal = total
+                                workLabel = "Exporting $done/$total…"
+                            },
+                            {
+                                isWorking = false
+                                exitSelectMode()
+                            }
+                        )
+                    },
+                    enabled = hasSelection,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = FrameColors.Amber,
+                        contentColor = FrameColors.Bg,
+                        disabledContainerColor = FrameColors.SurfaceHigh,
+                        disabledContentColor = FrameColors.Muted
+                    ),
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1.2f).height(42.dp)
                 ) {
-                    isWorking = true
-                    workDone = 0
-                    workTotal = selectedRecords.size
-                    workLabel = "Exporting 0/${selectedRecords.size}…"
-                    onBatchExport(
-                        selectedRecords,
-                        { done, total ->
-                            workDone = done
-                            workTotal = total
-                            workLabel = "Exporting $done/$total…"
-                        },
-                        {
-                            isWorking = false
-                            exitSelectMode()
-                        }
-                    )
+                    Text("SAVE (${selectedRecords.size})", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
                 }
-                ActionButton(
-                    icon = Icons.Rounded.Share,
-                    label = "SHARE",
-                    tint = FrameColors.Amber,
-                    enabled = hasSelection
-                ) {
-                    isWorking = true
-                    workDone = 0
-                    workTotal = 1
-                    workLabel = "Preparing ${selectedRecords.size} photo(s)…"
-                    onBatchShare(selectedRecords) { intent ->
-                        isWorking = false
-                        if (intent != null) {
-                            runCatching {
-                                context.startActivity(android.content.Intent.createChooser(intent, "Share ${selectedRecords.size} photos"))
+                Button(
+                    onClick = {
+                        isWorking = true
+                        workDone = 0
+                        workTotal = 1
+                        workLabel = "Preparing ${selectedRecords.size} photo(s)…"
+                        onBatchShare(selectedRecords) { intent ->
+                            isWorking = false
+                            if (intent != null) {
+                                runCatching {
+                                    context.startActivity(android.content.Intent.createChooser(intent, "Share ${selectedRecords.size} photos"))
+                                }
                             }
                         }
-                    }
-                }
-                ActionButton(
-                    icon = Icons.Rounded.Delete,
-                    label = "DELETE",
-                    tint = FrameColors.Danger,
-                    enabled = hasSelection
+                    },
+                    enabled = hasSelection,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = FrameColors.SurfaceHigh,
+                        contentColor = FrameColors.Cream
+                    ),
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1f).height(42.dp).border(1.dp, FrameColors.Border, CircleShape)
                 ) {
-                    showDeleteConfirm = true
+                    Text("SHARE", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                }
+                Button(
+                    onClick = { showDeleteConfirm = true },
+                    enabled = hasSelection,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = FrameColors.Danger,
+                        contentColor = FrameColors.Bg
+                    ),
+                    shape = CircleShape,
+                    modifier = Modifier.weight(1f).height(42.dp)
+                ) {
+                    Text("DELETE", fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
                 }
             }
         }
@@ -470,10 +509,11 @@ private fun LibraryTile(
             )
         }
         val badge = when {
-            record.rawDngPath != null -> "DNG" to FrameColors.Mint
-            record.specs.isNightVision -> "NIGHT" to FrameColors.Mint
-            record.specs.isUltraHdr -> "UHDR" to FrameColors.Amber
-            record.specs.captureTag.isNotEmpty() -> record.specs.captureTag.take(6) to FrameColors.Amber
+            record.rawDngPath != null -> "DNG" to FrameColors.Cream
+            record.specs.isNightVision -> "NIGHT" to FrameColors.Amber
+            record.specs.isUltraHdr -> "UHDR" to FrameColors.Mint
+            record.specs.captureTag.startsWith("PORT") -> "PORT" to FrameColors.Mint
+            record.specs.captureTag.isNotEmpty() -> record.specs.captureTag.substringBefore(" ").take(6) to FrameColors.Amber
             else -> null
         }
         badge?.let { (label, color) ->

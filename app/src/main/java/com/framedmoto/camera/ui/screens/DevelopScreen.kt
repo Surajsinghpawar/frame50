@@ -514,38 +514,70 @@ private fun DevelopTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 6.dp, vertical = 6.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(FrameColors.Surface)
+            .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
+            .padding(horizontal = 6.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        IconButton(onClick = onBack) {
-            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = FrameColors.Cream)
+        IconButton(onClick = onBack, modifier = Modifier.size(34.dp)) {
+            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = FrameColors.Cream, modifier = Modifier.size(19.dp))
         }
+        Spacer(Modifier.width(4.dp))
         Column(modifier = Modifier.weight(1f)) {
-            Text("FILM LAB", color = FrameColors.Cream, fontSize = 14.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
-            Text(record.specs.compactSpecLine, color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+            Text("FILM LAB", color = FrameColors.Cream, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.8.sp)
+            Text(record.specs.compactSpecLine, color = FrameColors.Muted, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
         }
         if (record.burstFrames.size > 1) {
             Text(
                 "TOP ${record.burstFrames.size}",
-                color = FrameColors.Bg,
+                color = FrameColors.Amber,
                 fontSize = 9.sp,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
                 fontFamily = FontFamily.Monospace,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(FrameColors.Amber)
+                    .clip(CircleShape)
+                    .background(FrameColors.Amber.copy(alpha = 0.16f))
+                    .border(1.dp, FrameColors.Amber.copy(alpha = 0.55f), CircleShape)
                     .clickable(onClick = onOpenBurstPicker)
-                    .padding(horizontal = 7.dp, vertical = 4.dp)
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
             )
+            Spacer(Modifier.width(6.dp))
         }
-        IconButton(onClick = onSaveRecipe) {
-            Icon(Icons.Rounded.Check, contentDescription = "Save Recipe", tint = FrameColors.Mint)
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(FrameColors.Mint)
+                .clickable(onClick = onSaveRecipe),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Rounded.Check, contentDescription = "Save Recipe", tint = FrameColors.Bg, modifier = Modifier.size(17.dp))
         }
-        IconButton(onClick = onShare) {
-            Icon(Icons.Rounded.Share, contentDescription = "Share", tint = FrameColors.Cream)
+        Spacer(Modifier.width(6.dp))
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(FrameColors.SurfaceHigh)
+                .border(1.dp, FrameColors.Border, CircleShape)
+                .clickable(onClick = onShare),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Rounded.Share, contentDescription = "Share", tint = FrameColors.Cream, modifier = Modifier.size(16.dp))
         }
-        IconButton(onClick = onDelete) {
-            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = FrameColors.Muted)
+        Spacer(Modifier.width(6.dp))
+        Box(
+            modifier = Modifier
+                .size(32.dp)
+                .clip(CircleShape)
+                .background(FrameColors.SurfaceHigh)
+                .border(1.dp, FrameColors.Border, CircleShape)
+                .clickable(onClick = onDelete),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = FrameColors.Danger, modifier = Modifier.size(16.dp))
         }
     }
 }
@@ -673,28 +705,35 @@ private fun DevelopPreviewArea(
         Row(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
-                .padding(bottom = 6.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(if (splitCompareEnabled) FrameColors.Amber else FrameColors.OverlayDark)
-                .border(1.dp, if (splitCompareEnabled) FrameColors.Amber else FrameColors.Border, RoundedCornerShape(14.dp))
+                .padding(bottom = 8.dp)
+                .clip(CircleShape)
+                .background(FrameColors.OverlayDark.copy(alpha = 0.90f))
+                .border(1.dp, FrameColors.Border, CircleShape)
                 .clickable(onClick = onToggleSplit)
-                .padding(horizontal = 10.dp, vertical = 4.dp),
+                .padding(3.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(
-                Icons.Rounded.Compare,
-                contentDescription = "Compare before and after",
-                tint = if (splitCompareEnabled) FrameColors.Bg else FrameColors.Cream,
-                modifier = Modifier.size(13.dp)
-            )
-            Spacer(Modifier.width(4.dp))
             Text(
-                if (splitCompareEnabled) "SLIDER ON · DRAG" else "BEFORE / AFTER",
-                color = if (splitCompareEnabled) FrameColors.Bg else FrameColors.Cream,
+                "BEFORE",
+                color = if (!splitCompareEnabled) FrameColors.Muted else FrameColors.Bg,
                 fontSize = 9.sp,
-                fontWeight = FontWeight.Bold,
+                fontWeight = FontWeight.SemiBold,
                 fontFamily = FontFamily.Monospace,
-                letterSpacing = 0.6.sp
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (splitCompareEnabled) FrameColors.Amber else Color.Transparent)
+                    .padding(horizontal = 9.dp, vertical = 3.dp)
+            )
+            Text(
+                "AFTER",
+                color = if (!splitCompareEnabled) FrameColors.Bg else FrameColors.Muted,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.SemiBold,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(if (!splitCompareEnabled) FrameColors.Amber else Color.Transparent)
+                    .padding(horizontal = 9.dp, vertical = 3.dp)
             )
         }
 
