@@ -229,6 +229,7 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     onUndoDerivedRecord = viewModel::undoDerivedRecord,
                     onRedoDerivedRecord = viewModel::redoDerivedRecord,
                     onSaveRecipe = { recipe -> viewModel.saveRecipe(rec, recipe) },
+                    onCopyRecipe = viewModel::copyRecipe,
                     onExport = { recipe, done -> viewModel.exportPhoto(rec, recipe, done) },
                     onOpenBurstPicker = viewModel::openBurstPicker,
                     onOpenSettings = { viewModel.navigateTo(AppScreen.SETTINGS) },
@@ -254,6 +255,15 @@ private fun Frame50App(viewModel: CameraViewModel) {
                 onBatchExport = viewModel::exportRecordsBatch,
                 onBatchDelete = viewModel::deleteRecordsBatch,
                 onBatchShare = viewModel::createMultiShareIntent,
+                copiedRecipeLabel = state.copiedRecipe?.let { r ->
+                    when (r.lookId) {
+                        "ai_clean" -> "PRO"
+                        "ai_cine" -> "CINE"
+                        else -> r.lookId.uppercase().take(5)
+                    }
+                },
+                onBatchAiGrade = viewModel::applyAiGradeBatch,
+                onBatchPasteRecipe = viewModel::pasteRecipeBatch,
                 onBack = { viewModel.navigateTo(AppScreen.CAMERA) }
             )
         }

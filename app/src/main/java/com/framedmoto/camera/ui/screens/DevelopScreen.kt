@@ -144,6 +144,7 @@ fun DevelopScreen(
     onUndoDerivedRecord: () -> Unit = {},
     onRedoDerivedRecord: () -> Unit = {},
     onSaveRecipe: (EditRecipe) -> Unit,
+    onCopyRecipe: (EditRecipe) -> Unit = {},
     onExport: (EditRecipe, (Boolean) -> Unit) -> Unit,
     onOpenBurstPicker: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
@@ -465,6 +466,7 @@ fun DevelopScreen(
             onUndo = ::performUndo,
             onRedo = ::performRedo,
             onReset = ::performReset,
+            onCopyLook = { onCopyRecipe(recipe) },
             onExport = {
                 isExporting = true
                 onExport(recipe) { ok ->
@@ -1056,6 +1058,7 @@ private fun DevelopActionStrip(
     onUndo: () -> Unit,
     onRedo: () -> Unit,
     onReset: () -> Unit,
+    onCopyLook: () -> Unit,
     onExport: () -> Unit
 ) {
     Row(
@@ -1117,6 +1120,19 @@ private fun DevelopActionStrip(
             IconButton(onClick = onReset, enabled = !isProcessingStudio, modifier = Modifier.size(30.dp)) {
                 Icon(Icons.Rounded.RestartAlt, contentDescription = "Reset edits", tint = FrameColors.Muted, modifier = Modifier.size(17.dp))
             }
+            Text(
+                "COPY",
+                color = FrameColors.Mint,
+                fontSize = 8.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(FrameColors.Mint.copy(alpha = 0.14f))
+                    .border(0.8.dp, FrameColors.Mint.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                    .clickable(enabled = !isProcessingStudio, onClick = onCopyLook)
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            )
             if (historyHint.isNotEmpty()) {
                 Text(
                     historyHint,

@@ -64,6 +64,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.framedmoto.camera.data.AiGradeStyle
 import com.framedmoto.camera.data.CapturedPhotoRecord
 import com.framedmoto.camera.ui.theme.FrameColors
 import kotlinx.coroutines.Dispatchers
@@ -78,6 +79,9 @@ fun LibraryScreen(
     onBatchExport: (List<CapturedPhotoRecord>, (Int, Int) -> Unit, (Int) -> Unit) -> Unit = { _, _, done -> done(0) },
     onBatchDelete: (List<CapturedPhotoRecord>) -> Unit = {},
     onBatchShare: (List<CapturedPhotoRecord>, (android.content.Intent?) -> Unit) -> Unit = { _, done -> done(null) },
+    copiedRecipeLabel: String? = null,
+    onBatchAiGrade: (List<CapturedPhotoRecord>, AiGradeStyle, (Int, Int) -> Unit, (Int) -> Unit) -> Unit = { _, _, _, done -> done(0) },
+    onBatchPasteRecipe: (List<CapturedPhotoRecord>, (Int, Int) -> Unit, (Int) -> Unit) -> Unit = { _, _, done -> done(0) },
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
@@ -300,6 +304,93 @@ fun LibraryScreen(
 
         if (selectMode) {
             val hasSelection = selectedRecords.isNotEmpty() && !isWorking
+            // Compact offline Batch AI Pro Grade & Paste Recipe row
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp)
+                    .padding(top = 4.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(FrameColors.Surface)
+                    .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    "AI GRADE",
+                    color = FrameColors.Muted,
+                    fontSize = 8.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+                AiGradeStyle.entries.forEach { st ->
+                    Text(
+                        st.shortLabel,
+                        color = if (hasSelection) FrameColors.Mint else FrameColors.Muted.copy(alpha = 0.5f),
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (hasSelection) FrameColors.Mint.copy(alpha = 0.14f) else FrameColors.SurfaceHigh)
+                            .border(0.8.dp, if (hasSelection) FrameColors.Mint.copy(alpha = 0.6f) else FrameColors.Border, CircleShape)
+                            .clickable(enabled = hasSelection) {
+                                isWorking = true
+                                workDone = 0
+                                workTotal = selectedRecords.size
+                                workLabel = "AI ${st.shortLabel} 0/${selectedRecords.size}…"
+                                onBatchAiGrade(
+                                    selectedRecords,
+                                    st,
+                                    { done, total ->
+                                        workDone = done
+                                        workTotal = total
+                                        workLabel = "AI ${st.shortLabel} $done/$total…"
+                                    },
+                                    {
+                                        isWorking = false
+                                        exitSelectMode()
+                                    }
+                                )
+                            }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+                Spacer(Modifier.weight(1f))
+                if (copiedRecipeLabel != null) {
+                    Text(
+                        "PASTE $copiedRecipeLabel",
+                        color = if (hasSelection) FrameColors.Bg else FrameColors.Muted,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (hasSelection) FrameColors.Amber else FrameColors.SurfaceHigh)
+                            .clickable(enabled = hasSelection) {
+                                isWorking = true
+                                workDone = 0
+                                workTotal = selectedRecords.size
+                                workLabel = "Pasting $copiedRecipeLabel 0/${selectedRecords.size}…"
+                                onBatchPasteRecipe(
+                                    selectedRecords,
+                                    { done, total ->
+                                        workDone = done
+                                        workTotal = total
+                                        workLabel = "Pasting $copiedRecipeLabel $done/$total…"
+                                    },
+                                    {
+                                        isWorking = false
+                                        exitSelectMode()
+                                    }
+                                )
+                            }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                }
+            }
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -501,8 +592,13 @@ private fun LibraryTile(
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.Bold
             )
+            val lookBadge = when (record.recipe.lookId) {
+                "ai_clean" -> "PRO"
+                "ai_cine" -> "CINE"
+                else -> record.recipe.lookId.uppercase().take(5)
+            }
             Text(
-                record.recipe.lookId.uppercase().take(5),
+                lookBadge,
                 color = FrameColors.Cream,
                 fontSize = 9.sp,
                 fontFamily = FontFamily.Monospace

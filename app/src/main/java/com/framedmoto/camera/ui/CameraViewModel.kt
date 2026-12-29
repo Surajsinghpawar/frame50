@@ -115,6 +115,7 @@ data class CameraUiState(
     val recordHistoryLabel: String = "",
     val canUndoCamera: Boolean = false,
     val canRedoCamera: Boolean = false,
+    val copiedRecipe: EditRecipe? = null,
     val statusBanner: String? = null,
     val cameraError: String? = null
 )
@@ -1942,6 +1943,86 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             _state.update { it.copy(activeRecord = updated) }
             refreshLibrary()
             showBanner("Removed ${indices.size} burst frame(s)")
+        }
+    }
+
+    fun copyRecipe(recipe: EditRecipe) {
+        _state.update { it.copy(copiedRecipe = recipe) }
+        val label = when (recipe.lookId) {
+            "ai_clean" -> "AI PRO"
+            "ai_cine" -> "AI CINE"
+            else -> recipe.lookId.uppercase()
+        }
+        showBanner("Copied look ($label) — paste in Contact Sheet")
+    }
+
+    fun pasteRecipeBatch(
+        records: List<CapturedPhotoRecord>,
+        onProgress: (Int, Int) -> Unit,
+        onDone: (Int) -> Unit
+    ) {
+        val src = _state.value.copiedRecipe ?: run {
+            onDone(0)
+            return
+        }
+        if (records.isEmpty()) {
+            onDone(0)
+            return
+        }
+        viewModelScope.launch {
+            var applied = 0
+            records.forEachIndexed { idx, rec ->
+                // Preserve each target photo's own aspect crop & organic grain seed
+                val targetRecipe = src.copy(
+                    aspectCrop = rec.recipe.aspectCrop,
+                    seed = rec.recipe.seed
+                )
+                photoRepository.updateRecipe(rec, targetRecipe)
+                applied++
+                onProgress(idx + 1, records.size)
+            }
+            refreshLibrary()
+            onDone(applied)
+            showBanner("Pasted look onto $applied photo(s)")
+        }
+    }
+
+    fun applyAiGradeBatch(
+        records: List<CapturedPhotoRecord>,
+        style: com.framedmoto.camera.data.AiGradeStyle,
+        onProgress: (Int, Int) -> Unit,
+        onDone: (Int) -> Unit
+    ) {
+        if (records.isEmpty()) {
+            onDone(0)
+            return
+        }
+        viewModelScope.launch {
+            var graded = 0
+            records.forEachIndexed { idx, rec ->
+                val bmp = withContext(Dispatchers.IO) {
+                    photoRepository.loadScaledBitmap(rec.originalPath, maxEdge = 480)
+                }
+                if (bmp != null) {
+                    try {
+                        val stats = withContext(Dispatchers.Default) {
+                            com.framedmoto.camera.editor.SceneEnhanceEngine.computeImageStats(bmp)
+                        }
+                        val analysis = com.framedmoto.camera.editor.SceneEnhanceEngine.analyze(bmp, rec.specs)
+                        val newRecipe = com.framedmoto.camera.editor.AiProGradeEngine
+                            .generateGrades(analysis, stats, rec.recipe, strength = 0.85f)
+                            .firstOrNull { it.style == style }?.recipe ?: rec.recipe
+                        photoRepository.updateRecipe(rec, newRecipe)
+                        graded++
+                    } finally {
+                        if (!bmp.isRecycled) bmp.recycle()
+                    }
+                }
+                onProgress(idx + 1, records.size)
+            }
+            refreshLibrary()
+            onDone(graded)
+            showBanner("AI ${style.shortLabel} graded $graded/${records.size} photo(s)")
         }
     }
 
