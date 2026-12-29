@@ -203,32 +203,8 @@ class Camera2Controller(private val context: Context) {
                 val rowOff = py * outW
                 for (px in 0 until outW) {
                     val nx = px / outWDenom
-                    val sxNorm: Float
-                    val syNorm: Float
-                    when (rotationDeg) {
-                        90 -> if (isFront) {
-                            sxNorm = 1f - ny
-                            syNorm = 1f - nx
-                        } else {
-                            sxNorm = ny
-                            syNorm = 1f - nx
-                        }
-                        270 -> if (isFront) {
-                            sxNorm = ny
-                            syNorm = nx
-                        } else {
-                            sxNorm = 1f - ny
-                            syNorm = nx
-                        }
-                        180 -> {
-                            sxNorm = 1f - nx
-                            syNorm = 1f - ny
-                        }
-                        else -> {
-                            sxNorm = nx
-                            syNorm = ny
-                        }
-                    }
+                    val sxNorm = mapUprightToSensorX(nx, ny, rotationDeg, isFront)
+                    val syNorm = mapUprightToSensorY(nx, ny, rotationDeg, isFront)
                     val sx = (sxNorm * wMax).toInt().coerceIn(0, wMax)
                     val sy = (syNorm * hMax).toInt().coerceIn(0, hMax)
                     val yVal = (nv21[sy * width + sx].toInt() and 0xFF)
@@ -247,6 +223,52 @@ class Camera2Controller(private val context: Context) {
             }
             bmp.setPixels(pixels, 0, outW, 0, 0, outW, outH)
             return bmp
+        }
+
+        /**
+         * Fast zero-allocation Y-plane mean luma (0..1) sampling ~256 pixels.
+         * Used to skip ML Kit neural inference on pocket/covered/pitch-black frames.
+         */
+        fun estimateMeanLuma(): Float {
+            val ySize = width * height
+            if (ySize <= 0 || nv21.size < ySize) return 0f
+            val step = (ySize / 256).coerceAtLeast(1)
+            var sum = 0L
+            var count = 0
+            var i = 0
+            while (i < ySize) {
+                sum += (nv21[i].toInt() and 0xFF)
+                count++
+                i += step
+            }
+            return if (count > 0) (sum.toFloat() / count) / 255f else 0f
+        }
+
+        companion object {
+            /**
+             * Maps normalized upright screen coordinates (nx, ny) to raw landscape sensor
+             * coordinates. Front cameras mirror horizontally in upright portrait space
+             * (ux = 1 - nx, uy = ny) before applying inverse sensor rotation.
+             */
+            fun mapUprightToSensorX(nx: Float, ny: Float, rotationDeg: Int, isFront: Boolean): Float {
+                val ux = if (isFront) 1f - nx else nx
+                return when (rotationDeg) {
+                    90 -> ny
+                    270 -> 1f - ny
+                    180 -> 1f - ux
+                    else -> ux
+                }
+            }
+
+            fun mapUprightToSensorY(nx: Float, ny: Float, rotationDeg: Int, isFront: Boolean): Float {
+                val ux = if (isFront) 1f - nx else nx
+                return when (rotationDeg) {
+                    90 -> 1f - ux
+                    270 -> ux
+                    180 -> 1f - ny
+                    else -> ny
+                }
+            }
         }
     }
 
@@ -1230,12 +1252,8 @@ class Camera2Controller(private val context: Context) {
         val nx = normX.coerceIn(0f, 1f)
         val ny = normY.coerceIn(0f, 1f)
         // Map portrait screen (nx, ny) into landscape sensor activeArray coordinates
-        val (sxNorm, syNorm) = when (sensorOrient) {
-            90 -> if (isFront) Pair(1f - ny, 1f - nx) else Pair(ny, 1f - nx)
-            270 -> if (isFront) Pair(ny, nx) else Pair(1f - ny, nx)
-            180 -> Pair(1f - nx, 1f - ny)
-            else -> Pair(nx, ny)
-        }
+        val sxNorm = AnalysisFrame.mapUprightToSensorX(nx, ny, sensorOrient, isFront)
+        val syNorm = AnalysisFrame.mapUprightToSensorY(nx, ny, sensorOrient, isFront)
 
         val sensorX = (sxNorm.coerceIn(0f, 1f) * activeArray.width()).toInt()
         val sensorY = (syNorm.coerceIn(0f, 1f) * activeArray.height()).toInt()

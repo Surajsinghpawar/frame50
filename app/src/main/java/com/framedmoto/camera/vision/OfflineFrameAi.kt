@@ -15,6 +15,8 @@ import com.google.mlkit.vision.label.ImageLabeler
 import com.google.mlkit.vision.label.ImageLabeling
 import com.google.mlkit.vision.label.defaults.ImageLabelerOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
@@ -97,6 +99,9 @@ object OfflineFrameAi {
         runImageLabeler: Boolean = true,
         isPortraitMode: Boolean = false
     ): ScanResult? = withContext(Dispatchers.Default) {
+        // Fast Y-plane darkness pre-check: skip ML Kit neural inference on pocket/covered frames
+        if (analysis.estimateMeanLuma() < 0.045f) return@withContext null
+
         val input = InputImage.fromByteArray(
             analysis.nv21,
             analysis.width,
@@ -106,10 +111,19 @@ object OfflineFrameAi {
         )
         val uprightW = if (analysis.rotationDeg == 90 || analysis.rotationDeg == 270) analysis.height else analysis.width
         val uprightH = if (analysis.rotationDeg == 90 || analysis.rotationDeg == 270) analysis.width else analysis.height
-        val faces = runCatching { detectFacesFromInput(input, uprightW, uprightH, analysis.isFront) }.getOrDefault(emptyList())
-        val labels = if (runImageLabeler) {
-            runCatching { detectTopLabelsFromInput(input) }.getOrDefault(emptyList())
-        } else emptyList()
+
+        // Run FaceDetector & ImageLabeler concurrently instead of sequentially (~2x lower latency)
+        val (faces, labels) = coroutineScope {
+            val facesDeferred = async {
+                runCatching { detectFacesFromInput(input, uprightW, uprightH, analysis.isFront) }.getOrDefault(emptyList())
+            }
+            val labelsDeferred = if (runImageLabeler) {
+                async<List<Pair<String, Float>>> {
+                    runCatching { detectTopLabelsFromInput(input) }.getOrDefault(emptyList())
+                }
+            } else null
+            facesDeferred.await() to (labelsDeferred?.await() ?: emptyList())
+        }
 
         val smallBmp = analysis.toUprightBitmap(240, 320)
         try {
@@ -143,10 +157,17 @@ object OfflineFrameAi {
         runImageLabeler: Boolean = true,
         isPortraitMode: Boolean = false
     ): ScanResult? = withContext(Dispatchers.Default) {
-        val faces = runCatching { detectFaces(frame) }.getOrDefault(emptyList())
-        val labels = if (runImageLabeler) {
-            runCatching { detectTopLabels(frame) }.getOrDefault(emptyList())
-        } else emptyList()
+        val (faces, labels) = coroutineScope {
+            val facesDeferred = async {
+                runCatching { detectFaces(frame) }.getOrDefault(emptyList())
+            }
+            val labelsDeferred = if (runImageLabeler) {
+                async<List<Pair<String, Float>>> {
+                    runCatching { detectTopLabels(frame) }.getOrDefault(emptyList())
+                }
+            } else null
+            facesDeferred.await() to (labelsDeferred?.await() ?: emptyList())
+        }
         scoreWithSignals(
             frame = frame,
             faces = faces,
@@ -159,6 +180,10 @@ object OfflineFrameAi {
             isPortraitMode = isPortraitMode
         )
     }
+
+    /** Shared singleton face-box lookup for CompositionScanner (avoids creating/closing new clients). */
+    internal suspend fun detectFaceBoxesShared(frame: Bitmap): List<NormalizedBox> =
+        runCatching { detectFaces(frame).map { it.box } }.getOrDefault(emptyList())
 
     private fun scoreWithSignals(
         frame: Bitmap,
@@ -190,9 +215,10 @@ object OfflineFrameAi {
         val focusY = primaryFace?.eyeCenterY ?: focusMetrics.peakY
 
         // Identify crisp human-friendly subject label from ML Kit neural model when confident
-        val topLabel = labels.firstOrNull { (txt, conf) ->
+        val topLabelEntry = labels.firstOrNull { (txt, conf) ->
             conf >= 0.55f && txt.lowercase() !in setOf("event", "room", "interior", "pattern", "space")
-        }?.first
+        }
+        val topLabel = topLabelEntry?.first
         val finalSubject = when {
             primaryFace != null && faces.size >= 2 -> "Group (${faces.size})"
             primaryFace != null -> if (base.subjectLabel.contains("Backlit")) "Backlit Portrait" else "Portrait"
@@ -233,7 +259,7 @@ object OfflineFrameAi {
         val finalTip = readinessResult.tipOverride ?: base.instruction
         val finalConf = when {
             primaryFace != null -> 0.93f
-            topLabel != null -> (labels.first().second).coerceIn(0.65f, 0.95f)
+            topLabelEntry != null -> topLabelEntry.second.coerceIn(0.65f, 0.95f)
             else -> base.confidence
         }
 
@@ -387,7 +413,10 @@ object OfflineFrameAi {
         var clippedHi = 0
         for (i in px.indices) {
             val c = px[i]
-            val l = (0.299f * Color.red(c) + 0.587f * Color.green(c) + 0.114f * Color.blue(c)) / 255f
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            val l = (0.299f * r + 0.587f * g + 0.114f * b) * (1f / 255f)
             luma[i] = l
             sumL += l
             if (l > 0.94f) clippedHi++

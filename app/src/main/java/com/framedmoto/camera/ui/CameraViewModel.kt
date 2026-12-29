@@ -150,6 +150,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var videoTimerJob: Job? = null
     private var autoSuggestTick: Int = 0
     private var lastAiAutoFocusMs: Long = 0L
+    private var lastManualTapMs: Long = 0L
 
     private data class CameraSnapshot(
         val lensKind: LensKind,
@@ -566,9 +567,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             } else null
                         }
                         if (raw != null) {
-                            // Smooth box & focus point transitions (EMA) so brackets glide steadily
-                            val prevBox = s.autoSuggestion?.targetBox
-                            val smoothBox = if (prevBox != null) {
+                            // Snap immediately on large subject jump or source change; EMA glide otherwise
+                            val prevSug = s.autoSuggestion
+                            val bigJump = prevSug != null && (
+                                prevSug.source != raw.source ||
+                                kotlin.math.hypot(
+                                    (raw.targetBox.centerX - prevSug.targetBox.centerX).toDouble(),
+                                    (raw.targetBox.centerY - prevSug.targetBox.centerY).toDouble()
+                                ) > 0.28
+                            )
+                            val smoothBox = if (prevSug != null && !bigJump) {
+                                val prevBox = prevSug.targetBox
                                 val a = 0.45f
                                 NormalizedBox(
                                     prevBox.left + (raw.targetBox.left - prevBox.left) * a,
@@ -577,18 +586,17 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                     prevBox.bottom + (raw.targetBox.bottom - prevBox.bottom) * a
                                 ).clamped()
                             } else raw.targetBox
-                            val prevSug = s.autoSuggestion
-                            val smoothFocusX = if (prevSug != null) {
+                            val smoothFocusX = if (prevSug != null && !bigJump) {
                                 (prevSug.focusX + (raw.focusX - prevSug.focusX) * 0.55f).coerceIn(0.05f, 0.95f)
                             } else raw.focusX
-                            val smoothFocusY = if (prevSug != null) {
+                            val smoothFocusY = if (prevSug != null && !bigJump) {
                                 (prevSug.focusY + (raw.focusY - prevSug.focusY) * 0.55f).coerceIn(0.05f, 0.95f)
                             } else raw.focusY
-                            val keptLabels = if (raw.aiLabels.isNotEmpty()) raw.aiLabels else s.autoSuggestion?.aiLabels.orEmpty()
-                            val keptSubject = if (runLabeler || s.autoSuggestion == null || raw.source == ScanSource.OFFLINE_AI) {
+                            val keptLabels = if (raw.aiLabels.isNotEmpty()) raw.aiLabels else if (!bigJump) prevSug?.aiLabels.orEmpty() else emptyList()
+                            val keptSubject = if (runLabeler || prevSug == null || bigJump || raw.source == ScanSource.OFFLINE_AI) {
                                 raw.subjectLabel
                             } else {
-                                s.autoSuggestion?.subjectLabel ?: raw.subjectLabel
+                                prevSug.subjectLabel
                             }
                             suggestion = raw.copy(
                                 targetBox = smoothBox,
@@ -599,11 +607,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             )
 
                             // Gentle rate-limited Smart Auto-Focus when AI subject is out of focus
+                            // Never steal focus from a recent manual user tap (6s cooldown).
                             val nowMs = System.currentTimeMillis()
                             if (!raw.isSubjectInFocus &&
                                 !s.aeAfLocked &&
                                 s.manualFocusNormalized == null &&
-                                nowMs - lastAiAutoFocusMs >= 3500L
+                                nowMs - lastAiAutoFocusMs >= 3500L &&
+                                nowMs - lastManualTapMs >= 6000L
                             ) {
                                 lastAiAutoFocusMs = nowMs
                                 cameraController.triggerTapToFocus(raw.focusX, raw.focusY)
@@ -787,10 +797,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         if (disableRaw && _state.value.rawEnabled) {
             cameraController.rawEnabled = false
         }
+        autoSuggestTick = 0
         _state.update {
             it.copy(
                 captureMode = mode,
                 rawEnabled = if (disableRaw) false else it.rawEnabled,
+                autoSuggestion = null,
                 videoSpecLabel = cameraController.updateVideoSpecLabel(),
                 supportsHlg10 = cameraController.supportsHlg10,
                 supports60Fps = cameraController.supports60Fps,
@@ -1037,6 +1049,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun triggerTapToFocus(normX: Float, normY: Float) {
+        lastManualTapMs = System.currentTimeMillis()
         cameraController.triggerTapToFocus(normX, normY)
     }
 
@@ -1201,10 +1214,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     private fun lockTrackerOnCurrentFrame(box: NormalizedBox) {
         val tv = textureViewRef?.get() ?: return
-        val snap = tv.getBitmap(192, 256) ?: return
-        tracker.lock(snap, box)
-        snap.recycle()
-        startTrackingLoop()
+        viewModelScope.launch {
+            val yuv = awaitLiveAnalysisFrame(timeoutMs = 150L)
+            if (yuv != null) {
+                withContext(Dispatchers.Default) { tracker.lockFromAnalysis(yuv, box) }
+            } else {
+                val snap = runCatching { tv.getBitmap(192, 256) }.getOrNull() ?: return@launch
+                try {
+                    withContext(Dispatchers.Default) { tracker.lock(snap, box) }
+                } finally {
+                    if (!snap.isRecycled) snap.recycle()
+                }
+            }
+            if (_state.value.scanResult != null && _state.value.screen == AppScreen.CAMERA) {
+                startTrackingLoop()
+            }
+        }
     }
 
     private fun startTrackingLoop() {
@@ -1213,20 +1238,24 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             while (isActive && _state.value.scanResult != null && _state.value.screen == AppScreen.CAMERA) {
                 val tv = textureViewRef?.get()
                 if (tv != null && tv.isAvailable && !_state.value.isCapturing) {
+                    val isLvl = _state.value.isLevel
                     val yuv = awaitLiveAnalysisFrame(timeoutMs = 150L)
-                    val bmp: Bitmap? = if (yuv != null) {
-                        withContext(Dispatchers.Default) { yuv.toUprightBitmap(144, 192) }
+                    val tState = if (yuv != null) {
+                        withContext(Dispatchers.Default) {
+                            tracker.updateFromAnalysis(yuv, isLvl)
+                        }
                     } else {
-                        runCatching { tv.getBitmap(144, 192) }.getOrNull()
+                        val bmp = runCatching { tv.getBitmap(144, 192) }.getOrNull()
+                        if (bmp != null) {
+                            try {
+                                withContext(Dispatchers.Default) { tracker.update(bmp, isLvl) }
+                            } finally {
+                                if (!bmp.isRecycled) bmp.recycle()
+                            }
+                        } else null
                     }
-                    if (bmp != null) {
-                        val tState = withContext(Dispatchers.Default) {
-                            tracker.update(bmp, _state.value.isLevel)
-                        }
-                        bmp.recycle()
-                        if (tState != null) {
-                            _state.update { it.copy(trackingState = tState) }
-                        }
+                    if (tState != null) {
+                        _state.update { it.copy(trackingState = tState) }
                     }
                 }
                 delay(120L)

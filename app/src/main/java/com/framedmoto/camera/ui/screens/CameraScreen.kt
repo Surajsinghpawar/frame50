@@ -91,6 +91,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -865,8 +866,9 @@ private fun ViewfinderOverlayCanvas(
                 drawLine(fc, Offset(fx, fy + ringR - 2f), Offset(fx, fy + ringR + tickLen), fStroke, StrokeCap.Round)
 
                 // Visual directional guidance arrow from viewfinder center -> subject box center
-                val targetCx = (box?.centerX ?: activeScan.focusX) * fullW
-                val targetCy = (box?.centerY ?: activeScan.focusY) * fullH
+                // Clamped cleanly inside the visible aspect crop rect so it stays readable in 1:1 / 4:5
+                val targetCx = ((box?.centerX ?: activeScan.focusX) * fullW).coerceIn(cropL + 16f, cropR - 16f)
+                val targetCy = ((box?.centerY ?: activeScan.focusY) * fullH).coerceIn(cropT + 16f, cropB - 16f)
                 val dx = targetCx - cx
                 val dy = targetCy - cy
                 val dist = kotlin.math.hypot(dx, dy)
@@ -1187,6 +1189,37 @@ private fun BoxScope.QuickEvSliderBar(
     }
 }
 
+private data class LensSwitchHint(
+    val needsSwitch: Boolean,
+    val shortLabel: String,
+    val longLabel: String
+)
+
+private fun resolveLensSwitchHint(
+    scan: ScanResult,
+    effCurLens: LensKind,
+    currentZoomRatio: Float,
+    isPortraitMode: Boolean
+): LensSwitchHint {
+    val isPortraitRear = isPortraitMode && !effCurLens.isFront
+    val needsSwitch = if (isPortraitRear) {
+        abs(currentZoomRatio - scan.recommendedZoomRatio) >= 0.45f
+    } else {
+        effCurLens != scan.recommendedLens
+    }
+    val shortLabel = if (isPortraitRear) {
+        "→ ${Edge50UltraProfile.equivalentFocalMm(scan.recommendedZoomRatio, false)}mm"
+    } else {
+        "→ ${scan.recommendedLens.zoomLabel}"
+    }
+    val longLabel = if (isPortraitRear) {
+        "SWITCH → ${Edge50UltraProfile.equivalentFocalMm(scan.recommendedZoomRatio, false)}mm"
+    } else {
+        "SWITCH → ${scan.recommendedLens.zoomLabel} (${scan.recommendedLens.shortSpec})"
+    }
+    return LensSwitchHint(needsSwitch = needsSwitch, shortLabel = shortLabel, longLabel = longLabel)
+}
+
 @Composable
 private fun BoxScope.ScanCoachOverlay(
     state: CameraUiState,
@@ -1206,17 +1239,12 @@ private fun BoxScope.ScanCoachOverlay(
             .padding(10.dp)
     ) {
         state.scanResult?.let { scan ->
-            val isPortraitRear = state.captureMode == CaptureMode.PORTRAIT && !effCurLens.isFront
-            val needsLensSwitch = if (isPortraitRear) {
-                abs(state.currentZoomRatio - scan.recommendedZoomRatio) >= 0.45f
-            } else {
-                effCurLens != scan.recommendedLens
-            }
-            val switchLabel = if (isPortraitRear) {
-                "SWITCH → ${Edge50UltraProfile.equivalentFocalMm(scan.recommendedZoomRatio, false)}mm"
-            } else {
-                "SWITCH → ${scan.recommendedLens.zoomLabel} (${scan.recommendedLens.shortSpec})"
-            }
+            val lensHint = resolveLensSwitchHint(
+                scan = scan,
+                effCurLens = effCurLens,
+                currentZoomRatio = state.currentZoomRatio,
+                isPortraitMode = state.captureMode == CaptureMode.PORTRAIT
+            )
             val scanColor = if (isAligned) FrameColors.Mint else readinessColorFor(scan.readiness)
             Column(
                 modifier = Modifier
@@ -1238,6 +1266,7 @@ private fun BoxScope.ScanCoachOverlay(
                         fontFamily = FontFamily.Monospace,
                         letterSpacing = 0.5.sp,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(end = 6.dp)
                     )
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1283,9 +1312,9 @@ private fun BoxScope.ScanCoachOverlay(
                             .clickable(onClick = onFocusAiSubject)
                             .padding(horizontal = 9.dp, vertical = 4.dp)
                     )
-                    if (needsLensSwitch) {
+                    if (lensHint.needsSwitch) {
                         Text(
-                            switchLabel,
+                            lensHint.longLabel,
                             color = FrameColors.Bg,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -1323,17 +1352,12 @@ private fun BoxScope.AutoSuggestOverlay(
             .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         suggestion?.let { sug ->
-            val isPortraitRear = isPortraitMode && !effCurLens.isFront
-            val needsLensSwitch = if (isPortraitRear) {
-                abs(currentZoomRatio - sug.recommendedZoomRatio) >= 0.45f
-            } else {
-                effCurLens != sug.recommendedLens
-            }
-            val switchLabel = if (isPortraitRear) {
-                "→ ${Edge50UltraProfile.equivalentFocalMm(sug.recommendedZoomRatio, false)}mm"
-            } else {
-                "→ ${sug.recommendedLens.zoomLabel}"
-            }
+            val lensHint = resolveLensSwitchHint(
+                scan = sug,
+                effCurLens = effCurLens,
+                currentZoomRatio = currentZoomRatio,
+                isPortraitMode = isPortraitMode
+            )
             val sugColor = readinessColorFor(sug.readiness)
             Row(
                 modifier = Modifier
@@ -1368,11 +1392,12 @@ private fun BoxScope.AutoSuggestOverlay(
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
                             fontFamily = FontFamily.Monospace,
-                            maxLines = 1
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
                     Spacer(Modifier.height(2.dp))
-                    Text(sug.instruction, color = FrameColors.Cream, fontSize = 11.sp, maxLines = 1)
+                    Text(sug.instruction, color = FrameColors.Cream, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1391,9 +1416,9 @@ private fun BoxScope.AutoSuggestOverlay(
                             .clickable(onClick = onFocusAiSubject)
                             .padding(horizontal = 8.dp, vertical = 5.dp)
                     )
-                    if (needsLensSwitch) {
+                    if (lensHint.needsSwitch) {
                         Text(
-                            switchLabel,
+                            lensHint.shortLabel,
                             color = FrameColors.Bg,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,

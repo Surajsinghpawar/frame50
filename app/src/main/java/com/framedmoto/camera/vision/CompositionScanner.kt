@@ -1,25 +1,19 @@
 package com.framedmoto.camera.vision
 
 import android.graphics.Bitmap
-import android.graphics.Color
 import android.util.Base64
 import com.framedmoto.camera.data.AspectRatioMode
 import com.framedmoto.camera.data.LensKind
 import com.framedmoto.camera.data.NormalizedBox
 import com.framedmoto.camera.data.ScanResult
 import com.framedmoto.camera.data.ScanSource
-import com.google.mlkit.vision.common.InputImage
-import com.google.mlkit.vision.face.FaceDetection
-import com.google.mlkit.vision.face.FaceDetectorOptions
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
-import kotlin.coroutines.resume
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -69,7 +63,7 @@ object CompositionScanner {
         currentLens: LensKind,
         currentZoomRatio: Float = 1.0f
     ): ScanResult? = withContext(Dispatchers.Default) {
-        val faceBoxes = runCatching { detectFaceBoxes(frame) }.getOrDefault(emptyList())
+        val faceBoxes = OfflineFrameAi.detectFaceBoxesShared(frame)
         scanOnDeviceInternal(
             frame = frame,
             currentLens = currentLens,
@@ -132,7 +126,6 @@ object CompositionScanner {
 
         val luma = FloatArray(gw * gh)
         val sat = FloatArray(gw * gh)
-        val hsv = FloatArray(3)
         var totalLuma = 0f
         var totalSat = 0f
         var topThirdLuma = 0f
@@ -144,36 +137,49 @@ object CompositionScanner {
         var centerCount = 0
         var topCount = 0
         var botCount = 0
+        val inv255 = 1f / 255f
+        val topLim = gh / 3
+        val botLim = (gh * 2) / 3
+        val cxMin = gw / 4
+        val cxMax = (gw * 3) / 4
+        val cyMin = gh / 4
+        val cyMax = (gh * 3) / 4
 
         for (y in 0 until gh) {
+            val rowOff = y * gw
+            val inTop = y < topLim
+            val inBot = y >= botLim
+            val inCenterY = y in cyMin..cyMax
             for (x in 0 until gw) {
-                val p = pixels[y * gw + x]
-                val r = Color.red(p) / 255f
-                val g = Color.green(p) / 255f
-                val b = Color.blue(p) / 255f
+                val idx = rowOff + x
+                val p = pixels[idx]
+                val r = ((p ushr 16) and 0xFF) * inv255
+                val g = ((p ushr 8) and 0xFF) * inv255
+                val b = (p and 0xFF) * inv255
                 val l = 0.299f * r + 0.587f * g + 0.114f * b
-                val idx = y * gw + x
                 luma[idx] = l
                 totalLuma += l
                 if (l > 0.78f) brightPixels++
-                if (y < gh / 3) {
+                if (inTop) {
                     topThirdLuma += l
                     topWarmth += (r - b)
                     topCount++
                 }
-                if (y >= (gh * 2) / 3) {
+                if (inBot) {
                     bottomThirdLuma += l
                     botCount++
                 }
-                if (x in gw / 4..(gw * 3) / 4 && y in gh / 4..(gh * 3) / 4) {
+                if (inCenterY && x in cxMin..cxMax) {
                     centerLuma += l
                     centerWarmth += (r - b)
                     centerCount++
                 }
 
-                Color.colorToHSV(p, hsv)
-                totalSat += hsv[1]
-                sat[idx] = hsv[1] * (0.35f + 0.65f * hsv[2])
+                val maxC = max(r, max(g, b))
+                val minC = min(r, min(g, b))
+                val s = if (maxC > 0f) (maxC - minC) / maxC else 0f
+                totalSat += s
+                sat[idx] = s * (0.35f + 0.65f * maxC)
             }
         }
 
@@ -278,39 +284,42 @@ object CompositionScanner {
                 else -> "Eye-Line Thirds"
             }
         } else {
-            val scales = listOf(0.40f, 0.56f, 0.74f)
-            val aspectRatios = listOf(0.8f, 0.75f)
-            val thirdsX = listOf(0.333f, 0.667f)
-            val thirdsY = listOf(0.333f, 0.667f)
-            val goldX = listOf(0.382f, 0.618f)
-            val goldY = listOf(0.382f, 0.618f)
+            val scales = floatArrayOf(0.40f, 0.56f, 0.74f)
+            val aspectRatios = floatArrayOf(0.8f, 0.75f)
+            val gridAspectFactor = (gw.toFloat() / gh.toFloat()) *
+                (frame.height.toFloat() / frame.width.toFloat().coerceAtLeast(1f))
+            val invGw = 1f / gw
+            val invGh = 1f / gh
+            val invTotalEnergy = if (totalEnergy > 0.001f) 1f / totalEnergy else 0f
 
             for (scale in scales) {
+                val bw = (gw * scale).toInt().coerceIn(14, gw - 4)
+                val halfBw = bw * 0.5f
+                val maxX0 = gw - bw - 2
                 for (ar in aspectRatios) {
-                    val bw = (gw * scale).toInt().coerceIn(14, gw - 4)
-                    val bh = (bw / ar * (gw.toFloat() / gh.toFloat()) * (frame.height.toFloat() / frame.width.toFloat().coerceAtLeast(1f)))
-                        .toInt().coerceIn(16, gh - 4)
+                    val bh = (bw / ar * gridAspectFactor).toInt().coerceIn(16, gh - 4)
                     if (bh >= gh - 2) continue
-                    for (y0 in 2..(gh - bh - 2) step 3) {
-                        for (x0 in 2..(gw - bw - 2) step 3) {
+                    val invArea = 1f / (bw * bh).toFloat()
+                    val halfBh = bh * 0.5f
+                    val maxY0 = gh - bh - 2
+                    for (y0 in 2..maxY0 step 3) {
+                        val cy = (y0 + halfBh) * invGh
+                        val minThirdY = min(abs(cy - 0.333f), abs(cy - 0.667f))
+                        val minGoldY = min(abs(cy - 0.382f), abs(cy - 0.618f))
+                        val absCenterY = abs(cy - 0.5f)
+                        for (x0 in 2..maxX0 step 3) {
                             val energy = boxSum(x0, y0, x0 + bw, y0 + bh)
-                            val density = energy / (bw * bh).toFloat()
-                            val coverage = if (totalEnergy > 0.001f) (energy / totalEnergy) else 0.5f
-                            val cx = (x0 + bw * 0.5f) / gw
-                            val cy = (y0 + bh * 0.5f) / gh
-                            val distThird = min(
-                                min(abs(cx - thirdsX[0]), abs(cx - thirdsX[1])) + abs(cy - thirdsY[0]),
-                                min(abs(cx - thirdsX[0]), abs(cx - thirdsX[1])) + abs(cy - thirdsY[1])
-                            )
-                            val distGold = min(
-                                min(abs(cx - goldX[0]), abs(cx - goldX[1])) + abs(cy - goldY[0]),
-                                min(abs(cx - goldX[0]), abs(cx - goldX[1])) + abs(cy - goldY[1])
-                            )
-                            val distCenter = abs(cx - 0.5f) + abs(cy - 0.5f)
+                            val density = energy * invArea
+                            val coverage = if (invTotalEnergy > 0f) energy * invTotalEnergy else 0.5f
+                            val cx = (x0 + halfBw) * invGw
+                            val distThird = min(abs(cx - 0.333f), abs(cx - 0.667f)) + minThirdY
+                            val distGold = min(abs(cx - 0.382f), abs(cx - 0.618f)) + minGoldY
+                            val absCenterX = abs(cx - 0.5f)
+                            val distCenter = absCenterX + absCenterY
                             val thirdBonus = (1f - distThird * 1.4f).coerceIn(0f, 1f)
                             val goldBonus = (1f - distGold * 1.5f).coerceIn(0f, 1f)
                             val centerBonus = (1f - distCenter * 1.15f).coerceIn(0f, 1f)
-                            val symBonus = if (symScore > 0.72f && abs(cx - 0.5f) < 0.09f) 0.16f else 0f
+                            val symBonus = if (symScore > 0.72f && absCenterX < 0.09f) 0.16f else 0f
 
                             val score = density * 0.46f + coverage * 0.28f +
                                 max(max(thirdBonus, goldBonus), centerBonus * 0.88f) * 0.26f + symBonus
@@ -318,14 +327,14 @@ object CompositionScanner {
                                 bestScore = score
                                 bestScale = scale
                                 bestBox = NormalizedBox(
-                                    left = x0.toFloat() / gw,
-                                    top = y0.toFloat() / gh,
-                                    right = (x0 + bw).toFloat() / gw,
-                                    bottom = (y0 + bh).toFloat() / gh
+                                    left = x0 * invGw,
+                                    top = y0 * invGh,
+                                    right = (x0 + bw) * invGw,
+                                    bottom = (y0 + bh) * invGh
                                 ).clamped()
                                 bestRule = when {
                                     diagFrac > 0.36f -> "Leading Lines"
-                                    symScore > 0.76f && abs(cx - 0.5f) < 0.10f -> "Symmetry"
+                                    symScore > 0.76f && absCenterX < 0.10f -> "Symmetry"
                                     horizFrac > 0.46f -> "Horizon Thirds"
                                     goldBonus > thirdBonus -> "Golden Ratio"
                                     thirdBonus > centerBonus -> "Rule of Thirds"
@@ -475,31 +484,6 @@ object CompositionScanner {
         )
     }
 
-    private suspend fun detectFaceBoxes(frame: Bitmap): List<NormalizedBox> =
-        suspendCancellableCoroutine { cont ->
-            val opts = FaceDetectorOptions.Builder()
-                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_FAST)
-                .setMinFaceSize(0.08f)
-                .build()
-            val detector = FaceDetection.getClient(opts)
-            val input = InputImage.fromBitmap(frame, 0)
-            val fw = frame.width.coerceAtLeast(1).toFloat()
-            val fh = frame.height.coerceAtLeast(1).toFloat()
-            detector.process(input)
-                .addOnSuccessListener { faces ->
-                    runCatching { detector.close() }
-                    val boxes = faces.map { f ->
-                        val r = f.boundingBox
-                        NormalizedBox(r.left / fw, r.top / fh, r.right / fw, r.bottom / fh).clamped()
-                    }
-                    if (cont.isActive) cont.resume(boxes)
-                }
-                .addOnFailureListener {
-                    runCatching { detector.close() }
-                    if (cont.isActive) cont.resume(emptyList())
-                }
-        }
-
     private fun buildTip(box: NormalizedBox, fallback: String): String {
         val dx = box.centerX - 0.5f
         val dy = box.centerY - 0.5f
@@ -522,8 +506,11 @@ object CompositionScanner {
             true
         )
         val baos = ByteArrayOutputStream()
-        scaled.compress(Bitmap.CompressFormat.JPEG, 76, baos)
-        if (scaled != frame) scaled.recycle()
+        try {
+            scaled.compress(Bitmap.CompressFormat.JPEG, 76, baos)
+        } finally {
+            if (scaled !== frame && !scaled.isRecycled) scaled.recycle()
+        }
         val b64 = Base64.encodeToString(baos.toByteArray(), Base64.NO_WRAP)
 
         val prompt = """
@@ -570,10 +557,13 @@ object CompositionScanner {
             doOutput = true
             setRequestProperty("Content-Type", "application/json")
         }
-        conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
-
-        if (conn.responseCode !in 200..299) return null
-        val respText = conn.inputStream.bufferedReader().use { it.readText() }
+        val respText = try {
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            if (conn.responseCode !in 200..299) return null
+            conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
         val root = JSONObject(respText)
         val text = root.getJSONArray("candidates")
             .getJSONObject(0)
