@@ -95,6 +95,9 @@ data class CameraUiState(
     val rollDeg: Float = 0f,
     val isLevel: Boolean = true,
     val isCapturing: Boolean = false,
+    val isRecordingVideo: Boolean = false,
+    val videoElapsedSec: Int = 0,
+    val videoSpecLabel: String = "4K30 HLG10",
     val burstProgress: com.framedmoto.camera.data.BurstProgress? = null,
     val backgroundSaveCount: Int = 0,
     val recentBurstRecord: CapturedPhotoRecord? = null,
@@ -138,6 +141,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var proTelemetryJob: Job? = null
     private var autoSuggestJob: Job? = null
     private var recentBurstPillJob: Job? = null
+    private var videoTimerJob: Job? = null
     private var autoSuggestTick: Int = 0
     private var lastAiAutoFocusMs: Long = 0L
 
@@ -215,8 +219,18 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         stopAutoSuggestLoop()
         timerJob?.cancel()
         timerJob = null
+        videoTimerJob?.cancel()
+        videoTimerJob = null
         cameraController.closeCamera()
-        _state.update { it.copy(isCapturing = false, burstProgress = null, timerCountdownSec = 0) }
+        _state.update {
+            it.copy(
+                isCapturing = false,
+                isRecordingVideo = false,
+                videoElapsedSec = 0,
+                burstProgress = null,
+                timerCountdownSec = 0
+            )
+        }
     }
 
     fun attachTextureView(tv: TextureView) {
@@ -746,6 +760,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun selectCaptureMode(mode: com.framedmoto.camera.data.CaptureMode, recordHistory: Boolean = true) {
+        if (_state.value.isRecordingVideo) {
+            stopVideoRecordingNow()
+        }
         val previous = _state.value.captureMode
         if (mode == previous) return
         if (recordHistory) pushCameraSnapshot()
@@ -758,6 +775,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 captureMode = mode,
                 rawEnabled = if (disableRaw) false else it.rawEnabled,
+                videoSpecLabel = cameraController.currentVideoSpecLabel,
                 cameraError = null
             )
         }
@@ -765,7 +783,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             setZoomRatio(_state.value.portraitFocalLength.zoomRatio)
         }
         val needSessionReopen = previous == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR ||
-            mode == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR
+            mode == com.framedmoto.camera.data.CaptureMode.ULTRA_HDR ||
+            previous == com.framedmoto.camera.data.CaptureMode.VIDEO
         if (needSessionReopen) {
             val tv = textureViewRef?.get()
             val st = tv?.surfaceTexture
@@ -781,8 +800,57 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 com.framedmoto.camera.data.CaptureMode.PORTRAIT -> "Portrait mode · ${_state.value.portraitFocalLength.label} · f/${String.format(java.util.Locale.US, "%.1f", _state.value.portraitFStop)}"
                 com.framedmoto.camera.data.CaptureMode.ULTRA_HDR -> "Ultra HDR 10-bit (JPEG_R)"
                 com.framedmoto.camera.data.CaptureMode.NIGHT -> "Night Vision Stack (6× long exposure)"
+                com.framedmoto.camera.data.CaptureMode.VIDEO -> "Video · ${cameraController.currentVideoSpecLabel}"
             }
         )
+    }
+
+    private fun toggleVideoRecordingNow() {
+        if (_state.value.isRecordingVideo) {
+            stopVideoRecordingNow()
+            return
+        }
+        val hasAudio = androidx.core.content.ContextCompat.checkSelfPermission(
+            getApplication(),
+            android.Manifest.permission.RECORD_AUDIO
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        _state.update { it.copy(isRecordingVideo = true, videoElapsedSec = 0) }
+        cameraController.startVideoRecording(
+            deviceRotationDeg = levelSensor.deviceRotationDeg,
+            withAudio = hasAudio,
+            onStarted = { label ->
+                _state.update { it.copy(isRecordingVideo = true, videoElapsedSec = 0, videoSpecLabel = label) }
+                videoTimerJob?.cancel()
+                videoTimerJob = viewModelScope.launch {
+                    var secs = 0
+                    while (isActive && _state.value.isRecordingVideo) {
+                        delay(1000L)
+                        secs++
+                        _state.update { it.copy(videoElapsedSec = secs) }
+                    }
+                }
+            },
+            onError = { msg ->
+                videoTimerJob?.cancel()
+                videoTimerJob = null
+                _state.update { it.copy(isRecordingVideo = false, videoElapsedSec = 0) }
+                showBanner(msg)
+            }
+        )
+    }
+
+    private fun stopVideoRecordingNow() {
+        videoTimerJob?.cancel()
+        videoTimerJob = null
+        cameraController.stopVideoRecording { uri, elapsedMs, specLabel ->
+            _state.update { it.copy(isRecordingVideo = false, videoElapsedSec = 0, videoSpecLabel = specLabel) }
+            if (uri != null) {
+                val secs = (elapsedMs / 1000L).coerceAtLeast(1L)
+                showBanner("Saved $specLabel (${secs}s) → Movies/Frame50")
+            } else {
+                showBanner("Recording discarded (too short)")
+            }
+        }
     }
 
     fun setWhiteBalance(wb: WhiteBalancePreset) {
@@ -1038,6 +1106,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun capturePhoto() {
+        if (_state.value.captureMode == com.framedmoto.camera.data.CaptureMode.VIDEO) {
+            toggleVideoRecordingNow()
+            return
+        }
         if (_state.value.isCapturing) return
         // Tapping shutter while timer is running cancels countdown
         if (timerJob?.isActive == true) {
@@ -1450,42 +1522,58 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     burstProgress = null
                 )
             }
+            val captureAspect = _state.value.aspectRatio
+            val captureStamp = _state.value.settings.defaultDateStamp
+            val autoOpen = _state.value.settings.autoOpenDevelop
             cameraController.capturePhoto(deviceRotationDeg = levelSensor.deviceRotationDeg) { result ->
-                viewModelScope.launch {
-                    result.onSuccess { frame ->
-                        val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
-                            aspectCrop = _state.value.aspectRatio,
-                            showDateStamp = _state.value.settings.defaultDateStamp,
-                            seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                result.onSuccess { frame ->
+                    // Unlock shutter IMMEDIATELY so user can shoot multiple 1× photos nonstop!
+                    _state.update {
+                        it.copy(
+                            isCapturing = false,
+                            burstProgress = null,
+                            backgroundSaveCount = it.backgroundSaveCount + 1
                         )
-                        val record = photoRepository.saveCapture(
-                            jpegBytes = frame.jpegBytes,
-                            specs = frame.specs,
-                            initialRecipe = defaultRecipe,
-                            rawDngBytes = frame.rawDngBytes,
-                            rotationCorrectionDeg = frame.orientationDeg
-                        )
-                        _state.update {
-                            it.copy(
-                                isCapturing = false,
-                                burstProgress = null,
-                                activeRecord = record,
-                                screen = if (it.settings.autoOpenDevelop) AppScreen.DEVELOP else AppScreen.CAMERA
-                            )
-                        }
-                        refreshLibrary()
-                        if (!_state.value.settings.autoOpenDevelop) {
-                            val modeTag = when {
-                                frame.specs.isUltraHdr -> "Ultra HDR 10-bit"
-                                wantRawCapture -> "DNG+JPEG"
-                                else -> "Shot"
-                            }
-                            showBanner("Saved $modeTag · ${frame.specs.lensName} ${frame.specs.focalEqMm}mm")
-                        }
-                    }.onFailure { err ->
-                        _state.update { it.copy(isCapturing = false, burstProgress = null) }
-                        showBanner("Capture failed: ${err.message}")
                     }
+                    viewModelScope.launch {
+                        try {
+                            val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                                aspectCrop = captureAspect,
+                                showDateStamp = captureStamp,
+                                seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                            )
+                            val record = photoRepository.saveCapture(
+                                jpegBytes = frame.jpegBytes,
+                                specs = frame.specs,
+                                initialRecipe = defaultRecipe,
+                                rawDngBytes = frame.rawDngBytes,
+                                rotationCorrectionDeg = frame.orientationDeg
+                            )
+                            _state.update { cur ->
+                                val shouldOpen = autoOpen && cur.screen == AppScreen.CAMERA && !cur.isCapturing
+                                cur.copy(
+                                    backgroundSaveCount = (cur.backgroundSaveCount - 1).coerceAtLeast(0),
+                                    activeRecord = record,
+                                    screen = if (shouldOpen) AppScreen.DEVELOP else cur.screen
+                                )
+                            }
+                            refreshLibrary()
+                            if (!autoOpen) {
+                                val modeTag = when {
+                                    frame.specs.isUltraHdr -> "Ultra HDR 10-bit"
+                                    wantRawCapture -> "DNG+JPEG"
+                                    else -> "Shot"
+                                }
+                                showBanner("Saved $modeTag · ${frame.specs.lensName} ${frame.specs.focalEqMm}mm")
+                            }
+                        } catch (t: Throwable) {
+                            _state.update { it.copy(backgroundSaveCount = (it.backgroundSaveCount - 1).coerceAtLeast(0)) }
+                            showBanner("Save failed: ${t.message}")
+                        }
+                    }
+                }.onFailure { err ->
+                    _state.update { it.copy(isCapturing = false, burstProgress = null) }
+                    showBanner("Capture failed: ${err.message}")
                 }
             }
             return
@@ -1876,6 +1964,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         textureViewRef?.clear()
         textureViewRef = null
         com.framedmoto.camera.vision.OfflineFrameAi.releaseClients()
+        com.framedmoto.camera.editor.PortraitBlurEngine.releaseClient()
         cameraController.release()
     }
 }

@@ -114,7 +114,8 @@ enum class CaptureMode(val label: String) {
     PHOTO("PHOTO"),
     PORTRAIT("PORTRAIT"),
     ULTRA_HDR("UHDR"),
-    NIGHT("NIGHT")
+    NIGHT("NIGHT"),
+    VIDEO("VIDEO")
 }
 
 enum class PortraitFocalLength(val label: String, val mm: Int, val zoomRatio: Float) {
@@ -393,7 +394,7 @@ data class AppSettings(
     val defaultAspect: AspectRatioMode = AspectRatioMode.R4_5,
     val captureRawWhenSupported: Boolean = false,
     val defaultDateStamp: Boolean = false,
-    val autoOpenDevelop: Boolean = true,
+    val autoOpenDevelop: Boolean = false,
     val hapticsEnabled: Boolean = true,
     val burstFrameCount: Int = 15,
     val cloudAiEditEnabled: Boolean = false,

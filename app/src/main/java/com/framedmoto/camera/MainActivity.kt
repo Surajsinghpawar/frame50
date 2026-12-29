@@ -109,6 +109,10 @@ private fun Frame50App(viewModel: CameraViewModel) {
         if (granted) viewModel.refreshCapabilities()
     }
 
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
+
     val galleryPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.PickVisualMedia()
     ) { uri ->
@@ -153,7 +157,14 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     onToggleAeAfLock = viewModel::toggleAeAfLock,
                     onToggleHistogram = viewModel::toggleHistogram,
                     onToggleFocusPeaking = viewModel::toggleFocusPeaking,
-                    onSelectCaptureMode = viewModel::selectCaptureMode,
+                    onSelectCaptureMode = { mode ->
+                        if (mode == com.framedmoto.camera.data.CaptureMode.VIDEO) {
+                            val hasAudio = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                                PackageManager.PERMISSION_GRANTED
+                            if (!hasAudio) audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        }
+                        viewModel.selectCaptureMode(mode)
+                    },
                     onTapFocus = viewModel::triggerTapToFocus,
                     onPinchZoom = viewModel::onPinchZoom,
                     onScanClick = viewModel::triggerAiScan,

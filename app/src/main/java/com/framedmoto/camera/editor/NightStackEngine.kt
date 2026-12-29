@@ -6,6 +6,9 @@ import android.graphics.Matrix
 import android.util.Log
 import androidx.exifinterface.media.ExifInterface
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import org.opencv.android.Utils
 import org.opencv.calib3d.Calib3d
@@ -40,6 +43,7 @@ import kotlin.math.pow
 object NightStackEngine {
 
     private const val TAG = "Frame50Night"
+    private const val TIMING_TAG = "Frame50Cam2"
 
     suspend fun stackAndDevelop(
         framePaths: List<String>,
@@ -51,15 +55,20 @@ object NightStackEngine {
         }
         if (framePaths.isEmpty()) return@withContext null
 
+        val tStart = System.nanoTime()
         val usablePaths = framePaths.take(8)
         report("Loading ${usablePaths.size} night frames…", 0.08f)
 
-        val bitmaps = usablePaths.mapNotNull { loadScaled(it, maxEdge) }
+        val tLoad = System.nanoTime()
+        val bitmaps = coroutineScope {
+            usablePaths.map { path -> async(Dispatchers.IO) { loadScaled(path, maxEdge) } }.awaitAll()
+        }.filterNotNull()
+        val loadMs = (System.nanoTime() - tLoad) / 1_000_000L
         if (bitmaps.isEmpty()) return@withContext null
 
         if (OpenCvMergeEngine.ensureInitialized()) {
             val cvOut = runCatching {
-                stackWithOpenCv(bitmaps, ::report)
+                stackWithOpenCv(bitmaps, loadMs, tStart, ::report)
             }.onFailure {
                 Log.e(TAG, "OpenCV night stack failed, using Kotlin fallback", it)
             }.getOrNull()
@@ -70,12 +79,15 @@ object NightStackEngine {
         }
 
         val ktOut = stackKotlinFallback(bitmaps, ::report)
+        Log.i(TIMING_TAG, "NIGHT timing (kotlin): frames=${bitmaps.size} load=${loadMs}ms total=${(System.nanoTime() - tStart) / 1_000_000L}ms")
         bitmaps.forEach { if (!it.isRecycled) it.recycle() }
         ktOut
     }
 
     private suspend fun stackWithOpenCv(
         bitmaps: List<Bitmap>,
+        loadMs: Long,
+        tStart: Long,
         report: suspend (String, Float) -> Unit
     ): Bitmap {
         val mats = mutableListOf<Mat>()
@@ -83,6 +95,9 @@ object NightStackEngine {
         val refGray = Mat()
         var accSum: Mat? = null
         var accWeight: Mat? = null
+        val tAlign = System.nanoTime()
+        var alignMs = 0L
+        var mergeMs = 0L
 
         try {
             for (b in bitmaps) {
@@ -101,35 +116,52 @@ object NightStackEngine {
 
             if (mats.size >= 2) {
                 Imgproc.cvtColor(ref, refGray, Imgproc.COLOR_BGR2GRAY)
-                val orb = ORB.create(750)
+                val alignScale = min(1.0, 900.0 / max(ref.cols(), ref.rows()).coerceAtLeast(1))
+                val refSmall = Mat()
+                if (alignScale < 0.99) {
+                    Imgproc.resize(refGray, refSmall, Size(), alignScale, alignScale, Imgproc.INTER_AREA)
+                } else {
+                    refGray.copyTo(refSmall)
+                }
+                val orb = ORB.create(700)
                 val refKp = MatOfKeyPoint()
                 val refDesc = Mat()
-                orb.detectAndCompute(refGray, Mat(), refKp, refDesc)
+                orb.detectAndCompute(refSmall, Mat(), refKp, refDesc)
                 val matcher = BFMatcher.create(Core.NORM_HAMMING, true)
 
                 for (i in 1 until mats.size) {
                     report("Aligning night frame ${i + 1}/${mats.size}…", 0.14f + 0.38f * (i.toFloat() / mats.size))
                     val cur = mats[i]
                     val curGray = Mat()
+                    val curSmall = Mat()
                     val curKp = MatOfKeyPoint()
                     val curDesc = Mat()
                     try {
                         Imgproc.cvtColor(cur, curGray, Imgproc.COLOR_BGR2GRAY)
-                        orb.detectAndCompute(curGray, Mat(), curKp, curDesc)
-                        val warped = warpToRef(cur, curKp, curDesc, refKp, refDesc, ref.size(), matcher)
+                        if (alignScale < 0.99) {
+                            Imgproc.resize(curGray, curSmall, refSmall.size(), 0.0, 0.0, Imgproc.INTER_AREA)
+                        } else {
+                            curGray.copyTo(curSmall)
+                        }
+                        orb.detectAndCompute(curSmall, Mat(), curKp, curDesc)
+                        val warped = warpToRef(cur, curKp, curDesc, refKp, refDesc, ref.size(), matcher, alignScale)
                         val wf = Mat()
                         (warped ?: cur).convertTo(wf, CvType.CV_32FC3, 1.0 / 255.0)
                         warped?.release()
                         alignedFloat.add(wf)
                     } finally {
                         curGray.release()
+                        curSmall.release()
                         curKp.release()
                         curDesc.release()
                     }
                 }
+                refSmall.release()
                 refKp.release()
                 refDesc.release()
             }
+            alignMs = (System.nanoTime() - tAlign) / 1_000_000L
+            val tMerge = System.nanoTime()
 
             report("Denoising ${alignedFloat.size} frames in 32-bit float…", 0.62f)
             val h = ref.rows()
@@ -164,6 +196,8 @@ object NightStackEngine {
 
             val stackedFloat = Mat()
             Core.divide(accSum, accWeight, stackedFloat)
+            mergeMs = (System.nanoTime() - tMerge) / 1_000_000L
+            val tTone = System.nanoTime()
 
             report("Lifting shadows & removing night color noise…", 0.80f)
             val developed = Mat()
@@ -229,6 +263,9 @@ object NightStackEngine {
             val outBmp = Bitmap.createBitmap(outRgba.cols(), outRgba.rows(), Bitmap.Config.ARGB_8888)
             Utils.matToBitmap(outRgba, outBmp)
             outRgba.release()
+            val toneMs = (System.nanoTime() - tTone) / 1_000_000L
+            val totalMs = (System.nanoTime() - tStart) / 1_000_000L
+            Log.i(TIMING_TAG, "NIGHT timing (cv): frames=${bitmaps.size} ${outBmp.width}x${outBmp.height} load=${loadMs}ms align=${alignMs}ms merge=${mergeMs}ms tone=${toneMs}ms total=${totalMs}ms")
             return outBmp
         } finally {
             refGray.release()
@@ -364,7 +401,8 @@ object NightStackEngine {
         refKp: MatOfKeyPoint,
         refDesc: Mat,
         refSize: Size,
-        matcher: BFMatcher
+        matcher: BFMatcher,
+        detectScale: Double = 1.0
     ): Mat? {
         if (srcDesc.empty() || refDesc.empty() || srcKp.rows() < 10 || refKp.rows() < 10) return null
         val matchesMat = MatOfDMatch()
@@ -372,10 +410,11 @@ object NightStackEngine {
             matcher.match(srcDesc, refDesc, matchesMat)
             val good = matchesMat.toList().sortedBy { it.distance }.take(70).filter { it.distance < 72f }
             if (good.size < 8) return null
+            val inv = if (detectScale > 0.01 && detectScale < 0.99) 1.0 / detectScale else 1.0
             val srcArr = srcKp.toArray()
             val refArr = refKp.toArray()
-            val srcPts = MatOfPoint2f(*good.map { Point(srcArr[it.queryIdx].pt.x, srcArr[it.queryIdx].pt.y) }.toTypedArray())
-            val refPts = MatOfPoint2f(*good.map { Point(refArr[it.trainIdx].pt.x, refArr[it.trainIdx].pt.y) }.toTypedArray())
+            val srcPts = MatOfPoint2f(*good.map { Point(srcArr[it.queryIdx].pt.x * inv, srcArr[it.queryIdx].pt.y * inv) }.toTypedArray())
+            val refPts = MatOfPoint2f(*good.map { Point(refArr[it.trainIdx].pt.x * inv, refArr[it.trainIdx].pt.y * inv) }.toTypedArray())
             val h = Calib3d.findHomography(srcPts, refPts, Calib3d.RANSAC, 4.5)
             srcPts.release()
             refPts.release()

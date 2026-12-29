@@ -227,7 +227,7 @@ fun SettingsScreen(
                 )
                 ToggleRow(
                     title = "Auto-open Film Lab after shutter",
-                    subtitle = "Shoot clean, pick look & frame after the shot",
+                    subtitle = "Off = stay in camera to shoot multiple photos rapidly",
                     checked = autoDevelop,
                     onCheckedChange = { autoDevelop = it }
                 )

@@ -24,6 +24,28 @@ import kotlin.math.sqrt
 object PortraitBlurEngine {
 
     private const val TAG = "Frame50Portrait"
+    private const val TIMING_TAG = "Frame50Cam2"
+
+    private val clientLock = Any()
+    @Volatile private var cachedSegmenter: com.google.mlkit.vision.segmentation.Segmenter? = null
+
+    private fun segmenter(): com.google.mlkit.vision.segmentation.Segmenter {
+        cachedSegmenter?.let { return it }
+        synchronized(clientLock) {
+            cachedSegmenter?.let { return it }
+            val options = SelfieSegmenterOptions.Builder()
+                .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
+                .build()
+            return Segmentation.getClient(options).also { cachedSegmenter = it }
+        }
+    }
+
+    fun releaseClient() {
+        synchronized(clientLock) {
+            cachedSegmenter?.let { runCatching { it.close() } }
+            cachedSegmenter = null
+        }
+    }
 
     val F_STOPS = listOf(1.4f, 1.8f, 2.0f, 2.8f, 4.0f, 5.6f, 8.0f, 11f, 16f)
 
@@ -39,14 +61,14 @@ object PortraitBlurEngine {
         blurStrength: Float = 0.65f,
         lighting: PortraitLighting = PortraitLighting.NATURAL
     ): Result<Bitmap> = withContext(Dispatchers.Default) {
-        val options = SelfieSegmenterOptions.Builder()
-            .setDetectorMode(SelfieSegmenterOptions.SINGLE_IMAGE_MODE)
-            .build()
-        val segmenter = Segmentation.getClient(options)
+        val tStart = System.nanoTime()
+        val seg = segmenter()
 
         try {
-            val mask = runSegmentation(segmenter, source)
+            val tSeg = System.nanoTime()
+            val mask = runSegmentation(seg, source)
                 ?: return@withContext Result.failure(IllegalStateException("Could not segment subject"))
+            val segMs = (System.nanoTime() - tSeg) / 1_000_000L
 
             val w = source.width
             val h = source.height
@@ -67,15 +89,17 @@ object PortraitBlurEngine {
                 return@withContext Result.failure(IllegalStateException("No portrait subject detected"))
             }
 
+            val needBgBlur = lighting != PortraitLighting.STAGE && lighting != PortraitLighting.STAGE_MONO
+            val tBlur = System.nanoTime()
             val radius = (blurStrength.coerceIn(0.08f, 1f) * (max(w, h) * 0.030f)).toInt().coerceIn(5, 52)
-            val blurredBg = if (lighting == PortraitLighting.STAGE || lighting == PortraitLighting.STAGE_MONO) {
-                null
-            } else {
+            val blurredBg = if (needBgBlur) {
                 OpenCvMergeEngine.blurBitmap(source, radius)
-            }
+            } else null
+            val blurMs = (System.nanoTime() - tBlur) / 1_000_000L
 
+            val tBlend = System.nanoTime()
             val srcPx = IntArray(w * h)
-            val bgPx = IntArray(w * h)
+            val bgPx = if (blurredBg != null) IntArray(w * h) else IntArray(0)
             val outPx = IntArray(w * h)
             source.getPixels(srcPx, 0, w, 0, 0, w, h)
             if (blurredBg != null) {
@@ -177,11 +201,12 @@ object PortraitBlurEngine {
 
             val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
             out.setPixels(outPx, 0, w, 0, 0, w, h)
+            val blendMs = (System.nanoTime() - tBlend) / 1_000_000L
+            val totalMs = (System.nanoTime() - tStart) / 1_000_000L
+            Log.i(TIMING_TAG, "PORTRAIT timing: ${w}x${h} seg=${segMs}ms blur=${blurMs}ms blend=${blendMs}ms total=${totalMs}ms")
             Result.success(out)
         } catch (t: Throwable) {
             Result.failure(t)
-        } finally {
-            runCatching { segmenter.close() }
         }
     }
 

@@ -1250,6 +1250,24 @@ private fun BoxScope.BurstOverlayPills(
     onOpenRecentBurst: () -> Unit,
     onDismissRecentBurst: () -> Unit
 ) {
+    if (state.isRecordingVideo) {
+        val mins = state.videoElapsedSec / 60
+        val secs = state.videoElapsedSec % 60
+        val timeText = String.format(Locale.US, "● REC %02d:%02d", mins, secs)
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 48.dp)
+                .background(FrameColors.Danger.copy(alpha = 0.92f), RoundedCornerShape(16.dp))
+                .padding(horizontal = 14.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(timeText, color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+            Text(state.videoSpecLabel, color = Color.White.copy(alpha = 0.85f), fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+        }
+    }
+
     state.burstProgress?.let { bp ->
         Column(
             modifier = Modifier
@@ -1628,20 +1646,21 @@ private fun CaptureModeBar(
                     CaptureMode.NIGHT -> FrameColors.Mint
                     CaptureMode.PORTRAIT -> FrameColors.Amber
                     CaptureMode.ULTRA_HDR -> FrameColors.Amber
+                    CaptureMode.VIDEO -> FrameColors.Danger
                     CaptureMode.PHOTO -> FrameColors.Cream
                 }
                 Text(
                     mode.label,
                     color = if (selected) FrameColors.Bg else FrameColors.Muted,
-                    fontSize = 9.5.sp,
+                    fontSize = 9.sp,
                     fontWeight = FontWeight.Bold,
                     fontFamily = FontFamily.Monospace,
-                    letterSpacing = 0.6.sp,
+                    letterSpacing = 0.4.sp,
                     modifier = Modifier
                         .clip(RoundedCornerShape(13.dp))
                         .background(if (selected) activeColor else Color.Transparent)
                         .clickable(enabled = !isCapturing) { onSelectCaptureMode(mode) }
-                        .padding(horizontal = 12.dp, vertical = 5.dp)
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
                 )
             }
         }
@@ -1709,19 +1728,28 @@ private fun ShutterDeck(
             )
         }
 
+        val isVideoMode = state.captureMode == CaptureMode.VIDEO
+        val ringColor = if (isVideoMode) FrameColors.Danger else shutterGlowColor
         Box(
             modifier = Modifier
                 .size(72.dp)
                 .clip(CircleShape)
-                .border(3.5.dp, shutterGlowColor, CircleShape)
-                .clickable(enabled = !state.isCapturing, onClick = onCapture)
-                .padding(6.dp),
+                .border(3.5.dp, ringColor, CircleShape)
+                .clickable(enabled = !state.isCapturing || state.isRecordingVideo, onClick = onCapture)
+                .padding(if (state.isRecordingVideo) 18.dp else 6.dp),
             contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(if (state.isCapturing) FrameColors.Amber else shutterGlowColor, CircleShape),
+                    .background(
+                        when {
+                            state.isRecordingVideo || isVideoMode -> FrameColors.Danger
+                            state.isCapturing -> FrameColors.Amber
+                            else -> shutterGlowColor
+                        },
+                        if (state.isRecordingVideo) RoundedCornerShape(8.dp) else CircleShape
+                    ),
                 contentAlignment = Alignment.Center
             ) {
                 val bp = state.burstProgress
@@ -1755,6 +1783,10 @@ private fun ShutterDeck(
             !state.settings.exposureBracketHdrEnabled &&
             !(state.settings.multiFrameSuperResZoomEnabled && state.currentZoomRatio >= 2.5f)
         val (badgeTop, badgeBot, badgeColor) = when {
+            state.captureMode == CaptureMode.VIDEO -> {
+                val parts = state.videoSpecLabel.split(" ")
+                Triple(parts.getOrElse(0) { "4K30" }, parts.getOrElse(1) { "SDR" }, FrameColors.Danger)
+            }
             state.captureMode == CaptureMode.NIGHT -> Triple("6×", "NIGHT", FrameColors.Mint)
             state.captureMode == CaptureMode.PORTRAIT -> Triple(String.format(Locale.US, "f/%.1f", state.portraitFStop), state.portraitLighting.shortLabel, FrameColors.Mint)
             state.captureMode == CaptureMode.ULTRA_HDR -> Triple("10b", "UHDR", FrameColors.Amber)
