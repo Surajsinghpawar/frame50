@@ -118,6 +118,25 @@ class Camera2Controller(private val context: Context) {
     @Volatile var lastObservedFocusDist: Float = 0f
         private set
 
+    // Optional Moto / Qualcomm vendor telemetry (resolved strictly from availableCaptureResultKeys)
+    @Volatile var lastLuxIdx: Float? = null
+        private set
+    @Volatile var lastHdrTriggered: Boolean? = null
+        private set
+    @Volatile var lastThermalLevel: Int? = null
+        private set
+    @Volatile var lastMfnrEnabled: Boolean? = null
+        private set
+    @Volatile var lastBlinkDetected: Boolean? = null
+        private set
+
+    private var vendorKeyLuxIdx: CaptureResult.Key<Float>? = null
+    private var vendorKeyHdrTriggered: CaptureResult.Key<Byte>? = null
+    private var vendorKeyThermalLevel: CaptureResult.Key<Byte>? = null
+    private var vendorKeyMfnrEnabled: CaptureResult.Key<Byte>? = null
+    private var vendorKeyBlinkDetected: CaptureResult.Key<Byte>? = null
+    private var vendorSnapshotLoggedForCam: String? = null
+
     // Pending capture callback state (holds raw Image until CaptureResult arrives to prevent race drops)
     private var pendingCaptureCallback: ((Result<CapturedFrame>) -> Unit)? = null
     private var pendingJpegBytes: ByteArray? = null
@@ -513,6 +532,32 @@ class Camera2Controller(private val context: Context) {
             }
 
             // Probe Android Camera2 Extensions (vendor Auto/HDR/Night/Bokeh/Retouch)
+            val vendorHits = mutableListOf<String>()
+            runCatching {
+                val resKeyNames = chars.availableCaptureResultKeys.map { it.name }.toSet()
+                if (resKeyNames.contains("com.lenovo.moto.envinfo.lux_idx")) vendorHits.add("lux")
+                if (resKeyNames.contains("com.lenovo.moto.envinfo.hdr_triggered")) vendorHits.add("hdrFlag")
+                if (resKeyNames.contains("com.lenovo.moto.envinfo.thermal_level")) vendorHits.add("therm")
+                if (resKeyNames.contains("com.lenovo.moto.envinfo.isMfnrEnabled")) vendorHits.add("mfnr")
+                if (resKeyNames.contains("org.codeaurora.qcamera3.stats.blink_detected")) vendorHits.add("blink")
+                val charKeyNames = chars.keys.map { it.name }.toSet()
+                if (charKeyNames.contains("com.lenovo.moto.quadra_cfa.is_qcfa_sensor")) {
+                    val qcfaDimKey = chars.keys.firstOrNull { it.name == "com.lenovo.moto.quadra_cfa.qcfa_dimension" }
+                    @Suppress("UNCHECKED_CAST")
+                    val qcfaDims = qcfaDimKey?.let { chars.get(it as CameraCharacteristics.Key<IntArray>) }
+                    if (qcfaDims != null && qcfaDims.size >= 2) {
+                        vendorHits.add("QCFA ${qcfaDims[0]}×${qcfaDims[1]}")
+                    } else {
+                        vendorHits.add("QCFA")
+                    }
+                }
+                if (charKeyNames.contains("com.lenovo.moto.extension.support_mfnr_night")) vendorHits.add("mfnrNight")
+            }
+            if (vendorHits.isNotEmpty()) {
+                if (notes.isNotEmpty()) notes.append(" · ")
+                notes.append("Vendor[${vendorHits.joinToString(",")}]")
+            }
+
             val supportedExtensions = mutableListOf<String>()
             runCatching {
                 val extChars = cameraManager.getCameraExtensionCharacteristics(id)
@@ -653,6 +698,20 @@ class Camera2Controller(private val context: Context) {
         cachedShadingModes = chars?.get(CameraCharacteristics.SHADING_AVAILABLE_MODES) ?: IntArray(0)
         cachedHpModes = chars?.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
         cachedTmModes = chars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
+
+        // Safely resolve Motorola / Qualcomm live telemetry CaptureResult keys if exposed
+        val resKeys = chars?.availableCaptureResultKeys.orEmpty()
+        @Suppress("UNCHECKED_CAST")
+        vendorKeyLuxIdx = resKeys.firstOrNull { it.name == "com.lenovo.moto.envinfo.lux_idx" } as? CaptureResult.Key<Float>
+        @Suppress("UNCHECKED_CAST")
+        vendorKeyHdrTriggered = resKeys.firstOrNull { it.name == "com.lenovo.moto.envinfo.hdr_triggered" } as? CaptureResult.Key<Byte>
+        @Suppress("UNCHECKED_CAST")
+        vendorKeyThermalLevel = resKeys.firstOrNull { it.name == "com.lenovo.moto.envinfo.thermal_level" } as? CaptureResult.Key<Byte>
+        @Suppress("UNCHECKED_CAST")
+        vendorKeyMfnrEnabled = resKeys.firstOrNull { it.name == "com.lenovo.moto.envinfo.isMfnrEnabled" } as? CaptureResult.Key<Byte>
+        @Suppress("UNCHECKED_CAST")
+        vendorKeyBlinkDetected = resKeys.firstOrNull { it.name == "org.codeaurora.qcamera3.stats.blink_detected" } as? CaptureResult.Key<Byte>
+        vendorSnapshotLoggedForCam = null
     }
 
     private fun effectiveSubLensForZoom(lens: ResolvedLens, zoom: Float): ResolvedLens {
@@ -744,40 +803,52 @@ class Camera2Controller(private val context: Context) {
             }
         }
 
-        // Lightweight YUV_420_888 stream for off-main-thread AI frame, focus, tracking, & histogram
-        runCatching { analysisReader?.close() }
-        analysisReader = null
+        // Lightweight YUV_420_888 stream for off-main-thread AI frame, focus, tracking, & histogram.
+        // Reuse existing analysisReader when dimensions match to prevent -19 queueBuffer errors on mode switch.
         analysisSensorOrient = chars?.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
         analysisIsFront = lens.kind.isFront
-        if (!analysisDisabledForSession && chars != null) {
+        if (analysisDisabledForSession || chars == null) {
+            runCatching { analysisReader?.close() }
+            analysisReader = null
+        } else {
             val yuvSizes = map?.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
             val analysisSize = chooseAnalysisSize(yuvSizes)
-            if (analysisSize != null) {
-                analysisReader = ImageReader.newInstance(
-                    analysisSize.width,
-                    analysisSize.height,
-                    ImageFormat.YUV_420_888,
-                    2
-                ).apply {
-                    setOnImageAvailableListener({ reader ->
-                        val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
-                        val cb = synchronized(analysisLock) {
-                            if (burstActive || nightActive) null
-                            else pendingAnalysisCallback?.also { pendingAnalysisCallback = null }
-                        }
-                        if (cb == null) {
-                            img.close()
-                            return@setOnImageAvailableListener
-                        }
-                        val frame = try {
-                            extractNv21Frame(img, analysisSensorOrient, analysisIsFront)
-                        } catch (t: Throwable) {
-                            null
-                        } finally {
-                            img.close()
-                        }
-                        cb(frame)
-                    }, bgHandler)
+            val existing = analysisReader
+            val canReuse = existing != null &&
+                analysisSize != null &&
+                existing.width == analysisSize.width &&
+                existing.height == analysisSize.height &&
+                existing.surface.isValid
+            if (!canReuse) {
+                runCatching { existing?.close() }
+                analysisReader = null
+                if (analysisSize != null) {
+                    analysisReader = ImageReader.newInstance(
+                        analysisSize.width,
+                        analysisSize.height,
+                        ImageFormat.YUV_420_888,
+                        2
+                    ).apply {
+                        setOnImageAvailableListener({ reader ->
+                            val img = reader.acquireLatestImage() ?: return@setOnImageAvailableListener
+                            val cb = synchronized(analysisLock) {
+                                if (burstActive || nightActive) null
+                                else pendingAnalysisCallback?.also { pendingAnalysisCallback = null }
+                            }
+                            if (cb == null) {
+                                img.close()
+                                return@setOnImageAvailableListener
+                            }
+                            val frame = try {
+                                extractNv21Frame(img, analysisSensorOrient, analysisIsFront)
+                            } catch (t: Throwable) {
+                                null
+                            } finally {
+                                img.close()
+                            }
+                            cb(frame)
+                        }, bgHandler)
+                    }
                 }
             }
         }
@@ -1064,6 +1135,21 @@ class Camera2Controller(private val context: Context) {
                     result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastObservedIso = it }
                     result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastObservedShutterNs = it }
                     result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { if (it >= 0f) lastObservedFocusDist = it }
+                    runCatching { vendorKeyLuxIdx?.let { k -> result.get(k)?.let { lastLuxIdx = it } } }
+                    runCatching { vendorKeyHdrTriggered?.let { k -> result.get(k)?.let { lastHdrTriggered = it.toInt() != 0 } } }
+                    runCatching { vendorKeyThermalLevel?.let { k -> result.get(k)?.let { lastThermalLevel = it.toInt() } } }
+                    runCatching { vendorKeyMfnrEnabled?.let { k -> result.get(k)?.let { lastMfnrEnabled = it.toInt() != 0 } } }
+                    runCatching { vendorKeyBlinkDetected?.let { k -> result.get(k)?.let { lastBlinkDetected = it.toInt() != 0 } } }
+                    val camId = activeLens?.cameraId
+                    if (camId != null && vendorSnapshotLoggedForCam != camId) {
+                        vendorSnapshotLoggedForCam = camId
+                        Log.i(
+                            tag,
+                            "Moto vendor telemetry cam=$camId lux=${lastLuxIdx?.let { String.format(Locale.US, "%.1f", it) } ?: "n/a"} " +
+                                "hdr=${lastHdrTriggered ?: "n/a"} therm=${lastThermalLevel ?: "n/a"} " +
+                                "mfnr=${lastMfnrEnabled ?: "n/a"} blink=${lastBlinkDetected ?: "n/a"}"
+                        )
+                    }
                 }
             }, bgHandler)
         }.onFailure {

@@ -1,12 +1,14 @@
 package com.framedmoto.camera.ui.screens
 
+import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.widget.Toast
+import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -51,6 +53,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -64,7 +67,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -89,11 +91,14 @@ import com.framedmoto.camera.editor.SuperResEngine
 import com.framedmoto.camera.ui.components.BeforeAfterSlider
 import com.framedmoto.camera.ui.components.CloudConsentDialog
 import com.framedmoto.camera.ui.theme.FrameColors
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.Locale
+import kotlin.math.abs
 
 private enum class LabTab(val label: String) {
     SCENE("Scene"),
@@ -139,23 +144,20 @@ fun DevelopScreen(
     var splitCompareEnabled by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
 
-    // On-device Studio & optional Cloud AI processing state
     var isProcessingStudio by remember { mutableStateOf(false) }
     var studioLabel by remember { mutableStateOf("") }
-    var studioProgress by remember { mutableFloatStateOf(-1f) } // < 0 means indeterminate
+    var studioProgress by remember { mutableFloatStateOf(-1f) }
     var sharpenStrength by remember { mutableFloatStateOf(0.48f) }
     var autoExposureColor by remember { mutableStateOf(true) }
     var portraitBlurStrength by remember { mutableFloatStateOf(0.65f) }
     var portraitLighting by remember { mutableStateOf(PortraitLighting.NATURAL) }
     var showCloudConsentDialog by remember { mutableStateOf(false) }
 
-    // Auto Scene Enhance state (ML Kit + multi-tag adaptive blending)
     var sceneAnalysis by remember(record.id) { mutableStateOf<SceneAnalysis?>(null) }
     var selectedSceneTags by remember(record.id) { mutableStateOf<List<SceneTag>>(emptyList()) }
     var sceneStrength by remember(record.id) { mutableFloatStateOf(if (autoSceneEnhanceEnabled) 0.72f else 0f) }
     var isAnalyzingScene by remember(record.id) { mutableStateOf(false) }
 
-    // Unified Undo/Redo history covering Looks, Light, Color, Effects, Frame, Scene tags & Scene strength!
     var undoStack by remember(record.id) { mutableStateOf<List<LabSnapshot>>(emptyList()) }
     var redoStack by remember(record.id) { mutableStateOf<List<LabSnapshot>>(emptyList()) }
     var dragStartSnapshot by remember(record.id) { mutableStateOf<LabSnapshot?>(null) }
@@ -176,7 +178,7 @@ fun DevelopScreen(
     }
 
     fun applySceneDiscrete(nextTags: List<SceneTag>, nextStrength: Float) {
-        if (nextTags == selectedSceneTags && kotlin.math.abs(nextStrength - sceneStrength) < 0.005f) return
+        if (nextTags == selectedSceneTags && abs(nextStrength - sceneStrength) < 0.005f) return
         undoStack = (undoStack + currentSnapshot()).takeLast(40)
         redoStack = emptyList()
         selectedSceneTags = nextTags
@@ -208,7 +210,6 @@ fun DevelopScreen(
             selectedSceneTags = prev.sceneTags
             sceneStrength = prev.sceneStrength
         } else if (canUndoRecord) {
-            // Seamlessly jump back to previous photo version after any derived edit (Scene/Auto/Bokeh/SR/HDR/CloudAI)!
             onUndoDerivedRecord()
         }
     }
@@ -237,19 +238,17 @@ fun DevelopScreen(
         sceneStrength = 0f
     }
 
-    val originalVersion = java.io.File(record.originalPath).lastModified()
+    val originalVersion = File(record.originalPath).lastModified()
     var sourceBitmap by remember(record.id, originalVersion) { mutableStateOf<Bitmap?>(null) }
     var previewBitmap by remember(record.id, originalVersion) { mutableStateOf<Bitmap?>(null) }
     var isRendering by remember { mutableStateOf(false) }
 
-    // Load original photo once per record / chosen burst frame
     LaunchedEffect(record.id, originalVersion) {
         sourceBitmap = withContext(Dispatchers.IO) {
             repository.loadScaledBitmap(record.originalPath, maxEdge = 1120)
         }
     }
 
-    // Automatically detect scene tags on-device (offline ML Kit Image Labeling + Face + Signal stats)
     LaunchedEffect(sourceBitmap) {
         val src = sourceBitmap ?: return@LaunchedEffect
         isAnalyzingScene = true
@@ -259,7 +258,6 @@ fun DevelopScreen(
         isAnalyzingScene = false
     }
 
-    // Re-render non-destructively whenever recipe, scene tags, or scene strength change
     LaunchedEffect(sourceBitmap, recipe, sceneAnalysis, selectedSceneTags, sceneStrength, activeTab) {
         val src = sourceBitmap ?: return@LaunchedEffect
         delay(35L)
@@ -286,349 +284,67 @@ fun DevelopScreen(
             .statusBarsPadding()
             .navigationBarsPadding()
     ) {
-        // Top Toolbar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 6.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            IconButton(onClick = onBack) {
-                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = FrameColors.Cream)
-            }
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    "FILM LAB",
-                    color = FrameColors.Cream,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 1.2.sp
-                )
-                Text(
-                    record.specs.compactSpecLine,
-                    color = FrameColors.Amber,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1
-                )
-            }
-            if (record.burstFrames.size > 1) {
-                Text(
-                    "TOP ${record.burstFrames.size}",
-                    color = FrameColors.Bg,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(FrameColors.Amber)
-                        .clickable(onClick = onOpenBurstPicker)
-                        .padding(horizontal = 7.dp, vertical = 4.dp)
-                )
-            }
-            IconButton(onClick = { onSaveRecipe(recipe) }) {
-                Icon(Icons.Rounded.Check, contentDescription = "Save Recipe", tint = FrameColors.Mint)
-            }
-            IconButton(onClick = {
+        DevelopTopBar(
+            record = record,
+            onBack = onBack,
+            onOpenBurstPicker = onOpenBurstPicker,
+            onSaveRecipe = { onSaveRecipe(recipe) },
+            onShare = {
                 scope.launch {
                     val intent = repository.createShareIntent(record, recipe)
                     if (intent != null) {
-                        context.startActivity(android.content.Intent.createChooser(intent, "Share Frame50"))
+                        context.startActivity(Intent.createChooser(intent, "Share Frame50"))
                     }
                 }
-            }) {
-                Icon(Icons.Rounded.Share, contentDescription = "Share", tint = FrameColors.Cream)
-            }
-            IconButton(onClick = onDelete) {
-                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = FrameColors.Muted)
-            }
-        }
+            },
+            onDelete = onDelete
+        )
 
-        // Photo Preview (interactive draggable Before/After slider)
-        Box(
+        DevelopPreviewArea(
+            sourceBitmap = sourceBitmap,
+            previewBitmap = previewBitmap,
+            splitCompareEnabled = splitCompareEnabled,
+            isRendering = isRendering,
+            isProcessingStudio = isProcessingStudio,
+            studioLabel = studioLabel,
+            studioProgress = studioProgress,
+            onToggleSplit = { splitCompareEnabled = !splitCompareEnabled },
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 6.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            val orig = sourceBitmap
-            val edited = previewBitmap ?: sourceBitmap
-            if (orig != null && edited != null) {
-                BeforeAfterSlider(
-                    originalBitmap = orig,
-                    editedBitmap = edited,
-                    splitEnabled = splitCompareEnabled,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                CircularProgressIndicator(color = FrameColors.Amber)
-            }
+                .padding(horizontal = 16.dp, vertical = 6.dp)
+        )
 
-            if (isRendering) {
-                Row(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(10.dp)
-                        .background(FrameColors.OverlayDark, RoundedCornerShape(10.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CircularProgressIndicator(
-                        color = FrameColors.Amber,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        "RENDERING",
-                        color = FrameColors.Amber,
-                        fontSize = 8.sp,
-                        fontWeight = FontWeight.Bold,
-                        fontFamily = FontFamily.Monospace
-                    )
-                }
-            }
-
-            // Toggle pill for draggable Before/After split slider
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 6.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(if (splitCompareEnabled) FrameColors.Amber else FrameColors.OverlayDark)
-                    .border(
-                        1.dp,
-                        if (splitCompareEnabled) FrameColors.Amber else FrameColors.Border,
-                        RoundedCornerShape(14.dp)
-                    )
-                    .clickable { splitCompareEnabled = !splitCompareEnabled }
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Icon(
-                    Icons.Rounded.Compare,
-                    contentDescription = "Compare before and after",
-                    tint = if (splitCompareEnabled) FrameColors.Bg else FrameColors.Cream,
-                    modifier = Modifier.size(13.dp)
-                )
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    if (splitCompareEnabled) "SLIDER ON · DRAG" else "BEFORE / AFTER",
-                    color = if (splitCompareEnabled) FrameColors.Bg else FrameColors.Cream,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Bold,
-                    fontFamily = FontFamily.Monospace,
-                    letterSpacing = 0.6.sp
-                )
-            }
-
-            if (isProcessingStudio) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(FrameColors.Bg.copy(alpha = 0.72f)),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Column(
-                        modifier = Modifier
-                            .padding(horizontal = 28.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(FrameColors.Surface)
-                            .border(1.dp, FrameColors.Border, RoundedCornerShape(14.dp))
-                            .padding(horizontal = 20.dp, vertical = 18.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            studioLabel.ifBlank { "Processing offline…" },
-                            color = FrameColors.Cream,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            fontFamily = FontFamily.Monospace
-                        )
-                        Spacer(Modifier.height(12.dp))
-                        if (studioProgress >= 0f) {
-                            LinearProgressIndicator(
-                                progress = { studioProgress.coerceIn(0f, 1f) },
-                                color = FrameColors.Amber,
-                                trackColor = FrameColors.SurfaceHigh,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(5.dp)
-                                    .clip(RoundedCornerShape(4.dp))
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                "${(studioProgress.coerceIn(0f, 1f) * 100).toInt()}% · ON-DEVICE",
-                                color = FrameColors.Muted,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        } else {
-                            LinearProgressIndicator(
-                                color = FrameColors.Amber,
-                                trackColor = FrameColors.SurfaceHigh,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(5.dp)
-                                    .clip(RoundedCornerShape(4.dp))
-                            )
-                            Spacer(Modifier.height(6.dp))
-                            Text(
-                                "ON-DEVICE · SAVES NEW FILE",
-                                color = FrameColors.Muted,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace
-                            )
-                        }
-                    }
-                }
-            }
+        val historyHint = when {
+            recordHistoryLabel.isNotEmpty() -> recordHistoryLabel
+            undoStack.isNotEmpty() -> "${undoStack.size}"
+            record.rawDngPath != null -> "DNG"
+            else -> ""
         }
-
-        // Unified Undo / Redo / Reset + Export strip (tracks local edits, Scene edits & saved derived versions!)
-        val canUndoAny = (undoStack.isNotEmpty() || canUndoRecord) && !isProcessingStudio
-        val canRedoAny = (redoStack.isNotEmpty() || canRedoRecord) && !isProcessingStudio
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 5.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (canUndoAny) FrameColors.SurfaceHigh else FrameColors.Bg)
-                        .border(
-                            1.dp,
-                            if (canUndoAny) FrameColors.Amber.copy(alpha = 0.7f) else FrameColors.Border,
-                            RoundedCornerShape(10.dp)
-                        )
-                        .clickable(enabled = canUndoAny) { performUndo() }
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Rounded.Undo,
-                        contentDescription = "Undo",
-                        tint = if (canUndoAny) FrameColors.Amber else FrameColors.Muted.copy(alpha = 0.35f),
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(3.dp))
-                    Text(
-                        "UNDO",
-                        color = if (canUndoAny) FrameColors.Cream else FrameColors.Muted.copy(alpha = 0.35f),
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (canRedoAny) FrameColors.SurfaceHigh else FrameColors.Bg)
-                        .border(
-                            1.dp,
-                            if (canRedoAny) FrameColors.Mint.copy(alpha = 0.7f) else FrameColors.Border,
-                            RoundedCornerShape(10.dp)
-                        )
-                        .clickable(enabled = canRedoAny) { performRedo() }
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        Icons.AutoMirrored.Rounded.Redo,
-                        contentDescription = "Redo",
-                        tint = if (canRedoAny) FrameColors.Mint else FrameColors.Muted.copy(alpha = 0.35f),
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(Modifier.width(3.dp))
-                    Text(
-                        "REDO",
-                        color = if (canRedoAny) FrameColors.Cream else FrameColors.Muted.copy(alpha = 0.35f),
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
-                IconButton(
-                    onClick = { performReset() },
-                    enabled = !isProcessingStudio,
-                    modifier = Modifier.size(30.dp)
-                ) {
-                    Icon(
-                        Icons.Rounded.RestartAlt,
-                        contentDescription = "Reset edits",
-                        tint = FrameColors.Muted,
-                        modifier = Modifier.size(17.dp)
-                    )
-                }
-                val historyHint = when {
-                    recordHistoryLabel.isNotEmpty() -> recordHistoryLabel
-                    undoStack.isNotEmpty() -> "${undoStack.size}"
-                    record.rawDngPath != null -> "DNG"
-                    else -> ""
-                }
-                if (historyHint.isNotEmpty()) {
-                    Text(
-                        historyHint,
-                        color = if (recordHistoryLabel.isNotEmpty()) FrameColors.Mint else FrameColors.Muted,
-                        fontSize = 9.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold
-                    )
+        DevelopActionStrip(
+            canUndo = (undoStack.isNotEmpty() || canUndoRecord) && !isProcessingStudio,
+            canRedo = (redoStack.isNotEmpty() || canRedoRecord) && !isProcessingStudio,
+            isProcessingStudio = isProcessingStudio,
+            isExporting = isExporting,
+            historyHint = historyHint,
+            highlightHint = recordHistoryLabel.isNotEmpty(),
+            onUndo = ::performUndo,
+            onRedo = ::performRedo,
+            onReset = ::performReset,
+            onExport = {
+                isExporting = true
+                onExport(recipe) { ok ->
+                    isExporting = false
+                    Toast.makeText(
+                        context,
+                        if (ok) "Saved to Pictures/Frame50" else "Export failed",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(FrameColors.Amber)
-                    .clickable(enabled = !isExporting) {
-                        isExporting = true
-                        onExport(recipe) { ok ->
-                            isExporting = false
-                            Toast.makeText(
-                                context,
-                                if (ok) "Saved to Pictures/Frame50" else "Export failed",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                    .padding(horizontal = 13.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (isExporting) {
-                    CircularProgressIndicator(
-                        color = FrameColors.Bg,
-                        strokeWidth = 2.dp,
-                        modifier = Modifier.size(14.dp)
-                    )
-                } else {
-                    Icon(
-                        Icons.Rounded.Download,
-                        contentDescription = null,
-                        tint = FrameColors.Bg,
-                        modifier = Modifier.size(15.dp)
-                    )
-                }
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    if (isExporting) "SAVING..." else "EXPORT",
-                    color = FrameColors.Bg,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.7.sp
-                )
-            }
-        }
+        )
 
-        // Editor Controls Panel (expands smoothly for SCENE previews & STUDIO tweaks)
-        val panelHeight by androidx.compose.animation.core.animateDpAsState(
+        val panelHeight by animateDpAsState(
             targetValue = when (activeTab) {
                 LabTab.STUDIO -> 340.dp
                 LabTab.SCENE -> 288.dp
@@ -643,749 +359,89 @@ fun DevelopScreen(
                 .background(FrameColors.Surface)
                 .border(1.dp, FrameColors.Border)
         ) {
-            // Tab Bar
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 6.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly
-            ) {
-                LabTab.entries.forEach { tab ->
-                    val selected = tab == activeTab
-                    Text(
-                        tab.label.uppercase(),
-                        color = if (selected) FrameColors.Amber else FrameColors.Muted,
-                        fontSize = 10.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        letterSpacing = 0.4.sp,
-                        maxLines = 1,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (selected) FrameColors.SurfaceHigh else Color.Transparent)
-                            .clickable { activeTab = tab }
-                            .padding(horizontal = 7.dp, vertical = 6.dp)
-                    )
-                }
-            }
+            LabTabBar(activeTab = activeTab, onSelect = { activeTab = it })
 
-            // Tab Body
             when (activeTab) {
-                LabTab.SCENE -> {
-                    val analysis = sceneAnalysis
-                    val previewCandidates = remember(analysis) {
-                        val core = listOf(
-                            SceneTag.PORTRAIT,
-                            SceneTag.LANDSCAPE,
-                            SceneTag.FOOD,
-                            SceneTag.NIGHT,
-                            SceneTag.SUNSET,
-                            SceneTag.BACKLIT,
-                            SceneTag.DOCUMENT,
-                            SceneTag.CLOSE_UP
-                        )
-                        if (analysis != null && analysis.tags.isNotEmpty()) {
-                            (analysis.tags + core).distinct()
-                        } else core
-                    }
-                    var sceneThumbs by remember(record.id, analysis) {
-                        mutableStateOf<Map<String, Bitmap>>(emptyMap())
-                    }
-                    LaunchedEffect(sourceBitmap, analysis) {
-                        val src = sourceBitmap ?: return@LaunchedEffect
-                        val an = analysis ?: return@LaunchedEffect
-                        val generated = withContext(Dispatchers.Default) {
-                            val maxE = 180
-                            val scale = minOf(1f, maxE.toFloat() / maxOf(src.width, src.height))
-                            val mini = Bitmap.createScaledBitmap(
-                                src,
-                                (src.width * scale).toInt().coerceAtLeast(1),
-                                (src.height * scale).toInt().coerceAtLeast(1),
-                                true
-                            )
-                            val map = linkedMapOf<String, Bitmap>()
-                            map["ORIG"] = mini
-                            val autoParams = SceneEnhanceEngine.computeAdaptiveParams(an, an.tags, 0.78f)
-                            map["AUTO"] = SceneEnhanceEngine.applyAdaptiveEnhance(mini, autoParams)
-                            for (t in previewCandidates.take(8)) {
-                                val p = SceneEnhanceEngine.computeAdaptiveParams(an, listOf(t), 0.78f)
-                                map[t.name] = SceneEnhanceEngine.applyAdaptiveEnhance(mini, p)
-                            }
-                            map
-                        }
-                        val old = sceneThumbs
-                        sceneThumbs = generated
-                        old.values.distinct().forEach { if (!it.isRecycled && it !in generated.values) it.recycle() }
-                    }
-                    androidx.compose.runtime.DisposableEffect(record.id) {
-                        onDispose {
-                            sceneThumbs.values.distinct().forEach { if (!it.isRecycled) it.recycle() }
-                        }
-                    }
+                LabTab.SCENE -> SceneTabPanel(
+                    record = record,
+                    sourceBitmap = sourceBitmap,
+                    sceneAnalysis = sceneAnalysis,
+                    selectedSceneTags = selectedSceneTags,
+                    sceneStrength = sceneStrength,
+                    isAnalyzingScene = isAnalyzingScene,
+                    isProcessingStudio = isProcessingStudio,
+                    splitCompareEnabled = splitCompareEnabled,
+                    repository = repository,
+                    context = context,
+                    scope = scope,
+                    onToggleSplit = { splitCompareEnabled = !splitCompareEnabled },
+                    onReset = ::performReset,
+                    onApplySceneDiscrete = ::applySceneDiscrete,
+                    onSceneStrengthLive = ::applySceneStrengthLive,
+                    onCommitSliderDrag = ::commitSliderDrag,
+                    onStudioState = { busy, lbl, prog ->
+                        isProcessingStudio = busy
+                        studioLabel = lbl
+                        studioProgress = prog
+                    },
+                    onDerivedRecordCreated = onDerivedRecordCreated
+                )
 
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(7.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column {
-                                Text(
-                                    if (isAnalyzingScene) "ANALYZING SCENE…"
-                                    else if (analysis?.isLowConfidence == true) "LOW CONFIDENCE · GENTLE AUTO"
-                                    else "DETECTED: ${selectedSceneTags.joinToString(" + ") { it.label.uppercase() }}",
-                                    color = if (analysis?.isLowConfidence == true) FrameColors.Amber else FrameColors.Mint,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace
-                                )
-                                analysis?.let { a ->
-                                    Text(
-                                        "Conf ${(a.confidence * 100).toInt()}% · Luma ${(a.brightness * 100).toInt()}% · Noise ${(a.noiseEstimate * 100).toInt()}% · Warm ${String.format(Locale.US, "%+.2f", a.warmth)}",
-                                        color = FrameColors.Muted,
-                                        fontSize = 9.sp,
-                                        fontFamily = FontFamily.Monospace
-                                    )
-                                }
-                            }
-                            Text(
-                                "ORIGINAL",
-                                color = if (sceneStrength < 0.02f) FrameColors.Bg else FrameColors.Cream,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold,
-                                fontFamily = FontFamily.Monospace,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (sceneStrength < 0.02f) FrameColors.Cream else FrameColors.SurfaceHigh)
-                                    .clickable {
-                                        performReset()
-                                    }
-                                    .padding(horizontal = 9.dp, vertical = 5.dp)
-                            )
-                        }
+                LabTab.LOOKS -> LooksTabPanel(
+                    recipe = recipe,
+                    onSelectLook = ::applyRecipeDiscrete
+                )
 
-                        // Visual Scene Preview Strip (see each look before applying!)
-                        if (sceneThumbs.isNotEmpty()) {
-                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                item {
-                                    val isOrig = sceneStrength < 0.02f
-                                    ScenePreviewCard(
-                                        label = "Orig",
-                                        bitmap = sceneThumbs["ORIG"],
-                                        selected = isOrig,
-                                        accent = FrameColors.Cream
-                                    ) {
-                                        applySceneDiscrete(selectedSceneTags, 0f)
-                                    }
-                                }
-                                item {
-                                    val isAuto = analysis != null && selectedSceneTags == analysis.tags && sceneStrength >= 0.02f
-                                    ScenePreviewCard(
-                                        label = "Auto",
-                                        bitmap = sceneThumbs["AUTO"],
-                                        selected = isAuto,
-                                        accent = FrameColors.Amber
-                                    ) {
-                                        if (analysis != null) {
-                                            val nextStr = if (sceneStrength < 0.05f) 0.72f else sceneStrength
-                                            applySceneDiscrete(analysis.tags, nextStr)
-                                        }
-                                    }
-                                }
-                                items(previewCandidates.take(8)) { tag ->
-                                    val isActive = selectedSceneTags.size == 1 && selectedSceneTags.first() == tag && sceneStrength >= 0.02f
-                                    ScenePreviewCard(
-                                        label = tag.shortLabel,
-                                        bitmap = sceneThumbs[tag.name],
-                                        selected = isActive,
-                                        accent = FrameColors.Mint
-                                    ) {
-                                        val nextStr = if (sceneStrength < 0.05f) 0.72f else sceneStrength
-                                        applySceneDiscrete(listOf(tag), nextStr)
-                                    }
-                                }
-                            }
-                        }
+                LabTab.LIGHT -> LightTabPanel(
+                    recipe = recipe,
+                    onLive = ::applySliderLive,
+                    onCommit = ::commitSliderDrag
+                )
 
-                        // Multi-tag blend chips (tap up to 3 scenes to blend, e.g. Portrait + Night)
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(SceneTag.entries) { tag ->
-                                val selected = selectedSceneTags.contains(tag)
-                                Text(
-                                    tag.label,
-                                    color = if (selected) FrameColors.Bg else FrameColors.Cream,
-                                    fontSize = 9.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (selected) FrameColors.Mint else FrameColors.SurfaceHigh)
-                                        .clickable {
-                                            val nextTags = if (selected) {
-                                                val next = selectedSceneTags - tag
-                                                if (next.isEmpty()) listOf(SceneTag.OTHER) else next
-                                            } else {
-                                                val cleaned = selectedSceneTags.filter { it != SceneTag.OTHER }
-                                                if (tag == SceneTag.OTHER) listOf(SceneTag.OTHER)
-                                                else (cleaned + tag).takeLast(3)
-                                            }
-                                            val nextStr = if (sceneStrength < 0.05f) 0.72f else sceneStrength
-                                            applySceneDiscrete(nextTags, nextStr)
-                                        }
-                                        .padding(horizontal = 9.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
+                LabTab.COLOR -> ColorTabPanel(
+                    recipe = recipe,
+                    onLive = ::applySliderLive,
+                    onCommit = ::commitSliderDrag,
+                    onToggleMono = { applyRecipeDiscrete(recipe.copy(isMonochrome = !recipe.isMonochrome)) }
+                )
 
-                        LabSlider(
-                            label = "Enhance Strength",
-                            value = sceneStrength,
-                            range = 0f..1.0f,
-                            onFinished = { commitSliderDrag() }
-                        ) { applySceneStrengthLive(it) }
+                LabTab.EFFECTS -> EffectsTabPanel(
+                    recipe = recipe,
+                    onLive = ::applySliderLive,
+                    onCommit = ::commitSliderDrag
+                )
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            StudioActionButton(
-                                icon = Icons.Rounded.Compare,
-                                title = if (splitCompareEnabled) "SLIDER ON" else "BEFORE / AFTER",
-                                subtitle = "Drag split line",
-                                enabled = !isProcessingStudio,
-                                highlight = splitCompareEnabled,
-                                modifier = Modifier.weight(1f),
-                                onClick = { splitCompareEnabled = !splitCompareEnabled }
-                            )
-                            StudioActionButton(
-                                icon = Icons.Rounded.AutoAwesome,
-                                title = "SAVE ENHANCED",
-                                subtitle = "New copy · keeps orig",
-                                enabled = !isProcessingStudio && sceneAnalysis != null && sceneStrength > 0.02f,
-                                highlight = true,
-                                accent = true,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    val an = sceneAnalysis ?: return@StudioActionButton
-                                    scope.launch {
-                                        isProcessingStudio = true
-                                        studioLabel = "Saving Auto Scene Enhanced copy…"
-                                        studioProgress = -1f
-                                        var src: Bitmap? = null
-                                        var out: Bitmap? = null
-                                        try {
-                                            src = withContext(Dispatchers.IO) {
-                                                repository.loadScaledBitmap(record.originalPath, maxEdge = 2800)
-                                            }
-                                            if (src != null) {
-                                                val params = SceneEnhanceEngine.computeAdaptiveParams(an, selectedSceneTags, sceneStrength)
-                                                out = SceneEnhanceEngine.applyAdaptiveEnhance(src, params)
-                                                val tagLabel = selectedSceneTags.joinToString("+") { it.shortLabel }
-                                                val newRec = repository.saveDerivedEditAsNewRecord(record, out, tagLabel)
-                                                onDerivedRecordCreated(newRec, "Saved $tagLabel enhanced copy")
-                                            }
-                                        } catch (t: Throwable) {
-                                            Toast.makeText(context, "Scene enhance failed: ${t.message}", Toast.LENGTH_SHORT).show()
-                                        } finally {
-                                            src?.recycle()
-                                            out?.recycle()
-                                            isProcessingStudio = false
-                                            studioProgress = -1f
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-                LabTab.LOOKS -> {
-                    LazyRow(
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        items(FilmPresets.all) { look ->
-                            val selected = recipe.lookId == look.id
-                            Column(
-                                modifier = Modifier
-                                    .width(88.dp)
-                                    .clip(RoundedCornerShape(12.dp))
-                                    .background(if (selected) FrameColors.SurfaceHigh else FrameColors.Bg)
-                                    .border(
-                                        width = if (selected) 2.dp else 1.dp,
-                                        color = if (selected) FrameColors.Amber else FrameColors.Border,
-                                        shape = RoundedCornerShape(12.dp)
-                                    )
-                                    .clickable {
-                                        applyRecipeDiscrete(
-                                            look.recipe.copy(
-                                                frameStyle = recipe.frameStyle,
-                                                showDateStamp = recipe.showDateStamp,
-                                                aspectCrop = recipe.aspectCrop,
-                                                seed = recipe.seed
-                                            )
-                                        )
-                                    }
-                                    .padding(10.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(34.dp)
-                                        .background(Color(look.accentHex), CircleShape)
-                                )
-                                Spacer(Modifier.height(10.dp))
-                                Text(
-                                    look.name,
-                                    color = FrameColors.Cream,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    look.subtitle,
-                                    color = FrameColors.Muted,
-                                    fontSize = 9.sp,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
-                }
+                LabTab.FRAME -> FrameTabPanel(
+                    record = record,
+                    recipe = recipe,
+                    onChange = ::applyRecipeDiscrete
+                )
 
-                LabTab.LIGHT -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                    ) {
-                        LabSlider("Exposure", recipe.exposure, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(exposure = it)) }
-                        LabSlider("Contrast", recipe.contrast, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(contrast = it)) }
-                        LabSlider("Highlights", recipe.highlights, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(highlights = it)) }
-                        LabSlider("Shadows", recipe.shadows, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(shadows = it)) }
-                        LabSlider("Whites", recipe.whites, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(whites = it)) }
-                        LabSlider("Blacks", recipe.blacks, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(blacks = it)) }
-                        LabSlider("Fade", recipe.fade, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(fade = it)) }
-                        LabSlider("Temperature", recipe.temperature, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(temperature = it)) }
-                        LabSlider("Tint", recipe.tint, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(tint = it)) }
-                    }
-                }
-
-                LabTab.COLOR -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                    ) {
-                        LabSlider("Saturation", recipe.saturation, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(saturation = it)) }
-                        LabSlider("Vibrance", recipe.vibrance, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(vibrance = it)) }
-                        LabSlider("Shadow Tone", recipe.shadowTint, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(shadowTint = it)) }
-                        LabSlider("Highlight Tone", recipe.highlightTint, -1f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(highlightTint = it)) }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 8.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Black & White Silver Mix", color = FrameColors.Cream, fontSize = 12.sp)
-                            Text(
-                                if (recipe.isMonochrome) "ON" else "OFF",
-                                color = if (recipe.isMonochrome) FrameColors.Bg else FrameColors.Cream,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier
-                                    .background(
-                                        if (recipe.isMonochrome) FrameColors.Amber else FrameColors.SurfaceHigh,
-                                        RoundedCornerShape(8.dp)
-                                    )
-                                    .clickable { applyRecipeDiscrete(recipe.copy(isMonochrome = !recipe.isMonochrome)) }
-                                    .padding(horizontal = 14.dp, vertical = 5.dp)
-                            )
-                        }
-                    }
-                }
-
-                LabTab.EFFECTS -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 4.dp)
-                    ) {
-                        LabSlider("Halation (Red Bloom)", recipe.halation, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(halation = it)) }
-                        LabSlider("Film Grain", recipe.grain, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(grain = it)) }
-                        LabSlider("Glow", recipe.glow, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(glow = it)) }
-                        LabSlider("Light Leak", recipe.lightLeak, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(lightLeak = it)) }
-                        LabSlider("Vignette", recipe.vignette, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(vignette = it)) }
-                        LabSlider("Dust Specks", recipe.dust, 0f..1f, onFinished = ::commitSliderDrag) { applySliderLive(recipe.copy(dust = it)) }
-                    }
-                }
-
-                LabTab.FRAME -> {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            items(FrameStyle.entries) { style ->
-                                val active = recipe.frameStyle == style
-                                Text(
-                                    style.label.uppercase(),
-                                    color = if (active) FrameColors.Bg else FrameColors.Cream,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (active) FrameColors.Amber else FrameColors.SurfaceHigh)
-                                        .clickable { applyRecipeDiscrete(recipe.copy(frameStyle = style)) }
-                                        .padding(horizontal = 14.dp, vertical = 9.dp)
-                                )
-                            }
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Row(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(if (recipe.showDateStamp) FrameColors.Amber.copy(alpha = 0.2f) else FrameColors.SurfaceHigh)
-                                    .border(
-                                        1.dp,
-                                        if (recipe.showDateStamp) FrameColors.Amber else FrameColors.Border,
-                                        RoundedCornerShape(8.dp)
-                                    )
-                                    .clickable { applyRecipeDiscrete(recipe.copy(showDateStamp = !recipe.showDateStamp)) }
-                                    .padding(horizontal = 12.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Icon(
-                                    Icons.Rounded.CalendarToday,
-                                    contentDescription = null,
-                                    tint = if (recipe.showDateStamp) FrameColors.Amber else FrameColors.Muted,
-                                    modifier = Modifier.size(14.dp)
-                                )
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    "DATE STAMP",
-                                    color = if (recipe.showDateStamp) FrameColors.Amber else FrameColors.Cream,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-
-                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                AspectRatioMode.entries.forEach { mode ->
-                                    val active = recipe.aspectCrop == mode
-                                    Text(
-                                        mode.label,
-                                        color = if (active) FrameColors.Bg else FrameColors.Muted,
-                                        fontSize = 10.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                        modifier = Modifier
-                                            .background(
-                                                if (active) FrameColors.Cream else FrameColors.SurfaceHigh,
-                                                RoundedCornerShape(6.dp)
-                                            )
-                                            .clickable {
-                                                applyRecipeDiscrete(recipe.copy(aspectCrop = if (active) null else mode))
-                                            }
-                                            .padding(horizontal = 8.dp, vertical = 6.dp)
-                                    )
-                                }
-                            }
-                        }
-
-                        Text(
-                            "Specs frame prints: ${record.specs.deviceLabel} · ${record.specs.compactSpecLine}",
-                            color = FrameColors.Muted,
-                            fontSize = 10.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1
-                        )
-                    }
-                }
-
-                LabTab.STUDIO -> {
-                    val canMergeHdr = record.burstFrames.size >= 2
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 14.dp, vertical = 6.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            StudioActionButton(
-                                icon = Icons.Rounded.HdrPlus,
-                                title = "MERGE HDR",
-                                subtitle = if (canMergeHdr) "Top ${record.burstFrames.size} frames" else "Burst only",
-                                enabled = canMergeHdr && !isProcessingStudio,
-                                highlight = canMergeHdr,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    isProcessingStudio = true
-                                    studioLabel = "Aligning burst frames…"
-                                    studioProgress = 0.05f
-                                    onMergeTopFrames(
-                                        { label, frac ->
-                                            studioLabel = label
-                                            studioProgress = frac
-                                        },
-                                        { ok, msg ->
-                                            isProcessingStudio = false
-                                            studioProgress = -1f
-                                            Toast.makeText(
-                                                context,
-                                                msg ?: if (ok) "Saved merged HDR" else "Merge failed",
-                                                Toast.LENGTH_SHORT
-                                            ).show()
-                                        }
-                                    )
-                                }
-                            )
-
-                            StudioActionButton(
-                                icon = Icons.Rounded.Tune,
-                                title = "AUTO + SHARP",
-                                subtitle = if (autoExposureColor) "WB·CLAHE·USM" else "Sharpen only",
-                                enabled = !isProcessingStudio,
-                                highlight = true,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    scope.launch {
-                                        isProcessingStudio = true
-                                        studioLabel = "Enhancing exposure & sharpness…"
-                                        studioProgress = -1f
-                                        var src: Bitmap? = null
-                                        var out: Bitmap? = null
-                                        try {
-                                            src = withContext(Dispatchers.IO) {
-                                                repository.loadScaledBitmap(record.originalPath, maxEdge = 2400)
-                                            }
-                                            if (src == null) {
-                                                Toast.makeText(context, "Could not load original", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                out = OpenCvMergeEngine.autoEnhanceAndSharpen(
-                                                    source = src,
-                                                    sharpenStrength = sharpenStrength,
-                                                    autoExposureColor = autoExposureColor
-                                                )
-                                                val newRec = repository.saveDerivedEditAsNewRecord(record, out, "AUTO")
-                                                onDerivedRecordCreated(newRec, "Saved Auto+Sharp as new file")
-                                            }
-                                        } catch (t: Throwable) {
-                                            Toast.makeText(context, "Enhance failed: ${t.message}", Toast.LENGTH_SHORT).show()
-                                        } finally {
-                                            src?.recycle()
-                                            out?.recycle()
-                                            isProcessingStudio = false
-                                            studioProgress = -1f
-                                        }
-                                    }
-                                }
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            StudioActionButton(
-                                icon = Icons.Rounded.BlurOn,
-                                title = "PORTRAIT BLUR",
-                                subtitle = "ML Kit bokeh",
-                                enabled = !isProcessingStudio,
-                                highlight = true,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    scope.launch {
-                                        isProcessingStudio = true
-                                        studioLabel = "Segmenting subject…"
-                                        studioProgress = -1f
-                                        var src: Bitmap? = null
-                                        var out: Bitmap? = null
-                                        try {
-                                            src = withContext(Dispatchers.IO) {
-                                                repository.loadScaledBitmap(record.originalPath, maxEdge = 2000)
-                                            }
-                                            if (src == null) {
-                                                Toast.makeText(context, "Could not load original", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                val result = PortraitBlurEngine.applyPortraitBlur(
-                                                    source = src,
-                                                    blurStrength = portraitBlurStrength,
-                                                    lighting = portraitLighting
-                                                )
-                                                result.onSuccess { bmp ->
-                                                    out = bmp
-                                                    val newRec = repository.saveDerivedEditAsNewRecord(record, bmp, "BOKEH-${portraitLighting.shortLabel}")
-                                                    onDerivedRecordCreated(newRec, "Saved Portrait (${portraitLighting.label})")
-                                                }.onFailure { err ->
-                                                    Toast.makeText(
-                                                        context,
-                                                        err.message ?: "No portrait subject detected",
-                                                        Toast.LENGTH_SHORT
-                                                    ).show()
-                                                }
-                                            }
-                                        } catch (t: Throwable) {
-                                            Toast.makeText(context, "Portrait blur failed: ${t.message}", Toast.LENGTH_SHORT).show()
-                                        } finally {
-                                            src?.recycle()
-                                            out?.recycle()
-                                            isProcessingStudio = false
-                                            studioProgress = -1f
-                                        }
-                                    }
-                                }
-                            )
-
-                            StudioActionButton(
-                                icon = Icons.Rounded.AutoAwesome,
-                                title = "AI ENHANCE",
-                                subtitle = "LiteRT 4× SR",
-                                enabled = !isProcessingStudio,
-                                highlight = true,
-                                accent = true,
-                                modifier = Modifier.weight(1f),
-                                onClick = {
-                                    scope.launch {
-                                        isProcessingStudio = true
-                                        studioLabel = "Starting LiteRT super-res…"
-                                        studioProgress = 0.02f
-                                        var src: Bitmap? = null
-                                        var out: Bitmap? = null
-                                        try {
-                                            src = withContext(Dispatchers.IO) {
-                                                repository.loadScaledBitmap(record.originalPath, maxEdge = 1024)
-                                            }
-                                            if (src == null) {
-                                                Toast.makeText(context, "Could not load original", Toast.LENGTH_SHORT).show()
-                                            } else {
-                                                val result = SuperResEngine.enhance(
-                                                    context = context,
-                                                    source = src
-                                                ) { label, frac ->
-                                                    studioLabel = label
-                                                    studioProgress = frac
-                                                }
-                                                result.onSuccess { (bmp, backend) ->
-                                                    out = bmp
-                                                    val newRec = repository.saveDerivedEditAsNewRecord(record, bmp, "SR4X")
-                                                    onDerivedRecordCreated(newRec, "Saved AI Enhance 4× ($backend)")
-                                                }.onFailure { err ->
-                                                    Toast.makeText(
-                                                        context,
-                                                        "AI Enhance failed: ${err.message}",
-                                                        Toast.LENGTH_LONG
-                                                    ).show()
-                                                }
-                                            }
-                                        } catch (t: Throwable) {
-                                            Toast.makeText(context, "AI Enhance failed: ${t.message}", Toast.LENGTH_LONG).show()
-                                        } finally {
-                                            src?.recycle()
-                                            out?.recycle()
-                                            isProcessingStudio = false
-                                            studioProgress = -1f
-                                        }
-                                    }
-                                }
-                            )
-                        }
-
-                        Text(
-                            "Set tweaks below, then tap AUTO + SHARP or PORTRAIT BLUR to save a new copy:",
-                            color = FrameColors.Muted,
-                            fontSize = 9.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 1.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text("Auto WB & Exposure (CLAHE)", color = FrameColors.Cream, fontSize = 11.sp)
-                            Text(
-                                if (autoExposureColor) "ON" else "OFF",
-                                color = if (autoExposureColor) FrameColors.Bg else FrameColors.Cream,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (autoExposureColor) FrameColors.Amber else FrameColors.SurfaceHigh)
-                                    .clickable { autoExposureColor = !autoExposureColor }
-                                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                            )
-                        }
-
-                        LabSlider("Sharpen Strength", sharpenStrength, 0f..1.0f) { sharpenStrength = it }
-                        LabSlider("Portrait Blur", portraitBlurStrength, 0.1f..1.0f) { portraitBlurStrength = it }
-                        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            items(PortraitLighting.entries) { style ->
-                                val selected = portraitLighting == style
-                                Text(
-                                    style.label,
-                                    color = if (selected) FrameColors.Bg else FrameColors.Cream,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (selected) FrameColors.Mint else FrameColors.SurfaceHigh)
-                                        .clickable { portraitLighting = style }
-                                        .padding(horizontal = 9.dp, vertical = 4.dp)
-                                )
-                            }
-                        }
-
-                        StudioActionButton(
-                            icon = Icons.Rounded.CloudUpload,
-                            title = "CLOUD AI EDIT",
-                            subtitle = if (cloudAiEditEnabled) "Gemini · asks consent first" else "Off by default · tap for Settings",
-                            enabled = !isProcessingStudio,
-                            highlight = cloudAiEditEnabled,
-                            modifier = Modifier.fillMaxWidth(),
-                            onClick = {
-                                if (!cloudAiEditEnabled) {
-                                    Toast.makeText(
-                                        context,
-                                        "Enable Cloud AI Edit in Settings first (optional)",
-                                        Toast.LENGTH_SHORT
-                                    ).show()
-                                    onOpenSettings()
-                                } else {
-                                    showCloudConsentDialog = true
-                                }
-                            }
-                        )
-
-                        Text(
-                            "Offline on-device · Originals always preserved as separate files",
-                            color = FrameColors.Muted,
-                            fontSize = 9.sp,
-                            fontFamily = FontFamily.Monospace
-                        )
-                    }
-                }
+                LabTab.STUDIO -> StudioTabPanel(
+                    record = record,
+                    repository = repository,
+                    context = context,
+                    scope = scope,
+                    isProcessingStudio = isProcessingStudio,
+                    sharpenStrength = sharpenStrength,
+                    autoExposureColor = autoExposureColor,
+                    portraitBlurStrength = portraitBlurStrength,
+                    portraitLighting = portraitLighting,
+                    cloudAiEditEnabled = cloudAiEditEnabled,
+                    onSharpenChange = { sharpenStrength = it },
+                    onToggleAutoExposure = { autoExposureColor = !autoExposureColor },
+                    onPortraitBlurChange = { portraitBlurStrength = it },
+                    onSelectPortraitLighting = { portraitLighting = it },
+                    onMergeTopFrames = onMergeTopFrames,
+                    onOpenSettings = onOpenSettings,
+                    onRequestCloudConsent = { showCloudConsentDialog = true },
+                    onStudioState = { busy, lbl, prog ->
+                        isProcessingStudio = busy
+                        studioLabel = lbl
+                        studioProgress = prog
+                    },
+                    onDerivedRecordCreated = onDerivedRecordCreated
+                )
             }
         }
     }
@@ -1422,11 +478,7 @@ fun DevelopScreen(
                                 val newRec = repository.saveDerivedEditAsNewRecord(record, bmp, "CLOUDAI")
                                 onDerivedRecordCreated(newRec, "Saved Cloud AI Edit as new file")
                             }.onFailure { err ->
-                                Toast.makeText(
-                                    context,
-                                    err.message ?: "Cloud AI edit failed",
-                                    Toast.LENGTH_LONG
-                                ).show()
+                                Toast.makeText(context, err.message ?: "Cloud AI edit failed", Toast.LENGTH_LONG).show()
                             }
                         }
                     } catch (t: Throwable) {
@@ -1444,6 +496,943 @@ fun DevelopScreen(
 }
 
 @Composable
+private fun DevelopTopBar(
+    record: CapturedPhotoRecord,
+    onBack: () -> Unit,
+    onOpenBurstPicker: () -> Unit,
+    onSaveRecipe: () -> Unit,
+    onShare: () -> Unit,
+    onDelete: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onBack) {
+            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = FrameColors.Cream)
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text("FILM LAB", color = FrameColors.Cream, fontSize = 14.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
+            Text(record.specs.compactSpecLine, color = FrameColors.Amber, fontSize = 10.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
+        }
+        if (record.burstFrames.size > 1) {
+            Text(
+                "TOP ${record.burstFrames.size}",
+                color = FrameColors.Bg,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(FrameColors.Amber)
+                    .clickable(onClick = onOpenBurstPicker)
+                    .padding(horizontal = 7.dp, vertical = 4.dp)
+            )
+        }
+        IconButton(onClick = onSaveRecipe) {
+            Icon(Icons.Rounded.Check, contentDescription = "Save Recipe", tint = FrameColors.Mint)
+        }
+        IconButton(onClick = onShare) {
+            Icon(Icons.Rounded.Share, contentDescription = "Share", tint = FrameColors.Cream)
+        }
+        IconButton(onClick = onDelete) {
+            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = FrameColors.Muted)
+        }
+    }
+}
+
+@Composable
+private fun DevelopPreviewArea(
+    sourceBitmap: Bitmap?,
+    previewBitmap: Bitmap?,
+    splitCompareEnabled: Boolean,
+    isRendering: Boolean,
+    isProcessingStudio: Boolean,
+    studioLabel: String,
+    studioProgress: Float,
+    onToggleSplit: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+        val orig = sourceBitmap
+        val edited = previewBitmap ?: sourceBitmap
+        if (orig != null && edited != null) {
+            BeforeAfterSlider(
+                originalBitmap = orig,
+                editedBitmap = edited,
+                splitEnabled = splitCompareEnabled,
+                modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            CircularProgressIndicator(color = FrameColors.Amber)
+        }
+
+        if (isRendering) {
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(10.dp)
+                    .background(FrameColors.OverlayDark, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CircularProgressIndicator(color = FrameColors.Amber, strokeWidth = 2.dp, modifier = Modifier.size(12.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("RENDERING", color = FrameColors.Amber, fontSize = 8.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .padding(bottom = 6.dp)
+                .clip(RoundedCornerShape(14.dp))
+                .background(if (splitCompareEnabled) FrameColors.Amber else FrameColors.OverlayDark)
+                .border(1.dp, if (splitCompareEnabled) FrameColors.Amber else FrameColors.Border, RoundedCornerShape(14.dp))
+                .clickable(onClick = onToggleSplit)
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                Icons.Rounded.Compare,
+                contentDescription = "Compare before and after",
+                tint = if (splitCompareEnabled) FrameColors.Bg else FrameColors.Cream,
+                modifier = Modifier.size(13.dp)
+            )
+            Spacer(Modifier.width(4.dp))
+            Text(
+                if (splitCompareEnabled) "SLIDER ON · DRAG" else "BEFORE / AFTER",
+                color = if (splitCompareEnabled) FrameColors.Bg else FrameColors.Cream,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                letterSpacing = 0.6.sp
+            )
+        }
+
+        if (isProcessingStudio) {
+            Box(
+                modifier = Modifier.fillMaxSize().background(FrameColors.Bg.copy(alpha = 0.72f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(horizontal = 28.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(FrameColors.Surface)
+                        .border(1.dp, FrameColors.Border, RoundedCornerShape(14.dp))
+                        .padding(horizontal = 20.dp, vertical = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        studioLabel.ifBlank { "Processing offline…" },
+                        color = FrameColors.Cream,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    if (studioProgress >= 0f) {
+                        LinearProgressIndicator(
+                            progress = { studioProgress.coerceIn(0f, 1f) },
+                            color = FrameColors.Amber,
+                            trackColor = FrameColors.SurfaceHigh,
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            "${(studioProgress.coerceIn(0f, 1f) * 100).toInt()}% · ON-DEVICE",
+                            color = FrameColors.Muted,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace
+                        )
+                    } else {
+                        LinearProgressIndicator(
+                            color = FrameColors.Amber,
+                            trackColor = FrameColors.SurfaceHigh,
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(4.dp))
+                        )
+                        Spacer(Modifier.height(6.dp))
+                        Text("ON-DEVICE · SAVES NEW FILE", color = FrameColors.Muted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DevelopActionStrip(
+    canUndo: Boolean,
+    canRedo: Boolean,
+    isProcessingStudio: Boolean,
+    isExporting: Boolean,
+    historyHint: String,
+    highlightHint: Boolean,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onReset: () -> Unit,
+    onExport: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 10.dp, vertical = 5.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (canUndo) FrameColors.SurfaceHigh else FrameColors.Bg)
+                    .border(1.dp, if (canUndo) FrameColors.Amber.copy(alpha = 0.7f) else FrameColors.Border, RoundedCornerShape(10.dp))
+                    .clickable(enabled = canUndo, onClick = onUndo)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Rounded.Undo,
+                    contentDescription = "Undo",
+                    tint = if (canUndo) FrameColors.Amber else FrameColors.Muted.copy(alpha = 0.35f),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(3.dp))
+                Text(
+                    "UNDO",
+                    color = if (canUndo) FrameColors.Cream else FrameColors.Muted.copy(alpha = 0.35f),
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(if (canRedo) FrameColors.SurfaceHigh else FrameColors.Bg)
+                    .border(1.dp, if (canRedo) FrameColors.Mint.copy(alpha = 0.7f) else FrameColors.Border, RoundedCornerShape(10.dp))
+                    .clickable(enabled = canRedo, onClick = onRedo)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.AutoMirrored.Rounded.Redo,
+                    contentDescription = "Redo",
+                    tint = if (canRedo) FrameColors.Mint else FrameColors.Muted.copy(alpha = 0.35f),
+                    modifier = Modifier.size(16.dp)
+                )
+                Spacer(Modifier.width(3.dp))
+                Text(
+                    "REDO",
+                    color = if (canRedo) FrameColors.Cream else FrameColors.Muted.copy(alpha = 0.35f),
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+            IconButton(onClick = onReset, enabled = !isProcessingStudio, modifier = Modifier.size(30.dp)) {
+                Icon(Icons.Rounded.RestartAlt, contentDescription = "Reset edits", tint = FrameColors.Muted, modifier = Modifier.size(17.dp))
+            }
+            if (historyHint.isNotEmpty()) {
+                Text(
+                    historyHint,
+                    color = if (highlightHint) FrameColors.Mint else FrameColors.Muted,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(20.dp))
+                .background(FrameColors.Amber)
+                .clickable(enabled = !isExporting, onClick = onExport)
+                .padding(horizontal = 13.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (isExporting) {
+                CircularProgressIndicator(color = FrameColors.Bg, strokeWidth = 2.dp, modifier = Modifier.size(14.dp))
+            } else {
+                Icon(Icons.Rounded.Download, contentDescription = null, tint = FrameColors.Bg, modifier = Modifier.size(15.dp))
+            }
+            Spacer(Modifier.width(4.dp))
+            Text(
+                if (isExporting) "SAVING..." else "EXPORT",
+                color = FrameColors.Bg,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = 0.7.sp
+            )
+        }
+    }
+}
+
+@Composable
+private fun LabTabBar(activeTab: LabTab, onSelect: (LabTab) -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 6.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly
+    ) {
+        LabTab.entries.forEach { tab ->
+            val selected = tab == activeTab
+            Text(
+                tab.label.uppercase(),
+                color = if (selected) FrameColors.Amber else FrameColors.Muted,
+                fontSize = 10.sp,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                letterSpacing = 0.4.sp,
+                maxLines = 1,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (selected) FrameColors.SurfaceHigh else Color.Transparent)
+                    .clickable { onSelect(tab) }
+                    .padding(horizontal = 7.dp, vertical = 6.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SceneTabPanel(
+    record: CapturedPhotoRecord,
+    sourceBitmap: Bitmap?,
+    sceneAnalysis: SceneAnalysis?,
+    selectedSceneTags: List<SceneTag>,
+    sceneStrength: Float,
+    isAnalyzingScene: Boolean,
+    isProcessingStudio: Boolean,
+    splitCompareEnabled: Boolean,
+    repository: PhotoRepository,
+    context: Context,
+    scope: CoroutineScope,
+    onToggleSplit: () -> Unit,
+    onReset: () -> Unit,
+    onApplySceneDiscrete: (List<SceneTag>, Float) -> Unit,
+    onSceneStrengthLive: (Float) -> Unit,
+    onCommitSliderDrag: () -> Unit,
+    onStudioState: (Boolean, String, Float) -> Unit,
+    onDerivedRecordCreated: (CapturedPhotoRecord, String) -> Unit
+) {
+    val previewCandidates = remember(sceneAnalysis) {
+        val core = listOf(
+            SceneTag.PORTRAIT, SceneTag.LANDSCAPE, SceneTag.FOOD, SceneTag.NIGHT,
+            SceneTag.SUNSET, SceneTag.BACKLIT, SceneTag.DOCUMENT, SceneTag.CLOSE_UP
+        )
+        if (sceneAnalysis != null && sceneAnalysis.tags.isNotEmpty()) {
+            (sceneAnalysis.tags + core).distinct()
+        } else core
+    }
+    var sceneThumbs by remember(record.id, sceneAnalysis) { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
+    LaunchedEffect(sourceBitmap, sceneAnalysis) {
+        val src = sourceBitmap ?: return@LaunchedEffect
+        val an = sceneAnalysis ?: return@LaunchedEffect
+        val generated = withContext(Dispatchers.Default) {
+            val maxE = 180
+            val scale = minOf(1f, maxE.toFloat() / maxOf(src.width, src.height))
+            val mini = Bitmap.createScaledBitmap(
+                src,
+                (src.width * scale).toInt().coerceAtLeast(1),
+                (src.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+            val map = linkedMapOf<String, Bitmap>()
+            map["ORIG"] = mini
+            val autoParams = SceneEnhanceEngine.computeAdaptiveParams(an, an.tags, 0.78f)
+            map["AUTO"] = SceneEnhanceEngine.applyAdaptiveEnhance(mini, autoParams)
+            for (t in previewCandidates.take(8)) {
+                val p = SceneEnhanceEngine.computeAdaptiveParams(an, listOf(t), 0.78f)
+                map[t.name] = SceneEnhanceEngine.applyAdaptiveEnhance(mini, p)
+            }
+            map
+        }
+        val old = sceneThumbs
+        sceneThumbs = generated
+        old.values.distinct().forEach { if (!it.isRecycled && it !in generated.values) it.recycle() }
+    }
+    DisposableEffect(record.id) {
+        onDispose {
+            sceneThumbs.values.distinct().forEach { if (!it.isRecycled) it.recycle() }
+        }
+    }
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column {
+                Text(
+                    if (isAnalyzingScene) "ANALYZING SCENE…"
+                    else if (sceneAnalysis?.isLowConfidence == true) "LOW CONFIDENCE · GENTLE AUTO"
+                    else "DETECTED: ${selectedSceneTags.joinToString(" + ") { it.label.uppercase() }}",
+                    color = if (sceneAnalysis?.isLowConfidence == true) FrameColors.Amber else FrameColors.Mint,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace
+                )
+                sceneAnalysis?.let { a ->
+                    Text(
+                        "Conf ${(a.confidence * 100).toInt()}% · Luma ${(a.brightness * 100).toInt()}% · Noise ${(a.noiseEstimate * 100).toInt()}% · Warm ${String.format(Locale.US, "%+.2f", a.warmth)}",
+                        color = FrameColors.Muted,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
+                }
+            }
+            Text(
+                "ORIGINAL",
+                color = if (sceneStrength < 0.02f) FrameColors.Bg else FrameColors.Cream,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (sceneStrength < 0.02f) FrameColors.Cream else FrameColors.SurfaceHigh)
+                    .clickable(onClick = onReset)
+                    .padding(horizontal = 9.dp, vertical = 5.dp)
+            )
+        }
+
+        if (sceneThumbs.isNotEmpty()) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    ScenePreviewCard("Orig", sceneThumbs["ORIG"], sceneStrength < 0.02f, FrameColors.Cream) {
+                        onApplySceneDiscrete(selectedSceneTags, 0f)
+                    }
+                }
+                item {
+                    val isAuto = sceneAnalysis != null && selectedSceneTags == sceneAnalysis.tags && sceneStrength >= 0.02f
+                    ScenePreviewCard("Auto", sceneThumbs["AUTO"], isAuto, FrameColors.Amber) {
+                        if (sceneAnalysis != null) {
+                            onApplySceneDiscrete(sceneAnalysis.tags, if (sceneStrength < 0.05f) 0.72f else sceneStrength)
+                        }
+                    }
+                }
+                items(previewCandidates.take(8)) { tag ->
+                    val isActive = selectedSceneTags.size == 1 && selectedSceneTags.first() == tag && sceneStrength >= 0.02f
+                    ScenePreviewCard(tag.shortLabel, sceneThumbs[tag.name], isActive, FrameColors.Mint) {
+                        onApplySceneDiscrete(listOf(tag), if (sceneStrength < 0.05f) 0.72f else sceneStrength)
+                    }
+                }
+            }
+        }
+
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(SceneTag.entries) { tag ->
+                val selected = selectedSceneTags.contains(tag)
+                Text(
+                    tag.label,
+                    color = if (selected) FrameColors.Bg else FrameColors.Cream,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) FrameColors.Mint else FrameColors.SurfaceHigh)
+                        .clickable {
+                            val nextTags = if (selected) {
+                                val next = selectedSceneTags - tag
+                                if (next.isEmpty()) listOf(SceneTag.OTHER) else next
+                            } else {
+                                val cleaned = selectedSceneTags.filter { it != SceneTag.OTHER }
+                                if (tag == SceneTag.OTHER) listOf(SceneTag.OTHER)
+                                else (cleaned + tag).takeLast(3)
+                            }
+                            onApplySceneDiscrete(nextTags, if (sceneStrength < 0.05f) 0.72f else sceneStrength)
+                        }
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        LabSlider("Enhance Strength", sceneStrength, 0f..1.0f, onFinished = onCommitSliderDrag, onChange = onSceneStrengthLive)
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StudioActionButton(
+                icon = Icons.Rounded.Compare,
+                title = if (splitCompareEnabled) "SLIDER ON" else "BEFORE / AFTER",
+                subtitle = "Drag split line",
+                enabled = !isProcessingStudio,
+                highlight = splitCompareEnabled,
+                modifier = Modifier.weight(1f),
+                onClick = onToggleSplit
+            )
+            StudioActionButton(
+                icon = Icons.Rounded.AutoAwesome,
+                title = "SAVE ENHANCED",
+                subtitle = "New copy · keeps orig",
+                enabled = !isProcessingStudio && sceneAnalysis != null && sceneStrength > 0.02f,
+                highlight = true,
+                accent = true,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    val an = sceneAnalysis ?: return@StudioActionButton
+                    scope.launch {
+                        onStudioState(true, "Saving Auto Scene Enhanced copy…", -1f)
+                        var src: Bitmap? = null
+                        var out: Bitmap? = null
+                        try {
+                            src = withContext(Dispatchers.IO) { repository.loadScaledBitmap(record.originalPath, maxEdge = 2800) }
+                            if (src != null) {
+                                val params = SceneEnhanceEngine.computeAdaptiveParams(an, selectedSceneTags, sceneStrength)
+                                out = SceneEnhanceEngine.applyAdaptiveEnhance(src, params)
+                                val tagLabel = selectedSceneTags.joinToString("+") { it.shortLabel }
+                                val newRec = repository.saveDerivedEditAsNewRecord(record, out, tagLabel)
+                                onDerivedRecordCreated(newRec, "Saved $tagLabel enhanced copy")
+                            }
+                        } catch (t: Throwable) {
+                            Toast.makeText(context, "Scene enhance failed: ${t.message}", Toast.LENGTH_SHORT).show()
+                        } finally {
+                            src?.recycle()
+                            out?.recycle()
+                            onStudioState(false, "", -1f)
+                        }
+                    }
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun LooksTabPanel(recipe: EditRecipe, onSelectLook: (EditRecipe) -> Unit) {
+    LazyRow(
+        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        items(FilmPresets.all) { look ->
+            val selected = recipe.lookId == look.id
+            Column(
+                modifier = Modifier
+                    .width(88.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(if (selected) FrameColors.SurfaceHigh else FrameColors.Bg)
+                    .border(if (selected) 2.dp else 1.dp, if (selected) FrameColors.Amber else FrameColors.Border, RoundedCornerShape(12.dp))
+                    .clickable {
+                        onSelectLook(
+                            look.recipe.copy(
+                                frameStyle = recipe.frameStyle,
+                                showDateStamp = recipe.showDateStamp,
+                                aspectCrop = recipe.aspectCrop,
+                                seed = recipe.seed
+                            )
+                        )
+                    }
+                    .padding(10.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Box(modifier = Modifier.size(34.dp).background(Color(look.accentHex), CircleShape))
+                Spacer(Modifier.height(10.dp))
+                Text(look.name, color = FrameColors.Cream, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(look.subtitle, color = FrameColors.Muted, fontSize = 9.sp, maxLines = 1)
+            }
+        }
+    }
+}
+
+@Composable
+private fun LightTabPanel(
+    recipe: EditRecipe,
+    onLive: (EditRecipe) -> Unit,
+    onCommit: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+    ) {
+        LabSlider("Exposure", recipe.exposure, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(exposure = it)) }
+        LabSlider("Contrast", recipe.contrast, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(contrast = it)) }
+        LabSlider("Highlights", recipe.highlights, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(highlights = it)) }
+        LabSlider("Shadows", recipe.shadows, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(shadows = it)) }
+        LabSlider("Whites", recipe.whites, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(whites = it)) }
+        LabSlider("Blacks", recipe.blacks, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(blacks = it)) }
+        LabSlider("Fade", recipe.fade, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(fade = it)) }
+        LabSlider("Temperature", recipe.temperature, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(temperature = it)) }
+        LabSlider("Tint", recipe.tint, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(tint = it)) }
+    }
+}
+
+@Composable
+private fun ColorTabPanel(
+    recipe: EditRecipe,
+    onLive: (EditRecipe) -> Unit,
+    onCommit: () -> Unit,
+    onToggleMono: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+    ) {
+        LabSlider("Saturation", recipe.saturation, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(saturation = it)) }
+        LabSlider("Vibrance", recipe.vibrance, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(vibrance = it)) }
+        LabSlider("Shadow Tone", recipe.shadowTint, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(shadowTint = it)) }
+        LabSlider("Highlight Tone", recipe.highlightTint, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(highlightTint = it)) }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Black & White Silver Mix", color = FrameColors.Cream, fontSize = 12.sp)
+            Text(
+                if (recipe.isMonochrome) "ON" else "OFF",
+                color = if (recipe.isMonochrome) FrameColors.Bg else FrameColors.Cream,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .background(if (recipe.isMonochrome) FrameColors.Amber else FrameColors.SurfaceHigh, RoundedCornerShape(8.dp))
+                    .clickable(onClick = onToggleMono)
+                    .padding(horizontal = 14.dp, vertical = 5.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun EffectsTabPanel(
+    recipe: EditRecipe,
+    onLive: (EditRecipe) -> Unit,
+    onCommit: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 16.dp, vertical = 4.dp)
+    ) {
+        LabSlider("Halation (Red Bloom)", recipe.halation, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(halation = it)) }
+        LabSlider("Film Grain", recipe.grain, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(grain = it)) }
+        LabSlider("Glow", recipe.glow, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(glow = it)) }
+        LabSlider("Light Leak", recipe.lightLeak, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(lightLeak = it)) }
+        LabSlider("Vignette", recipe.vignette, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(vignette = it)) }
+        LabSlider("Dust Specks", recipe.dust, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(dust = it)) }
+    }
+}
+
+@Composable
+private fun FrameTabPanel(
+    record: CapturedPhotoRecord,
+    recipe: EditRecipe,
+    onChange: (EditRecipe) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(FrameStyle.entries) { style ->
+                val active = recipe.frameStyle == style
+                Text(
+                    style.label.uppercase(),
+                    color = if (active) FrameColors.Bg else FrameColors.Cream,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (active) FrameColors.Amber else FrameColors.SurfaceHigh)
+                        .clickable { onChange(recipe.copy(frameStyle = style)) }
+                        .padding(horizontal = 14.dp, vertical = 9.dp)
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(if (recipe.showDateStamp) FrameColors.Amber.copy(alpha = 0.2f) else FrameColors.SurfaceHigh)
+                    .border(1.dp, if (recipe.showDateStamp) FrameColors.Amber else FrameColors.Border, RoundedCornerShape(8.dp))
+                    .clickable { onChange(recipe.copy(showDateStamp = !recipe.showDateStamp)) }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(
+                    Icons.Rounded.CalendarToday,
+                    contentDescription = null,
+                    tint = if (recipe.showDateStamp) FrameColors.Amber else FrameColors.Muted,
+                    modifier = Modifier.size(14.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "DATE STAMP",
+                    color = if (recipe.showDateStamp) FrameColors.Amber else FrameColors.Cream,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                AspectRatioMode.entries.forEach { mode ->
+                    val active = recipe.aspectCrop == mode
+                    Text(
+                        mode.label,
+                        color = if (active) FrameColors.Bg else FrameColors.Muted,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .background(if (active) FrameColors.Cream else FrameColors.SurfaceHigh, RoundedCornerShape(6.dp))
+                            .clickable { onChange(recipe.copy(aspectCrop = if (active) null else mode)) }
+                            .padding(horizontal = 8.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+
+        Text(
+            "Specs frame prints: ${record.specs.deviceLabel} · ${record.specs.compactSpecLine}",
+            color = FrameColors.Muted,
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun StudioTabPanel(
+    record: CapturedPhotoRecord,
+    repository: PhotoRepository,
+    context: Context,
+    scope: CoroutineScope,
+    isProcessingStudio: Boolean,
+    sharpenStrength: Float,
+    autoExposureColor: Boolean,
+    portraitBlurStrength: Float,
+    portraitLighting: PortraitLighting,
+    cloudAiEditEnabled: Boolean,
+    onSharpenChange: (Float) -> Unit,
+    onToggleAutoExposure: () -> Unit,
+    onPortraitBlurChange: (Float) -> Unit,
+    onSelectPortraitLighting: (PortraitLighting) -> Unit,
+    onMergeTopFrames: ((String, Float) -> Unit, (Boolean, String?) -> Unit) -> Unit,
+    onOpenSettings: () -> Unit,
+    onRequestCloudConsent: () -> Unit,
+    onStudioState: (Boolean, String, Float) -> Unit,
+    onDerivedRecordCreated: (CapturedPhotoRecord, String) -> Unit
+) {
+    val canMergeHdr = record.burstFrames.size >= 2
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StudioActionButton(
+                icon = Icons.Rounded.HdrPlus,
+                title = "MERGE HDR",
+                subtitle = if (canMergeHdr) "Top ${record.burstFrames.size} frames" else "Burst only",
+                enabled = canMergeHdr && !isProcessingStudio,
+                highlight = canMergeHdr,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    onStudioState(true, "Aligning burst frames…", 0.05f)
+                    onMergeTopFrames(
+                        { label, frac -> onStudioState(true, label, frac) },
+                        { ok, msg ->
+                            onStudioState(false, "", -1f)
+                            Toast.makeText(context, msg ?: if (ok) "Saved merged HDR" else "Merge failed", Toast.LENGTH_SHORT).show()
+                        }
+                    )
+                }
+            )
+            StudioActionButton(
+                icon = Icons.Rounded.Tune,
+                title = "AUTO + SHARP",
+                subtitle = if (autoExposureColor) "WB·CLAHE·USM" else "Sharpen only",
+                enabled = !isProcessingStudio,
+                highlight = true,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    scope.launch {
+                        onStudioState(true, "Enhancing exposure & sharpness…", -1f)
+                        var src: Bitmap? = null
+                        var out: Bitmap? = null
+                        try {
+                            src = withContext(Dispatchers.IO) { repository.loadScaledBitmap(record.originalPath, maxEdge = 2400) }
+                            if (src == null) {
+                                Toast.makeText(context, "Could not load original", Toast.LENGTH_SHORT).show()
+                            } else {
+                                out = OpenCvMergeEngine.autoEnhanceAndSharpen(src, sharpenStrength, autoExposureColor)
+                                val newRec = repository.saveDerivedEditAsNewRecord(record, out, "AUTO")
+                                onDerivedRecordCreated(newRec, "Saved Auto+Sharp as new file")
+                            }
+                        } catch (t: Throwable) {
+                            Toast.makeText(context, "Enhance failed: ${t.message}", Toast.LENGTH_SHORT).show()
+                        } finally {
+                            src?.recycle()
+                            out?.recycle()
+                            onStudioState(false, "", -1f)
+                        }
+                    }
+                }
+            )
+        }
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StudioActionButton(
+                icon = Icons.Rounded.BlurOn,
+                title = "PORTRAIT BLUR",
+                subtitle = "ML Kit bokeh",
+                enabled = !isProcessingStudio,
+                highlight = true,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    scope.launch {
+                        onStudioState(true, "Segmenting subject…", -1f)
+                        var src: Bitmap? = null
+                        var out: Bitmap? = null
+                        try {
+                            src = withContext(Dispatchers.IO) { repository.loadScaledBitmap(record.originalPath, maxEdge = 2000) }
+                            if (src == null) {
+                                Toast.makeText(context, "Could not load original", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val result = PortraitBlurEngine.applyPortraitBlur(src, portraitBlurStrength, portraitLighting)
+                                result.onSuccess { bmp ->
+                                    out = bmp
+                                    val newRec = repository.saveDerivedEditAsNewRecord(record, bmp, "BOKEH-${portraitLighting.shortLabel}")
+                                    onDerivedRecordCreated(newRec, "Saved Portrait (${portraitLighting.label})")
+                                }.onFailure { err ->
+                                    Toast.makeText(context, err.message ?: "No portrait subject detected", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            Toast.makeText(context, "Portrait blur failed: ${t.message}", Toast.LENGTH_SHORT).show()
+                        } finally {
+                            src?.recycle()
+                            out?.recycle()
+                            onStudioState(false, "", -1f)
+                        }
+                    }
+                }
+            )
+            StudioActionButton(
+                icon = Icons.Rounded.AutoAwesome,
+                title = "AI ENHANCE",
+                subtitle = "LiteRT 4× SR",
+                enabled = !isProcessingStudio,
+                highlight = true,
+                accent = true,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    scope.launch {
+                        onStudioState(true, "Starting LiteRT super-res…", 0.02f)
+                        var src: Bitmap? = null
+                        var out: Bitmap? = null
+                        try {
+                            src = withContext(Dispatchers.IO) { repository.loadScaledBitmap(record.originalPath, maxEdge = 1024) }
+                            if (src == null) {
+                                Toast.makeText(context, "Could not load original", Toast.LENGTH_SHORT).show()
+                            } else {
+                                val result = SuperResEngine.enhance(context, src) { label, frac ->
+                                    onStudioState(true, label, frac)
+                                }
+                                result.onSuccess { (bmp, backend) ->
+                                    out = bmp
+                                    val newRec = repository.saveDerivedEditAsNewRecord(record, bmp, "SR4X")
+                                    onDerivedRecordCreated(newRec, "Saved AI Enhance 4× ($backend)")
+                                }.onFailure { err ->
+                                    Toast.makeText(context, "AI Enhance failed: ${err.message}", Toast.LENGTH_LONG).show()
+                                }
+                            }
+                        } catch (t: Throwable) {
+                            Toast.makeText(context, "AI Enhance failed: ${t.message}", Toast.LENGTH_LONG).show()
+                        } finally {
+                            src?.recycle()
+                            out?.recycle()
+                            onStudioState(false, "", -1f)
+                        }
+                    }
+                }
+            )
+        }
+
+        Text("Set tweaks below, then tap AUTO + SHARP or PORTRAIT BLUR to save a new copy:", color = FrameColors.Muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(top = 1.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text("Auto WB & Exposure (CLAHE)", color = FrameColors.Cream, fontSize = 11.sp)
+            Text(
+                if (autoExposureColor) "ON" else "OFF",
+                color = if (autoExposureColor) FrameColors.Bg else FrameColors.Cream,
+                fontSize = 10.sp,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (autoExposureColor) FrameColors.Amber else FrameColors.SurfaceHigh)
+                    .clickable(onClick = onToggleAutoExposure)
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            )
+        }
+
+        LabSlider("Sharpen Strength", sharpenStrength, 0f..1.0f, onChange = onSharpenChange)
+        LabSlider("Portrait Blur", portraitBlurStrength, 0.1f..1.0f, onChange = onPortraitBlurChange)
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(PortraitLighting.entries) { style ->
+                val selected = portraitLighting == style
+                Text(
+                    style.label,
+                    color = if (selected) FrameColors.Bg else FrameColors.Cream,
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (selected) FrameColors.Mint else FrameColors.SurfaceHigh)
+                        .clickable { onSelectPortraitLighting(style) }
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                )
+            }
+        }
+
+        StudioActionButton(
+            icon = Icons.Rounded.CloudUpload,
+            title = "CLOUD AI EDIT",
+            subtitle = if (cloudAiEditEnabled) "Gemini · asks consent first" else "Off by default · tap for Settings",
+            enabled = !isProcessingStudio,
+            highlight = cloudAiEditEnabled,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = {
+                if (!cloudAiEditEnabled) {
+                    Toast.makeText(context, "Enable Cloud AI Edit in Settings first (optional)", Toast.LENGTH_SHORT).show()
+                    onOpenSettings()
+                } else {
+                    onRequestCloudConsent()
+                }
+            }
+        )
+
+        Text("Offline on-device · Originals always preserved as separate files", color = FrameColors.Muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
+    }
+}
+
+@Composable
 private fun LabSlider(
     label: String,
     value: Float,
@@ -1451,16 +1440,8 @@ private fun LabSlider(
     onFinished: (() -> Unit)? = null,
     onChange: (Float) -> Unit
 ) {
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        verticalAlignment = Alignment.CenterVertically
-    ) {
-        Text(
-            label,
-            color = FrameColors.Cream,
-            fontSize = 11.sp,
-            modifier = Modifier.width(116.dp)
-        )
+    Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(label, color = FrameColors.Cream, fontSize = 11.sp, modifier = Modifier.width(116.dp))
         Slider(
             value = value,
             onValueChange = onChange,
@@ -1533,21 +1514,8 @@ private fun StudioActionButton(
         )
         Spacer(Modifier.width(8.dp))
         Column {
-            Text(
-                title,
-                color = fg,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-                maxLines = 1
-            )
-            Text(
-                subtitle,
-                color = subColor,
-                fontSize = 9.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1
-            )
+            Text(title, color = fg, fontSize = 10.sp, fontWeight = FontWeight.Bold, letterSpacing = 0.5.sp, maxLines = 1)
+            Text(subtitle, color = subColor, fontSize = 9.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
         }
     }
 }
@@ -1566,11 +1534,7 @@ private fun ScenePreviewCard(
             .width(56.dp)
             .clip(RoundedCornerShape(8.dp))
             .background(if (selected) accent.copy(alpha = 0.16f) else FrameColors.SurfaceHigh)
-            .border(
-                width = if (selected) 2.dp else 1.dp,
-                color = if (selected) accent else FrameColors.Border,
-                shape = RoundedCornerShape(8.dp)
-            )
+            .border(if (selected) 2.dp else 1.dp, if (selected) accent else FrameColors.Border, RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
             .padding(2.dp)
     ) {
@@ -1579,18 +1543,10 @@ private fun ScenePreviewCard(
                 bitmap = bitmap.asImageBitmap(),
                 contentDescription = label,
                 contentScale = ContentScale.Crop,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                modifier = Modifier.fillMaxWidth().height(52.dp).clip(RoundedCornerShape(6.dp))
             )
         } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .background(FrameColors.Bg, RoundedCornerShape(6.dp))
-            )
+            Box(modifier = Modifier.fillMaxWidth().height(52.dp).background(FrameColors.Bg, RoundedCornerShape(6.dp)))
         }
         Spacer(Modifier.height(2.dp))
         Text(
