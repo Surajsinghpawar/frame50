@@ -213,8 +213,10 @@ object OfflineFrameAi {
         // Compute exact AI focal point (eyes of largest face OR sharpest salient cluster inside targetBox)
         val focusMetrics = analyzeFocusGrid(frame, base.targetBox)
         val primaryFace = faces.maxByOrNull { it.box.width * it.box.height }
-        // Suppress bogus "SKY · Symmetry · REFOCUS 0%" suggestions when lens is covered / pitch dark
-        if (focusMetrics.meanLuma < 0.06f && primaryFace == null) return null
+        // Suppress bogus "SKY / MONOCHROME · Leading Lines · REFOCUS" on covered / noisy dark-desk frames
+        if (primaryFace == null && (focusMetrics.meanLuma < 0.06f || (iso >= 12800 && focusMetrics.meanLuma < 0.16f))) {
+            return null
+        }
         val focusX = primaryFace?.eyeCenterX ?: focusMetrics.peakX
         val focusY = primaryFace?.eyeCenterY ?: focusMetrics.peakY
 

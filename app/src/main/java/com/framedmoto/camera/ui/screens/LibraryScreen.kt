@@ -184,7 +184,7 @@ fun LibraryScreen(
                         letterSpacing = 1.2.sp
                     )
                     Text(
-                        "${records.size} non-destructive originals · hold to select",
+                        "${records.size} non-destructive ${if (records.size == 1) "original" else "originals"} · hold to select",
                         color = FrameColors.Muted,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace
@@ -593,6 +593,8 @@ private fun LibraryTile(
                 fontWeight = FontWeight.Bold
             )
             val lookBadge = when (record.recipe.lookId) {
+                "natural" -> "NAT"
+                "gold200" -> "G200"
                 "ai_clean" -> "PRO"
                 "ai_cine" -> "CINE"
                 else -> record.recipe.lookId.uppercase().take(5)

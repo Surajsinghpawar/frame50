@@ -824,10 +824,15 @@ private fun ViewfinderOverlayCanvas(
         val box = lockedBox ?: autoBox
         if (box != null) {
             val isLocked = lockedBox != null
-            val l = box.left * fullW
-            val t = box.top * fullH
-            val r = box.right * fullW
-            val b = box.bottom * fullH
+            val rawL = box.left * fullW
+            val rawT = box.top * fullH
+            val rawR = box.right * fullW
+            val rawB = box.bottom * fullH
+            // Clamp drawn composition brackets cleanly inside the visible aspect crop matte
+            val l = if (isLocked) rawL else rawL.coerceIn(cropL + 4f, cropR - 44f)
+            val t = if (isLocked) rawT else rawT.coerceIn(cropT + 4f, cropB - 44f)
+            val r = if (isLocked) rawR else rawR.coerceIn(l + 40f, cropR - 4f)
+            val b = if (isLocked) rawB else rawB.coerceIn(t + 40f, cropB - 4f)
             val corner = min(r - l, b - t) * (if (isLocked) 0.18f else 0.14f)
             val c = when {
                 isLocked && isAligned -> FrameColors.Mint
