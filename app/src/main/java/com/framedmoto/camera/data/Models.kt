@@ -280,7 +280,16 @@ data class ScanResult(
     val panDeltaY: Float = 0f,
     val zoomHintLabel: String? = null,
     val framingAction: String? = null,
-    val detectedByObjectModel: Boolean = false
+    val detectedByObjectModel: Boolean = false,
+    val smartScenario: String? = null,
+    val shortHint: String? = null,
+    val isGuideReady: Boolean = false,
+    val showTargetFrame: Boolean = true,
+    val guideActionLabel: String? = null,
+    val guideActionType: String? = null,
+    val guideArrowX: Float = 0f,
+    val guideArrowY: Float = 0f,
+    val digitalZoomWarning: String? = null
 )
 
 data class TrackingState(

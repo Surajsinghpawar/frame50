@@ -17,8 +17,8 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 34
-        versionName = "2.19.0-neural-dce"
+        versionCode = 35
+        versionName = "2.20.0-smart-frame-guide"
 
         vectorDrawables {
             useSupportLibrary = true

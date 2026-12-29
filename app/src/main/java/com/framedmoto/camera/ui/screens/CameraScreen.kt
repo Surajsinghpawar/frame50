@@ -39,6 +39,7 @@ import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.AutoAwesome
+import androidx.compose.material.icons.rounded.CenterFocusStrong
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CropFree
 import androidx.compose.material.icons.rounded.FlashAuto
@@ -151,6 +152,8 @@ fun CameraScreen(
     onSetPortraitFStop: (Float) -> Unit = {},
     onSelectPortraitLighting: (PortraitLighting) -> Unit = {},
     onApplyAutoSuggestion: () -> Unit = {},
+    onToggleSmartGuide: () -> Unit = {},
+    onSmartGuideAction: (ScanResult) -> Unit = {},
     onUndoCamera: () -> Unit = {},
     onRedoCamera: () -> Unit = {},
     onToggleAeAfLock: () -> Unit = {},
@@ -203,6 +206,13 @@ fun CameraScreen(
         if (focusIndicator != null) {
             delay(2800L)
             focusIndicator = null
+        }
+    }
+
+    // Light one-shot haptic vibration when Smart Frame Guide transitions to READY (green)
+    LaunchedEffect(state.guideReadyPulseId) {
+        if (state.guideReadyPulseId > 0 && state.settings.hapticsEnabled) {
+            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
         }
     }
 
@@ -365,6 +375,7 @@ fun CameraScreen(
                 ViewfinderRightRail(
                     state = state,
                     showPoseDrawer = showPoseDrawer,
+                    onToggleSmartGuide = onToggleSmartGuide,
                     onToggleDrawFrame = onToggleDrawFrame,
                     onTogglePoseDrawer = {
                         showPoseDrawer = !showPoseDrawer
@@ -404,6 +415,7 @@ fun CameraScreen(
 
                 val showAutoCard = state.scanResult == null &&
                     state.autoSuggestion != null &&
+                    !state.autoSuggestion.shortHint.isNullOrBlank() &&
                     state.settings.autoOfflineSceneSuggestEnabled &&
                     state.timerCountdownSec == 0 &&
                     focusIndicator == null &&
@@ -416,7 +428,7 @@ fun CameraScreen(
                     effCurLens = effCurLens,
                     currentZoomRatio = state.currentZoomRatio,
                     isPortraitMode = state.captureMode == CaptureMode.PORTRAIT,
-                    onApplyAutoSuggestion = onApplyAutoSuggestion,
+                    onSmartGuideAction = { sug -> onSmartGuideAction(sug) },
                     onFocusAiSubject = onFocusAiSubject
                 )
 
@@ -822,10 +834,16 @@ private fun ViewfinderOverlayCanvas(
         }
 
         val activeScan = state.scanResult ?: state.autoSuggestion
+        val isGuideReady = activeScan?.isGuideReady == true
+        val guideFrameColor = if (isGuideReady) FrameColors.Mint else FrameColors.Cream.copy(alpha = 0.90f)
         val readinessColor = readinessColorFor(activeScan?.readiness)
         val lockedBox = state.trackingState?.activeBox ?: state.scanResult?.targetBox
-        val autoBox = if (lockedBox == null && state.settings.autoOfflineSceneSuggestEnabled && !state.drawFrameMode) {
-            state.autoSuggestion?.targetBox
+        val autoBox = if (lockedBox == null &&
+            state.settings.autoOfflineSceneSuggestEnabled &&
+            !state.drawFrameMode &&
+            state.autoSuggestion?.showTargetFrame == true
+        ) {
+            state.autoSuggestion.targetBox
         } else null
         val box = lockedBox ?: autoBox
         if (box != null) {
@@ -840,10 +858,11 @@ private fun ViewfinderOverlayCanvas(
             val r = if (isLocked) rawR else rawR.coerceIn(l + 40f, cropR - 4f)
             val b = if (isLocked) rawB else rawB.coerceIn(t + 40f, cropB - 4f)
             val corner = min(r - l, b - t) * (if (isLocked) 0.18f else 0.15f)
+            // White target frame while adjusting, Green (Mint) when READY
             val c = when {
                 isLocked && isAligned -> FrameColors.Mint
                 isLocked -> readinessColor
-                else -> readinessColor.copy(alpha = 0.88f)
+                else -> guideFrameColor
             }
 
             // Dashed "How to Frame" ghost target / zoom-crop preview box when repositioning or zooming helps
@@ -904,12 +923,13 @@ private fun ViewfinderOverlayCanvas(
         }
 
         if (activeScan != null && !state.drawFrameMode && focusIndicator == null) {
-            val showFocus = state.scanResult != null || state.settings.autoOfflineSceneSuggestEnabled
+            val showFocus = state.scanResult != null ||
+                (state.settings.autoOfflineSceneSuggestEnabled && activeScan.showTargetFrame)
             if (showFocus) {
                 val fx = (activeScan.focusX * fullW).coerceIn(cropL + 16f, cropR - 16f)
                 val fy = (activeScan.focusY * fullH).coerceIn(cropT + 16f, cropB - 16f)
                 val focused = activeScan.isSubjectInFocus
-                val fc = if (state.scanResult != null && isAligned) FrameColors.Mint else readinessColor
+                val fc = if ((state.scanResult != null && isAligned) || isGuideReady) FrameColors.Mint else FrameColors.Cream.copy(alpha = 0.92f)
                 val ringR = if (focused) 14f else 22f
                 val tickLen = if (focused) 7f else 10f
                 val fStroke = if (focused) 2.2f else 3.2f
@@ -1045,6 +1065,21 @@ private fun BoxScope.ViewfinderTelemetryOverlay(
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             )
         }
+        activeLens?.let { lens ->
+            if (Edge50UltraProfile.isBeyondOpticalZoom(state.currentZoomRatio, lens.kind.isFront)) {
+                Row(
+                    modifier = Modifier
+                        .background(FrameColors.OverlayDark.copy(alpha = 0.88f), RoundedCornerShape(8.dp))
+                        .border(0.8.dp, FrameColors.Amber.copy(alpha = 0.72f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = FrameColors.Amber, modifier = Modifier.size(11.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Digital zoom · May lose detail", color = FrameColors.Amber, fontSize = 8.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+                }
+            }
+        }
         state.shakeWarning?.let { warn ->
             Row(
                 modifier = Modifier
@@ -1078,6 +1113,7 @@ private fun BoxScope.ViewfinderTelemetryOverlay(
 private fun BoxScope.ViewfinderRightRail(
     state: CameraUiState,
     showPoseDrawer: Boolean,
+    onToggleSmartGuide: () -> Unit,
     onToggleDrawFrame: () -> Unit,
     onTogglePoseDrawer: () -> Unit,
     onToggleMacro: () -> Unit,
@@ -1095,6 +1131,19 @@ private fun BoxScope.ViewfinderRightRail(
             .padding(4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
+        IconButton(
+            onClick = onToggleSmartGuide,
+            modifier = Modifier
+                .size(38.dp)
+                .background(if (state.settings.autoOfflineSceneSuggestEnabled) FrameColors.Mint.copy(alpha = 0.22f) else Color.Transparent, CircleShape)
+        ) {
+            Icon(
+                Icons.Rounded.CenterFocusStrong,
+                contentDescription = "Toggle Smart Frame Guide",
+                tint = if (state.settings.autoOfflineSceneSuggestEnabled) FrameColors.Mint else FrameColors.Muted,
+                modifier = Modifier.size(19.dp)
+            )
+        }
         IconButton(
             onClick = onToggleDrawFrame,
             modifier = Modifier
@@ -1399,7 +1448,7 @@ private fun BoxScope.AutoSuggestOverlay(
     effCurLens: LensKind,
     currentZoomRatio: Float,
     isPortraitMode: Boolean,
-    onApplyAutoSuggestion: () -> Unit,
+    onSmartGuideAction: (ScanResult) -> Unit,
     onFocusAiSubject: () -> Unit
 ) {
     AnimatedVisibility(
@@ -1408,88 +1457,62 @@ private fun BoxScope.AutoSuggestOverlay(
         exit = fadeOut(),
         modifier = Modifier
             .align(Alignment.BottomCenter)
-            .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 8.dp)
+            .padding(horizontal = 14.dp, vertical = 10.dp)
     ) {
         suggestion?.let { sug ->
-            val lensHint = resolveLensSwitchHint(
-                scan = sug,
-                effCurLens = effCurLens,
-                currentZoomRatio = currentZoomRatio,
-                isPortraitMode = isPortraitMode
-            )
-            val sugColor = readinessColorFor(sug.readiness)
+            val hintText = sug.shortHint ?: return@let
+            val ready = sug.isGuideReady
+            val accent = if (ready) FrameColors.Mint else FrameColors.Cream
+            val arrow = when {
+                abs(sug.guideArrowX) > abs(sug.guideArrowY) && sug.guideArrowX > 0.12f -> "→ "
+                abs(sug.guideArrowX) > abs(sug.guideArrowY) && sug.guideArrowX < -0.12f -> "← "
+                sug.guideArrowY > 0.12f -> "↓ "
+                sug.guideArrowY < -0.12f -> "↑ "
+                else -> ""
+            }
+            val actionLabel = sug.guideActionLabel ?: if (
+                UniversalObjectDetector.needsLensOrZoomSwitch(effCurLens, currentZoomRatio, sug.recommendedLens, sug.recommendedZoomRatio)
+            ) {
+                resolveLensSwitchHint(sug, effCurLens, currentZoomRatio, isPortraitMode).shortLabel
+            } else null
+
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(FrameColors.OverlayDark.copy(alpha = 0.84f))
-                    .border(0.9.dp, sugColor.copy(alpha = 0.72f), RoundedCornerShape(14.dp))
-                    .clickable(onClick = onApplyAutoSuggestion)
-                    .padding(horizontal = 11.dp, vertical = 8.dp),
+                    .clip(CircleShape)
+                    .background(FrameColors.OverlayDark.copy(alpha = 0.88f))
+                    .border(1.1.dp, accent.copy(alpha = if (ready) 0.95f else 0.72f), CircleShape)
+                    .padding(start = 12.dp, end = if (actionLabel != null) 6.dp else 12.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Text(
-                            "${sug.readiness.label} ${sug.readinessScore}%",
-                            color = FrameColors.Bg,
-                            fontSize = 8.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(sugColor)
-                                .padding(horizontal = 5.dp, vertical = 1.dp)
-                        )
-                        Text(
-                            "${sug.subjectLabel.uppercase()} · ${sug.framingAction ?: sug.compositionRule}",
-                            color = sugColor,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Spacer(Modifier.height(2.dp))
-                    Text(sug.instruction, color = FrameColors.Cream, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(accent)
+                )
+                Text(
+                    "$arrow$hintText",
+                    color = accent,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (actionLabel != null) {
                     Text(
-                        if (sug.isSubjectInFocus) "FOCUS" else "FOCUS NOW",
-                        color = if (sug.isSubjectInFocus) sugColor else FrameColors.Bg,
-                        fontSize = 9.5.sp,
+                        actionLabel,
+                        color = FrameColors.Bg,
+                        fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (sug.isSubjectInFocus) sugColor.copy(alpha = 0.16f) else sugColor)
-                            .border(0.8.dp, sugColor.copy(alpha = 0.72f), RoundedCornerShape(8.dp))
-                            .clickable(onClick = onFocusAiSubject)
-                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                            .clip(CircleShape)
+                            .background(if (ready) FrameColors.Mint else FrameColors.Amber)
+                            .clickable { onSmartGuideAction(sug) }
+                            .padding(horizontal = 10.dp, vertical = 4.dp)
                     )
-                    if (lensHint.needsSwitch) {
-                        Text(
-                            lensHint.shortLabel,
-                            color = FrameColors.Bg,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(FrameColors.Amber)
-                                .clickable(onClick = onApplyAutoSuggestion)
-                                .padding(horizontal = 8.dp, vertical = 5.dp)
-                        )
-                    }
                 }
             }
         }

@@ -484,8 +484,13 @@ object UniversalObjectDetector {
     /**
      * Picks the best hero object bounding box from ML Kit Object Detection candidates,
      * rejecting giant full-frame wall/background boxes and tiny edge specks.
+     * Priority #1: if [preferredPoint] (user tap) is provided, pick the object containing
+     * or closest to that tapped point first.
      */
-    fun pickBestObjectCandidate(candidates: List<CandidateObject>): CandidateObject? {
+    fun pickBestObjectCandidate(
+        candidates: List<CandidateObject>,
+        preferredPoint: Pair<Float, Float>? = null
+    ): CandidateObject? {
         if (candidates.isEmpty()) return null
         val filtered = candidates.filter { c ->
             val area = c.box.width * c.box.height
@@ -495,6 +500,18 @@ object UniversalObjectDetector {
             candidates.filter { it.box.width * it.box.height >= 0.015f }
         }
         if (filtered.isEmpty()) return null
+
+        if (preferredPoint != null) {
+            val (tx, ty) = preferredPoint
+            val containing = filtered.filter { tx in it.box.left..it.box.right && ty in it.box.top..it.box.bottom }
+            if (containing.isNotEmpty()) {
+                return containing.minByOrNull { it.box.width * it.box.height } // tightest box at tap!
+            }
+            val nearest = filtered.minByOrNull { hypot(it.box.centerX - tx, it.box.centerY - ty) }
+            if (nearest != null && hypot(nearest.box.centerX - tx, nearest.box.centerY - ty) <= 0.22f) {
+                return nearest
+            }
+        }
 
         return filtered.maxByOrNull { c ->
             val area = c.box.width * c.box.height

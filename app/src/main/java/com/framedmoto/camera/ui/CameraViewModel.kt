@@ -93,7 +93,9 @@ data class CameraUiState(
     val activePose: PoseGuide? = null,
     val poseOpacity: Float = 0.55f,
     val rollDeg: Float = 0f,
+    val pitchDeg: Float = 0f,
     val isLevel: Boolean = true,
+    val guideReadyPulseId: Int = 0,
     val isCapturing: Boolean = false,
     val isRecordingVideo: Boolean = false,
     val isVideoPaused: Boolean = false,
@@ -152,6 +154,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var autoSuggestTick: Int = 0
     private var lastAiAutoFocusMs: Long = 0L
     private var lastManualTapMs: Long = 0L
+    private var tappedSubjectPoint: Pair<Float, Float>? = null
+    private var lastCenterX: Float? = null
+    private var lastCenterY: Float? = null
+    private val hintSmoother = com.framedmoto.camera.vision.SmartFrameGuideEngine.HintSmoother()
 
     private data class CameraSnapshot(
         val lensKind: LensKind,
@@ -166,8 +172,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private val recordUndoStack = ArrayDeque<CapturedPhotoRecord>()
     private val recordRedoStack = ArrayDeque<CapturedPhotoRecord>()
 
-    private val levelSensor = LevelSensorManager(application) { roll, _, level ->
-        _state.update { it.copy(rollDeg = roll, isLevel = level) }
+    private val levelSensor = LevelSensorManager(application) { roll, pitch, level ->
+        _state.update { it.copy(rollDeg = roll, pitchDeg = pitch, isLevel = level) }
     }
 
     init {
@@ -540,6 +546,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         autoSuggestTick++
                         val yuvFrame = awaitLiveAnalysisFrame()
                         val isPort = s.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT
+                        val tapNow = if (System.currentTimeMillis() - lastManualTapMs <= 12_000L) tappedSubjectPoint else null
+                        val velXNow = s.autoSuggestion?.let { prev -> (prev.targetBox.centerX - (lastCenterX ?: prev.targetBox.centerX)) } ?: 0f
+                        val velYNow = s.autoSuggestion?.let { prev -> (prev.targetBox.centerY - (lastCenterY ?: prev.targetBox.centerY)) } ?: 0f
                         val raw = if (yuvFrame != null) {
                             com.framedmoto.camera.vision.OfflineFrameAi.analyzeLiveFrame(
                                 analysis = yuvFrame,
@@ -551,7 +560,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 runImageLabeler = runLabeler,
                                 isPortraitMode = isPort,
                                 minZoom = minZ,
-                                maxZoom = maxZ
+                                maxZoom = maxZ,
+                                captureMode = s.captureMode,
+                                pitchDeg = s.pitchDeg,
+                                liveFocusDist = cameraController.lastObservedFocusDist,
+                                minFocusDist = activeLensNow?.minFocusDistance ?: 0f,
+                                tappedPoint = tapNow,
+                                velX = velXNow,
+                                velY = velYNow
                             )
                         } else {
                             val bmp = runCatching { tv.getBitmap(240, 320) }.getOrNull()
@@ -567,7 +583,14 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                         runImageLabeler = runLabeler,
                                         isPortraitMode = isPort,
                                         minZoom = minZ,
-                                        maxZoom = maxZ
+                                        maxZoom = maxZ,
+                                        captureMode = s.captureMode,
+                                        pitchDeg = s.pitchDeg,
+                                        liveFocusDist = cameraController.lastObservedFocusDist,
+                                        minFocusDist = activeLensNow?.minFocusDistance ?: 0f,
+                                        tappedPoint = tapNow,
+                                        velX = velXNow,
+                                        velY = velYNow
                                     )
                                 } finally {
                                     bmp.recycle()
@@ -575,13 +598,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             } else null
                         }
                         if (raw != null) {
-                            // Snap immediately on new subject (low IoU) or source change; EMA glide otherwise
+                            // Track frame-to-frame motion velocity when staying on the same subject
                             val prevSug = s.autoSuggestion
                             val sameSubject = prevSug != null &&
                                 prevSug.source == raw.source &&
                                 com.framedmoto.camera.vision.UniversalObjectDetector.iou(
                                     prevSug.targetBox, raw.targetBox
                                 ) >= 0.42f
+                            lastCenterX = if (sameSubject) prevSug.targetBox.centerX else raw.targetBox.centerX
+                            lastCenterY = if (sameSubject) prevSug.targetBox.centerY else raw.targetBox.centerY
+
                             val smoothBox = if (sameSubject) {
                                 val prevBox = prevSug.targetBox
                                 val a = 0.50f
@@ -619,22 +645,39 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 runLabeler || !sameSubject -> raw.subjectLabel
                                 else -> prevSug.subjectLabel
                             }
-                            val keptTip = if (keptSubject != raw.subjectLabel && keptSubject.isNotBlank()) {
-                                raw.instruction.replace(raw.subjectLabel, keptSubject)
-                            } else raw.instruction
+                            val nowMs = System.currentTimeMillis()
+                            val scenarioEnum = runCatching {
+                                com.framedmoto.camera.vision.SmartFrameGuideEngine.SmartScenario.valueOf(raw.smartScenario ?: "UNKNOWN")
+                            }.getOrDefault(com.framedmoto.camera.vision.SmartFrameGuideEngine.SmartScenario.UNKNOWN)
+                            val smoothed = hintSmoother.update(
+                                com.framedmoto.camera.vision.SmartFrameGuideEngine.SmartGuideOutput(
+                                    scenario = scenarioEnum,
+                                    showFrame = raw.showTargetFrame,
+                                    targetFrame = smoothIdeal ?: smoothBox,
+                                    shortHint = raw.shortHint.orEmpty(),
+                                    arrowDx = raw.guideArrowX,
+                                    arrowDy = raw.guideArrowY,
+                                    isReady = raw.isGuideReady
+                                ),
+                                nowMs = nowMs
+                            )
                             suggestion = raw.copy(
                                 targetBox = smoothBox,
                                 idealBox = smoothIdeal,
                                 focusX = smoothFocusX,
                                 focusY = smoothFocusY,
                                 subjectLabel = keptSubject,
-                                instruction = keptTip,
+                                shortHint = smoothed.hint.ifBlank { null },
+                                instruction = smoothed.hint.ifBlank { raw.instruction },
+                                isGuideReady = smoothed.isReady,
                                 aiLabels = keptLabels
                             )
+                            if (smoothed.justBecameReady) {
+                                _state.update { it.copy(guideReadyPulseId = it.guideReadyPulseId + 1) }
+                            }
 
                             // Gentle rate-limited Smart Auto-Focus when AI subject is out of focus
                             // Never steal focus from a recent manual user tap (6s cooldown).
-                            val nowMs = System.currentTimeMillis()
                             if (!raw.isSubjectInFocus &&
                                 !s.aeAfLocked &&
                                 s.manualFocusNormalized == null &&
@@ -1100,7 +1143,50 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun triggerTapToFocus(normX: Float, normY: Float) {
         lastManualTapMs = System.currentTimeMillis()
+        tappedSubjectPoint = normX.coerceIn(0.02f, 0.98f) to normY.coerceIn(0.02f, 0.98f)
+        hintSmoother.reset()
         cameraController.triggerTapToFocus(normX, normY)
+    }
+
+    fun toggleSmartFrameGuide() {
+        val next = !_state.value.settings.autoOfflineSceneSuggestEnabled
+        val updated = _state.value.settings.copy(autoOfflineSceneSuggestEnabled = next)
+        settingsStore.save(updated)
+        if (!next) {
+            hintSmoother.reset()
+            tappedSubjectPoint = null
+        }
+        _state.update {
+            it.copy(
+                settings = updated,
+                autoSuggestion = if (!next) null else it.autoSuggestion
+            )
+        }
+        showBanner(if (next) "Smart Frame Guide ON" else "Smart Frame Guide OFF (grid only)")
+    }
+
+    fun handleSmartGuideAction(scan: ScanResult) {
+        when (scan.guideActionType) {
+            "ZOOM_TO_FIT", "ZOOM_2X" -> {
+                pushCameraSnapshot()
+                val targetZ = scan.recommendedZoomRatio
+                if (_state.value.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT &&
+                    _state.value.activeLens?.kind?.isFront != true
+                ) {
+                    setZoomRatio(targetZ)
+                } else if (targetZ >= 0.5f && _state.value.activeLens?.kind?.isFront != true) {
+                    setZoomRatio(targetZ)
+                }
+                showBanner("Zoomed to ${String.format(java.util.Locale.US, "%.1f×", targetZ)}")
+            }
+            "ENABLE_HDR" -> selectCaptureMode(com.framedmoto.camera.data.CaptureMode.ULTRA_HDR)
+            "TAP_SKY" -> {
+                triggerTapToFocus(0.5f, 0.22f)
+                showBanner("Metered sky")
+            }
+            "SWITCH_NIGHT" -> selectCaptureMode(com.framedmoto.camera.data.CaptureMode.NIGHT)
+            else -> applyAutoSuggestion()
+        }
     }
 
     fun onPinchZoom(scaleFactor: Float) {
@@ -1249,6 +1335,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun clearScan() {
         stopTrackingLoop()
         tracker.reset()
+        hintSmoother.reset()
+        tappedSubjectPoint = null
+        lastCenterX = null
+        lastCenterY = null
         _state.update { it.copy(scanResult = null, trackingState = null, autoSuggestion = null) }
     }
 

@@ -132,7 +132,14 @@ object OfflineFrameAi {
         runImageLabeler: Boolean = true,
         isPortraitMode: Boolean = false,
         minZoom: Float = 0.5f,
-        maxZoom: Float = 10.0f
+        maxZoom: Float = 10.0f,
+        captureMode: CaptureMode = if (isPortraitMode) CaptureMode.PORTRAIT else CaptureMode.PHOTO,
+        pitchDeg: Float = 0f,
+        liveFocusDist: Float = 0f,
+        minFocusDist: Float = 0f,
+        tappedPoint: Pair<Float, Float>? = null,
+        velX: Float = 0f,
+        velY: Float = 0f
     ): ScanResult? = withContext(Dispatchers.Default) {
         // Fast Y-plane darkness pre-check: skip ML Kit neural inference on pocket/covered frames
         if (analysis.estimateMeanLuma() < 0.045f) return@withContext null
@@ -167,8 +174,13 @@ object OfflineFrameAi {
             )
         }
 
-        val bestObject = if (faces.isEmpty()) {
-            UniversalObjectDetector.pickBestObjectCandidate(objects)
+        // Subject priority #1: tapped point first, #2: faces, #3: most prominent object
+        val tappedFace = if (tappedPoint != null) {
+            val (tx, ty) = tappedPoint
+            faces.firstOrNull { tx in it.box.left..it.box.right && ty in it.box.top..it.box.bottom }
+        } else null
+        val bestObject = if (tappedFace == null && (tappedPoint != null || faces.isEmpty())) {
+            UniversalObjectDetector.pickBestObjectCandidate(objects, preferredPoint = tappedPoint)
         } else null
 
         val smallBmp = analysis.toUprightBitmap(240, 320)
@@ -186,7 +198,15 @@ object OfflineFrameAi {
                 runCropLabeler = runImageLabeler,
                 isPortraitMode = isPortraitMode,
                 minZoom = minZoom,
-                maxZoom = maxZoom
+                maxZoom = maxZoom,
+                captureMode = captureMode,
+                pitchDeg = pitchDeg,
+                liveFocusDist = liveFocusDist,
+                minFocusDist = minFocusDist,
+                tappedPoint = tappedPoint,
+                tappedFace = tappedFace,
+                velX = velX,
+                velY = velY
             )
         } finally {
             if (!smallBmp.isRecycled) smallBmp.recycle()
@@ -207,7 +227,14 @@ object OfflineFrameAi {
         runImageLabeler: Boolean = true,
         isPortraitMode: Boolean = false,
         minZoom: Float = 0.5f,
-        maxZoom: Float = 10.0f
+        maxZoom: Float = 10.0f,
+        captureMode: CaptureMode = if (isPortraitMode) CaptureMode.PORTRAIT else CaptureMode.PHOTO,
+        pitchDeg: Float = 0f,
+        liveFocusDist: Float = 0f,
+        minFocusDist: Float = 0f,
+        tappedPoint: Pair<Float, Float>? = null,
+        velX: Float = 0f,
+        velY: Float = 0f
     ): ScanResult? = withContext(Dispatchers.Default) {
         val (faces, objects, fullLabels) = coroutineScope {
             val facesDeferred = async {
@@ -227,8 +254,12 @@ object OfflineFrameAi {
                 labelsDeferred?.await() ?: emptyList()
             )
         }
-        val bestObject = if (faces.isEmpty()) {
-            UniversalObjectDetector.pickBestObjectCandidate(objects)
+        val tappedFace = if (tappedPoint != null) {
+            val (tx, ty) = tappedPoint
+            faces.firstOrNull { tx in it.box.left..it.box.right && ty in it.box.top..it.box.bottom }
+        } else null
+        val bestObject = if (tappedFace == null && (tappedPoint != null || faces.isEmpty())) {
+            UniversalObjectDetector.pickBestObjectCandidate(objects, preferredPoint = tappedPoint)
         } else null
 
         scoreWithSignals(
@@ -244,7 +275,15 @@ object OfflineFrameAi {
             runCropLabeler = runImageLabeler,
             isPortraitMode = isPortraitMode,
             minZoom = minZoom,
-            maxZoom = maxZoom
+            maxZoom = maxZoom,
+            captureMode = captureMode,
+            pitchDeg = pitchDeg,
+            liveFocusDist = liveFocusDist,
+            minFocusDist = minFocusDist,
+            tappedPoint = tappedPoint,
+            tappedFace = tappedFace,
+            velX = velX,
+            velY = velY
         )
     }
 
@@ -269,17 +308,33 @@ object OfflineFrameAi {
         runCropLabeler: Boolean,
         isPortraitMode: Boolean,
         minZoom: Float,
-        maxZoom: Float
+        maxZoom: Float,
+        captureMode: CaptureMode = if (isPortraitMode) CaptureMode.PORTRAIT else CaptureMode.PHOTO,
+        pitchDeg: Float = 0f,
+        liveFocusDist: Float = 0f,
+        minFocusDist: Float = 0f,
+        tappedPoint: Pair<Float, Float>? = null,
+        tappedFace: FaceHint? = null,
+        velX: Float = 0f,
+        velY: Float = 0f
     ): ScanResult? {
-        val effMode = if (isPortraitMode) CaptureMode.PORTRAIT else CaptureMode.PHOTO
+        val effMode = captureMode
+        // If user tapped a non-face region and ML Kit found a matching object, prioritize that object;
+        // if ML Kit found neither face nor object at the tap point, still focus & frame gently on the tap point.
+        val prioritizeTappedObj = tappedPoint != null && tappedFace == null && bestObject != null
+        val faceBoxesForScan = when {
+            tappedFace != null -> listOf(tappedFace.box)
+            prioritizeTappedObj -> emptyList()
+            else -> faces.map { it.box }
+        }
         val base = CompositionScanner.scanLiveWithFaces(
             frame = frame,
             currentLens = currentLens,
             currentZoomRatio = currentZoomRatio,
-            faceBoxes = faces.map { it.box },
+            faceBoxes = faceBoxesForScan,
             isPortraitMode = isPortraitMode,
             aiLabels = fullLabels.map { it.first },
-            detectedObject = bestObject,
+            detectedObject = if (prioritizeTappedObj || faceBoxesForScan.isEmpty()) bestObject else null,
             captureMode = effMode,
             minZoom = minZoom,
             maxZoom = maxZoom
@@ -288,20 +343,26 @@ object OfflineFrameAi {
         val effLens = CompositionScanner.effectiveLensKind(currentLens, currentZoomRatio)
 
         // Refine label on a tight padded crop of the detected hero object so background clutter doesn't win
-        val labels = if (runCropLabeler && faces.isEmpty()) {
-            val cropLabels = runCatching { detectLabelsOnRegion(frame, base.targetBox) }.getOrDefault(emptyList())
+        val effectiveTargetBox = if (tappedPoint != null && tappedFace == null && bestObject == null) {
+            val (tx, ty) = tappedPoint
+            NormalizedBox(tx - 0.16f, ty - 0.16f, tx + 0.16f, ty + 0.16f).clamped()
+        } else {
+            base.targetBox
+        }
+        val labels = if (runCropLabeler && faceBoxesForScan.isEmpty()) {
+            val cropLabels = runCatching { detectLabelsOnRegion(frame, effectiveTargetBox) }.getOrDefault(emptyList())
             if (cropLabels.isNotEmpty()) cropLabels else fullLabels
         } else fullLabels
 
-        // Compute exact AI focal point (eyes of largest face OR sharpest salient cluster inside targetBox)
-        val focusMetrics = analyzeFocusGrid(frame, base.targetBox)
-        val primaryFace = faces.maxByOrNull { it.box.width * it.box.height }
+        // Compute exact AI focal point + scene lighting cues in ONE pass (no extra bitmap allocation!)
+        val focusMetrics = analyzeFocusGrid(frame, effectiveTargetBox)
+        val primaryFace = tappedFace ?: if (prioritizeTappedObj) null else faces.maxByOrNull { it.box.width * it.box.height }
         // Suppress bogus "SKY / MONOCHROME · Leading Lines · REFOCUS" on covered / noisy dark-desk frames
         if (primaryFace == null && (focusMetrics.meanLuma < 0.06f || (iso >= 12800 && focusMetrics.meanLuma < 0.16f))) {
             return null
         }
-        val focusX = primaryFace?.eyeCenterX ?: focusMetrics.peakX
-        val focusY = primaryFace?.eyeCenterY ?: focusMetrics.peakY
+        val focusX = tappedPoint?.first ?: primaryFace?.eyeCenterX ?: focusMetrics.peakX
+        val focusY = tappedPoint?.second ?: primaryFace?.eyeCenterY ?: focusMetrics.peakY
 
         // Identify crisp human-friendly subject label for ANY object category
         val specificLabelEntry = labels.firstOrNull { (txt, conf) ->
@@ -375,24 +436,81 @@ object OfflineFrameAi {
             else -> base.confidence
         }
 
-        val mergedLabels = (labels + fullLabels).map { it.first }.distinct().take(3)
+        val mergedLabels = (labels + fullLabels).map { it.first }.distinct().take(4)
+        val brightSkyCue = focusMetrics.topLuma - focusMetrics.botLuma > 0.22f && focusMetrics.topLuma > 0.60f
+        val backlitCue = focusMetrics.topLuma - focusMetrics.centerLuma > 0.24f && focusMetrics.topLuma > 0.62f && focusMetrics.centerLuma < 0.48f
+        val sunsetCue = focusMetrics.topWarmth > 0.20f && focusMetrics.topLuma in 0.28f..0.82f && focusMetrics.meanSat > 0.28f && focusMetrics.topLuma > focusMetrics.botLuma * 1.08f
+        val lowLightCue = focusMetrics.meanLuma < 0.26f
+        val docHeuristic = base.subjectLabel == "Document"
+        val smartOut = SmartFrameGuideEngine.evaluate(
+            SmartFrameGuideEngine.SmartGuideInput(
+                subjectBox = effectiveTargetBox,
+                hasTappedPoint = tappedPoint != null,
+                faceCount = if (prioritizeTappedObj) 0 else faces.size,
+                primaryFaceBox = primaryFace?.box,
+                eyeY = primaryFace?.eyeCenterY,
+                detectedByObjectModel = primaryFace != null || bestObject != null,
+                aiLabels = mergedLabels,
+                fallbackLabel = finalSubject,
+                currentLens = effLens,
+                currentZoomRatio = currentZoomRatio,
+                captureMode = effMode,
+                rollDeg = rollDeg,
+                pitchDeg = pitchDeg,
+                meanLuma = focusMetrics.meanLuma,
+                isBrightSky = brightSkyCue,
+                isBacklit = backlitCue,
+                isSunset = sunsetCue,
+                isDocumentHeuristic = docHeuristic,
+                isLowLight = lowLightCue,
+                hasShakeRisk = hasShakeRisk,
+                iso = iso,
+                subjectSharpness = focusMetrics.subjectSharpness,
+                liveFocusDist = liveFocusDist,
+                minFocusDist = minFocusDist,
+                velX = velX,
+                velY = velY,
+                detectionConfidence = finalConf,
+                maxZoom = maxZoom,
+                minZoom = minZoom
+            )
+        )
+
+        val effectiveRecZoom = smartOut.targetZoomRatio ?: base.recommendedZoomRatio
+        val effectiveRecLens = if (smartOut.targetZoomRatio != null) {
+            CompositionScanner.effectiveLensKind(LensKind.WIDE, smartOut.targetZoomRatio)
+        } else base.recommendedLens
+
         return base.copy(
+            targetBox = effectiveTargetBox,
+            idealBox = if (smartOut.showFrame) smartOut.targetFrame else null,
+            recommendedLens = effectiveRecLens,
+            recommendedZoomRatio = effectiveRecZoom,
             subjectLabel = finalSubject,
-            instruction = finalTip,
+            instruction = if (smartOut.shortHint.isNotEmpty()) smartOut.shortHint else finalTip,
             confidence = finalConf,
             source = if (primaryFace != null || bestObject != null || specificLabel != null) {
                 ScanSource.OFFLINE_AI
             } else {
                 ScanSource.ON_DEVICE
             },
-            readiness = readinessResult.readiness,
+            readiness = if (smartOut.isReady) FrameReadiness.OPTIMAL else readinessResult.readiness,
             readinessScore = readinessResult.score,
             focusX = focusX.coerceIn(0.05f, 0.95f),
             focusY = focusY.coerceIn(0.05f, 0.95f),
             focusSharpness = focusMetrics.subjectSharpness,
             isSubjectInFocus = isFocused,
             aiLabels = mergedLabels,
-            detectedByObjectModel = primaryFace != null || bestObject != null
+            detectedByObjectModel = primaryFace != null || bestObject != null,
+            smartScenario = smartOut.scenario.name,
+            shortHint = smartOut.shortHint.ifBlank { null },
+            isGuideReady = smartOut.isReady,
+            showTargetFrame = smartOut.showFrame,
+            guideActionLabel = smartOut.actionLabel,
+            guideActionType = smartOut.actionType.name.takeIf { smartOut.actionType != SmartFrameGuideEngine.GuideActionType.NONE },
+            guideArrowX = smartOut.arrowDx,
+            guideArrowY = smartOut.arrowDy,
+            digitalZoomWarning = smartOut.digitalZoomWarning
         )
     }
 
@@ -515,7 +633,12 @@ object OfflineFrameAi {
         val subjectSharpness: Float,
         val frameSharpness: Float,
         val meanLuma: Float,
-        val clippedHighRatio: Float
+        val clippedHighRatio: Float,
+        val topLuma: Float,
+        val botLuma: Float,
+        val centerLuma: Float,
+        val topWarmth: Float,
+        val meanSat: Float
     )
 
     private fun analyzeFocusGrid(frame: Bitmap, targetBox: NormalizedBox): FocusGridStats {
@@ -531,16 +654,39 @@ object OfflineFrameAi {
 
         val luma = FloatArray(gw * gh)
         var sumL = 0f
+        var sumSat = 0f
+        var topL = 0f; var topW = 0f; var topCnt = 0
+        var botL = 0f; var botCnt = 0
+        var ctrL = 0f; var ctrCnt = 0
         var clippedHi = 0
-        for (i in px.indices) {
-            val c = px[i]
-            val r = (c ushr 16) and 0xFF
-            val g = (c ushr 8) and 0xFF
-            val b = c and 0xFF
-            val l = (0.299f * r + 0.587f * g + 0.114f * b) * (1f / 255f)
-            luma[i] = l
-            sumL += l
-            if (l > 0.94f) clippedHi++
+        val inv255 = 1f / 255f
+        val topLim = gh / 3
+        val botLim = (gh * 2) / 3
+        val cx0 = gw / 4; val cx1 = (gw * 3) / 4
+        val cy0 = gh / 4; val cy1 = (gh * 3) / 4
+
+        for (y in 0 until gh) {
+            val rowOff = y * gw
+            val inTop = y < topLim
+            val inBot = y >= botLim
+            val inCtrY = y in cy0..cy1
+            for (x in 0 until gw) {
+                val i = rowOff + x
+                val c = px[i]
+                val r = ((c ushr 16) and 0xFF) * inv255
+                val g = ((c ushr 8) and 0xFF) * inv255
+                val b = (c and 0xFF) * inv255
+                val l = 0.299f * r + 0.587f * g + 0.114f * b
+                luma[i] = l
+                sumL += l
+                if (l > 0.94f) clippedHi++
+                val maxC = max(r, max(g, b))
+                val minC = kotlin.math.min(r, kotlin.math.min(g, b))
+                sumSat += if (maxC > 0f) (maxC - minC) / maxC else 0f
+                if (inTop) { topL += l; topW += (r - b); topCnt++ }
+                if (inBot) { botL += l; botCnt++ }
+                if (inCtrY && x in cx0..cx1) { ctrL += l; ctrCnt++ }
+            }
         }
 
         var boxLapSum = 0f
@@ -578,13 +724,19 @@ object OfflineFrameAi {
         val normBox = ((boxLapSum / boxLapCnt.coerceAtLeast(1)) / 0.11f).coerceIn(0f, 1f)
         val normAll = ((allLapSum / allLapCnt.coerceAtLeast(1)) / 0.11f).coerceIn(0f, 1f)
 
+        val n = px.size.coerceAtLeast(1)
         return FocusGridStats(
             peakX = peakX.coerceIn(0.08f, 0.92f),
             peakY = peakY.coerceIn(0.08f, 0.92f),
             subjectSharpness = normBox,
             frameSharpness = normAll,
-            meanLuma = sumL / px.size.coerceAtLeast(1),
-            clippedHighRatio = clippedHi.toFloat() / px.size.coerceAtLeast(1)
+            meanLuma = sumL / n,
+            clippedHighRatio = clippedHi.toFloat() / n,
+            topLuma = topL / topCnt.coerceAtLeast(1),
+            botLuma = botL / botCnt.coerceAtLeast(1),
+            centerLuma = ctrL / ctrCnt.coerceAtLeast(1),
+            topWarmth = topW / topCnt.coerceAtLeast(1),
+            meanSat = sumSat / n
         )
     }
 

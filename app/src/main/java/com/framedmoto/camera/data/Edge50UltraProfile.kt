@@ -53,6 +53,12 @@ object Edge50UltraProfile {
         }
     }
 
+    const val OPTICAL_MAX_REAR_ZOOM = 3.0f
+
+    /** True when zoom extends past true optical focal length and digital crop may lose detail. */
+    fun isBeyondOpticalZoom(zoomRatio: Float, isFront: Boolean): Boolean =
+        if (isFront) zoomRatio > 1.15f else zoomRatio > OPTICAL_MAX_REAR_ZOOM + 0.15f
+
     fun isEdge50UltraDevice(): Boolean {
         val model = (Build.MODEL ?: "").lowercase()
         val device = (Build.DEVICE ?: "").lowercase()
