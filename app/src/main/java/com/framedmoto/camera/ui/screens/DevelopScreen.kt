@@ -579,12 +579,57 @@ fun DevelopScreen(
             when (activeTab) {
                 LabTab.SCENE -> {
                     val analysis = sceneAnalysis
+                    val previewCandidates = remember(analysis) {
+                        val core = listOf(
+                            SceneTag.PORTRAIT,
+                            SceneTag.LANDSCAPE,
+                            SceneTag.FOOD,
+                            SceneTag.NIGHT,
+                            SceneTag.SUNSET,
+                            SceneTag.BACKLIT,
+                            SceneTag.DOCUMENT,
+                            SceneTag.CLOSE_UP
+                        )
+                        if (analysis != null && analysis.tags.isNotEmpty()) {
+                            (analysis.tags + core).distinct()
+                        } else core
+                    }
+                    var sceneThumbs by remember(record.id, analysis) {
+                        mutableStateOf<Map<String, Bitmap>>(emptyMap())
+                    }
+                    LaunchedEffect(sourceBitmap, analysis) {
+                        val src = sourceBitmap ?: return@LaunchedEffect
+                        val an = analysis ?: return@LaunchedEffect
+                        val generated = withContext(Dispatchers.Default) {
+                            val maxE = 180
+                            val scale = minOf(1f, maxE.toFloat() / maxOf(src.width, src.height))
+                            val mini = Bitmap.createScaledBitmap(
+                                src,
+                                (src.width * scale).toInt().coerceAtLeast(1),
+                                (src.height * scale).toInt().coerceAtLeast(1),
+                                true
+                            )
+                            val map = linkedMapOf<String, Bitmap>()
+                            map["ORIG"] = mini
+                            // Auto multi-tag preview
+                            val autoParams = SceneEnhanceEngine.computeAdaptiveParams(an, an.tags, 0.78f)
+                            map["AUTO"] = SceneEnhanceEngine.applyAdaptiveEnhance(mini, autoParams)
+                            // Individual top scene previews
+                            for (t in previewCandidates.take(8)) {
+                                val p = SceneEnhanceEngine.computeAdaptiveParams(an, listOf(t), 0.78f)
+                                map[t.name] = SceneEnhanceEngine.applyAdaptiveEnhance(mini, p)
+                            }
+                            map
+                        }
+                        sceneThumbs = generated
+                    }
+
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            .padding(horizontal = 14.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -627,19 +672,57 @@ fun DevelopScreen(
                             )
                         }
 
-                        // Multi-tag selector (tap up to 3 scenes to blend, e.g. Portrait + Night)
-                        Text(
-                            "Tap up to 3 tags to blend (auto-scaled to photo light & noise):",
-                            color = FrameColors.Muted,
-                            fontSize = 9.sp
-                        )
+                        // Visual Scene Preview Strip (see each look before applying!)
+                        if (sceneThumbs.isNotEmpty()) {
+                            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                item {
+                                    val isOrig = sceneStrength < 0.02f
+                                    ScenePreviewCard(
+                                        label = "Orig",
+                                        bitmap = sceneThumbs["ORIG"],
+                                        selected = isOrig,
+                                        accent = FrameColors.Cream
+                                    ) {
+                                        sceneStrength = 0f
+                                    }
+                                }
+                                item {
+                                    val isAuto = analysis != null && selectedSceneTags == analysis.tags && sceneStrength >= 0.02f
+                                    ScenePreviewCard(
+                                        label = "Auto",
+                                        bitmap = sceneThumbs["AUTO"],
+                                        selected = isAuto,
+                                        accent = FrameColors.Amber
+                                    ) {
+                                        if (analysis != null) {
+                                            selectedSceneTags = analysis.tags
+                                            if (sceneStrength < 0.05f) sceneStrength = 0.72f
+                                        }
+                                    }
+                                }
+                                items(previewCandidates.take(8)) { tag ->
+                                    val isActive = selectedSceneTags.size == 1 && selectedSceneTags.first() == tag && sceneStrength >= 0.02f
+                                    ScenePreviewCard(
+                                        label = tag.shortLabel,
+                                        bitmap = sceneThumbs[tag.name],
+                                        selected = isActive,
+                                        accent = FrameColors.Mint
+                                    ) {
+                                        selectedSceneTags = listOf(tag)
+                                        if (sceneStrength < 0.05f) sceneStrength = 0.72f
+                                    }
+                                }
+                            }
+                        }
+
+                        // Multi-tag blend chips (tap up to 3 scenes to blend, e.g. Portrait + Night)
                         LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             items(SceneTag.entries) { tag ->
                                 val selected = selectedSceneTags.contains(tag)
                                 Text(
                                     tag.label,
                                     color = if (selected) FrameColors.Bg else FrameColors.Cream,
-                                    fontSize = 10.sp,
+                                    fontSize = 9.sp,
                                     fontFamily = FontFamily.Monospace,
                                     fontWeight = FontWeight.Bold,
                                     modifier = Modifier
@@ -656,7 +739,7 @@ fun DevelopScreen(
                                             }
                                             if (sceneStrength < 0.05f) sceneStrength = 0.72f
                                         }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
                                 )
                             }
                         }
@@ -1363,5 +1446,57 @@ private fun StudioActionButton(
                 maxLines = 1
             )
         }
+    }
+}
+
+@Composable
+private fun ScenePreviewCard(
+    label: String,
+    bitmap: Bitmap?,
+    selected: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier
+            .width(56.dp)
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (selected) accent.copy(alpha = 0.16f) else FrameColors.SurfaceHigh)
+            .border(
+                width = if (selected) 2.dp else 1.dp,
+                color = if (selected) accent else FrameColors.Border,
+                shape = RoundedCornerShape(8.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(2.dp)
+    ) {
+        if (bitmap != null && !bitmap.isRecycled) {
+            Image(
+                bitmap = bitmap.asImageBitmap(),
+                contentDescription = label,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .clip(RoundedCornerShape(6.dp))
+            )
+        } else {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .background(FrameColors.Bg, RoundedCornerShape(6.dp))
+            )
+        }
+        Spacer(Modifier.height(2.dp))
+        Text(
+            label,
+            color = if (selected) accent else FrameColors.Cream,
+            fontSize = 8.sp,
+            fontWeight = FontWeight.Bold,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1
+        )
     }
 }

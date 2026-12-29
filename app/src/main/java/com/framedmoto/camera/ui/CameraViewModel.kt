@@ -422,7 +422,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun startAutoSuggestLoop() {
         if (autoSuggestJob?.isActive == true) return
         autoSuggestJob = viewModelScope.launch {
-            delay(800L) // give preview stream a beat to warm up AE telemetry
+            delay(600L) // give preview stream a beat to warm up AE telemetry
             while (isActive && _state.value.screen == AppScreen.CAMERA) {
                 val s = _state.value
                 val tv = textureViewRef?.get()
@@ -445,22 +445,37 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     } else null
 
-                    // 2) Live Offline Auto-Scene Suggest (fixes offline framing not running automatically!)
+                    // 2) Live Advanced Offline Auto-Frame + Scene Suggest (runs automatically on camera open!)
                     var suggestion: ScanResult? = null
                     if (s.settings.autoOfflineSceneSuggestEnabled && s.scanResult == null && !s.drawFrameMode) {
-                        val bmp = runCatching { tv.getBitmap(192, 256) }.getOrNull()
+                        val bmp = runCatching { tv.getBitmap(240, 320) }.getOrNull()
                         if (bmp != null) {
-                            val lensKind = s.activeLens?.kind ?: LensKind.WIDE
-                            suggestion = withContext(Dispatchers.Default) {
-                                CompositionScanner.scanOnDevice(bmp, lensKind)
-                            }
+                            val zoomNow = cameraController.digitalZoomRatio
+                            val curKind = s.activeLens?.kind ?: LensKind.WIDE
+                            val raw = CompositionScanner.scanLiveAdvanced(bmp, curKind, zoomNow)
                             bmp.recycle()
+                            if (raw != null) {
+                                // Smooth box transitions (EMA) so live viewfinder brackets glide steadily
+                                val prevBox = s.autoSuggestion?.targetBox
+                                val smoothBox = if (prevBox != null) {
+                                    val a = 0.45f
+                                    NormalizedBox(
+                                        prevBox.left + (raw.targetBox.left - prevBox.left) * a,
+                                        prevBox.top + (raw.targetBox.top - prevBox.top) * a,
+                                        prevBox.right + (raw.targetBox.right - prevBox.right) * a,
+                                        prevBox.bottom + (raw.targetBox.bottom - prevBox.bottom) * a
+                                    ).clamped()
+                                } else raw.targetBox
+                                suggestion = raw.copy(targetBox = smoothBox)
+                            }
                         }
                     }
 
                     _state.update {
+                        val syncedLens = syncActiveLensForZoom(it.activeLens, cameraController.digitalZoomRatio)
                         it.copy(
-                            autoSuggestion = if (it.scanResult == null) suggestion else null,
+                            activeLens = syncedLens,
+                            autoSuggestion = if (it.scanResult == null) (suggestion ?: it.autoSuggestion) else null,
                             shakeWarning = shakeWarn,
                             lowLightWarning = lowLightWarn,
                             liveIso = iso,
@@ -468,9 +483,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                 }
-                delay(1500L)
+                delay(1100L)
             }
         }
+    }
+
+    private fun syncActiveLensForZoom(current: ResolvedLens?, zoom: Float): ResolvedLens? {
+        if (current == null || current.kind.isFront) return current
+        val targetKind = CompositionScanner.effectiveLensKind(current.kind, zoom)
+        if (current.kind == targetKind) return current
+        return cameraController.lensForKind(targetKind) ?: current
     }
 
     private fun stopAutoSuggestLoop() {
@@ -480,13 +502,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
 
     fun applyAutoSuggestion() {
         val sug = _state.value.autoSuggestion ?: return
-        if (_state.value.activeLens?.kind != sug.recommendedLens) {
+        val zoomNow = cameraController.digitalZoomRatio
+        val effKind = CompositionScanner.effectiveLensKind(_state.value.activeLens?.kind ?: LensKind.WIDE, zoomNow)
+        if (effKind != sug.recommendedLens) {
             selectLens(sug.recommendedLens)
         }
         val step = _state.value.activeLens?.evStep ?: (1f / 3f)
         if (sug.recommendedEv != 0f) {
             setEvSteps((sug.recommendedEv / step).toInt())
         }
+        _state.update { it.copy(autoSuggestion = null) }
         showBanner("Applied: ${sug.subjectLabel} · ${sug.recommendedLens.zoomLabel}")
     }
 
@@ -629,13 +654,30 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val maxZ = lens?.maxZoomRatio ?: 20.0f
         val next = (cameraController.digitalZoomRatio * scaleFactor).coerceIn(minZ, maxZ)
         cameraController.setZoom(next)
+        _state.update { cur ->
+            val synced = syncActiveLensForZoom(cur.activeLens, next)
+            val effKind = synced?.kind ?: LensKind.WIDE
+            cur.copy(
+                activeLens = synced,
+                autoSuggestion = cur.autoSuggestion?.takeIf { it.recommendedLens != effKind || it.subjectLabel != "Wide Horizon" }
+            )
+        }
     }
 
     fun setZoomRatio(zoom: Float) {
         val lens = _state.value.activeLens
         val minZ = lens?.minZoomRatio ?: 0.5f
         val maxZ = lens?.maxZoomRatio ?: 20.0f
-        cameraController.setZoom(zoom.coerceIn(minZ, maxZ))
+        val clamped = zoom.coerceIn(minZ, maxZ)
+        cameraController.setZoom(clamped)
+        _state.update { cur ->
+            val synced = syncActiveLensForZoom(cur.activeLens, clamped)
+            val effKind = synced?.kind ?: LensKind.WIDE
+            cur.copy(
+                activeLens = synced,
+                autoSuggestion = cur.autoSuggestion?.takeIf { it.recommendedLens != effKind }
+            )
+        }
     }
 
     fun toggleDrawFrameMode() {
@@ -667,6 +709,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val tv = textureViewRef?.get() ?: return
         val frame = tv.getBitmap(360, 480) ?: return
         val curLens = _state.value.activeLens?.kind ?: LensKind.WIDE
+        val zoomNow = cameraController.digitalZoomRatio
         val s = _state.value.settings
 
         _state.update { it.copy(isScanning = true, drawFrameMode = false) }
@@ -675,14 +718,16 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 frame = frame,
                 currentLens = curLens,
                 useCloudAi = s.useCloudAiWhenAvailable,
-                geminiApiKey = s.geminiApiKey
+                geminiApiKey = s.geminiApiKey,
+                currentZoomRatio = zoomNow
             )
             frame.recycle()
 
             _state.update {
                 it.copy(
                     isScanning = false,
-                    scanResult = result
+                    scanResult = result,
+                    autoSuggestion = null
                 )
             }
             // Start real-time tracking locked on the scanned composition box
@@ -704,7 +749,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun clearScan() {
         stopTrackingLoop()
         tracker.reset()
-        _state.update { it.copy(scanResult = null, trackingState = null) }
+        _state.update { it.copy(scanResult = null, trackingState = null, autoSuggestion = null) }
     }
 
     fun selectPose(pose: PoseGuide?) {

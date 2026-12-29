@@ -500,22 +500,31 @@ fun CameraScreen(
                         )
                     }
 
-                    // Scanned / Tracked Composition Frame Reticle
-                    val box = state.trackingState?.activeBox ?: state.scanResult?.targetBox
+                    // Scanned / Tracked OR Live Offline Auto-Frame Composition Brackets
+                    val lockedBox = state.trackingState?.activeBox ?: state.scanResult?.targetBox
+                    val autoBox = if (lockedBox == null && state.settings.autoOfflineSceneSuggestEnabled && !state.drawFrameMode) {
+                        state.autoSuggestion?.targetBox
+                    } else null
+                    val box = lockedBox ?: autoBox
                     if (box != null) {
+                        val isLocked = lockedBox != null
                         val l = box.left * fullW
                         val t = box.top * fullH
                         val r = box.right * fullW
                         val b = box.bottom * fullH
-                        val corner = min(r - l, b - t) * 0.18f
-                        val c = if (isAligned) FrameColors.Mint else FrameColors.Amber
+                        val corner = min(r - l, b - t) * (if (isLocked) 0.18f else 0.14f)
+                        val c = when {
+                            isAligned -> FrameColors.Mint
+                            isLocked -> FrameColors.Amber
+                            else -> FrameColors.Mint.copy(alpha = 0.68f)
+                        }
 
                         drawRect(
-                            color = c.copy(alpha = 0.08f),
+                            color = c.copy(alpha = if (isLocked) 0.08f else 0.04f),
                             topLeft = Offset(l, t),
                             size = Size(r - l, b - t)
                         )
-                        val sw = if (isAligned) 7f else 5.5f
+                        val sw = if (isAligned) 7f else if (isLocked) 5.5f else 3.2f
                         drawLine(c, Offset(l, t), Offset(l + corner, t), sw, StrokeCap.Round)
                         drawLine(c, Offset(l, t), Offset(l, t + corner), sw, StrokeCap.Round)
                         drawLine(c, Offset(r, t), Offset(r - corner, t), sw, StrokeCap.Round)
@@ -524,7 +533,11 @@ fun CameraScreen(
                         drawLine(c, Offset(l, b), Offset(l, b - corner), sw, StrokeCap.Round)
                         drawLine(c, Offset(r, b), Offset(r - corner, b), sw, StrokeCap.Round)
                         drawLine(c, Offset(r, b), Offset(r, b - corner), sw, StrokeCap.Round)
-                        drawCircle(c, radius = 5f, center = Offset((l + r) / 2f, (t + b) / 2f))
+                        if (isLocked) {
+                            drawCircle(c, radius = 5f, center = Offset((l + r) / 2f, (t + b) / 2f))
+                        } else {
+                            drawCircle(c, radius = 3.5f, center = Offset((l + r) / 2f, (t + b) / 2f))
+                        }
                     }
 
                     // Tap-to-focus ring
@@ -538,12 +551,12 @@ fun CameraScreen(
                     }
                 }
 
-                // Optical spec chip (+ optional Live Histogram & live ISO/SS readout)
+                // Clean top-left optical readout + optional Histogram + live Shake/Low-Light warnings
                 Column(
                     modifier = Modifier
                         .align(Alignment.TopStart)
                         .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
                 ) {
                     activeLens?.let { lens ->
                         val z = state.currentZoomRatio
@@ -551,8 +564,8 @@ fun CameraScreen(
                         val zStr = if (z < 1f) String.format(Locale.US, "%.2f×", z) else String.format(Locale.US, "%.1f×", z)
                         val ap = when {
                             lens.kind.isFront -> "f/1.9"
-                            z <= 0.6f -> "f/2.0"
-                            z >= 2.7f -> "f/2.4"
+                            z <= 0.68f -> "f/2.0"
+                            z >= 2.60f -> "f/2.4"
                             else -> "f/1.6"
                         }
                         Text(
@@ -561,7 +574,8 @@ fun CameraScreen(
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier
-                                .background(FrameColors.OverlayDark, RoundedCornerShape(6.dp))
+                                .background(FrameColors.OverlayDark.copy(alpha = 0.78f), RoundedCornerShape(8.dp))
+                                .border(0.5.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(8.dp))
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         )
                     }
@@ -575,7 +589,7 @@ fun CameraScreen(
                             fontSize = 9.sp,
                             fontFamily = FontFamily.Monospace,
                             modifier = Modifier
-                                .background(FrameColors.OverlayDark, RoundedCornerShape(5.dp))
+                                .background(FrameColors.OverlayDark, RoundedCornerShape(6.dp))
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
                         )
                     }
@@ -583,55 +597,27 @@ fun CameraScreen(
                     state.shakeWarning?.let { warn ->
                         Row(
                             modifier = Modifier
-                                .background(FrameColors.Danger.copy(alpha = 0.85f), RoundedCornerShape(6.dp))
-                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                                .background(FrameColors.Danger.copy(alpha = 0.88f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = Color.White, modifier = Modifier.size(11.dp))
-                            Spacer(Modifier.width(3.dp))
+                            Spacer(Modifier.width(4.dp))
                             Text(warn, color = Color.White, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
                         }
                     }
                     state.lowLightWarning?.let { warn ->
                         Row(
                             modifier = Modifier
-                                .background(FrameColors.OverlayDark, RoundedCornerShape(6.dp))
-                                .border(1.dp, FrameColors.Amber.copy(alpha = 0.7f), RoundedCornerShape(6.dp))
+                                .background(FrameColors.OverlayDark.copy(alpha = 0.84f), RoundedCornerShape(8.dp))
+                                .border(1.dp, FrameColors.Amber.copy(alpha = 0.65f), RoundedCornerShape(8.dp))
                                 .clickable { onSelectCaptureMode(CaptureMode.NIGHT) }
-                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                                .padding(horizontal = 8.dp, vertical = 3.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(Icons.Rounded.WarningAmber, contentDescription = null, tint = FrameColors.Amber, modifier = Modifier.size(11.dp))
-                            Spacer(Modifier.width(3.dp))
+                            Spacer(Modifier.width(4.dp))
                             Text(warn, color = FrameColors.Amber, fontSize = 9.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                    // Live Offline Auto-Suggest Scene Pill (runs automatically on camera open!)
-                    if (state.scanResult == null && state.settings.autoOfflineSceneSuggestEnabled) {
-                        state.autoSuggestion?.let { sug ->
-                            val diffLens = state.activeLens?.kind != null && state.activeLens.kind != sug.recommendedLens
-                            val sugText = if (diffLens) {
-                                "AUTO: ${sug.subjectLabel} · Try ${sug.recommendedLens.zoomLabel}"
-                            } else {
-                                "AUTO: ${sug.subjectLabel} · ${sug.compositionRule}"
-                            }
-                            Text(
-                                sugText,
-                                color = if (diffLens) FrameColors.Bg else FrameColors.Mint,
-                                fontSize = 9.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (diffLens) FrameColors.Amber else FrameColors.OverlayDark)
-                                    .border(
-                                        1.dp,
-                                        if (diffLens) FrameColors.Amber else FrameColors.Mint.copy(alpha = 0.55f),
-                                        RoundedCornerShape(6.dp)
-                                    )
-                                    .clickable(onClick = onApplyAutoSuggestion)
-                                    .padding(horizontal = 7.dp, vertical = 3.dp)
-                            )
                         }
                     }
                 }
@@ -778,7 +764,11 @@ fun CameraScreen(
                     }
                 }
 
-                // Active AI Scan coaching card inside bottom of viewfinder
+                // Active AI Scan coaching card OR live Offline Auto-Frame coach card inside bottom of viewfinder
+                val effCurLens = com.framedmoto.camera.vision.CompositionScanner.effectiveLensKind(
+                    state.activeLens?.kind ?: LensKind.WIDE,
+                    state.currentZoomRatio
+                )
                 androidx.compose.animation.AnimatedVisibility(
                     visible = state.scanResult != null,
                     enter = fadeIn(),
@@ -789,16 +779,15 @@ fun CameraScreen(
                         .padding(10.dp)
                 ) {
                     state.scanResult?.let { scan ->
-                        val curLens = state.activeLens?.kind
-                        val needsLensSwitch = curLens != null && curLens != scan.recommendedLens
+                        val needsLensSwitch = effCurLens != scan.recommendedLens
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .background(FrameColors.OverlayDark, RoundedCornerShape(12.dp))
+                                .background(FrameColors.OverlayDark.copy(alpha = 0.88f), RoundedCornerShape(14.dp))
                                 .border(
                                     1.dp,
-                                    if (isAligned) FrameColors.Mint else FrameColors.Amber.copy(alpha = 0.7f),
-                                    RoundedCornerShape(12.dp)
+                                    if (isAligned) FrameColors.Mint else FrameColors.Amber.copy(alpha = 0.72f),
+                                    RoundedCornerShape(14.dp)
                                 )
                                 .padding(horizontal = 12.dp, vertical = 9.dp)
                         ) {
@@ -808,12 +797,12 @@ fun CameraScreen(
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
                                 Text(
-                                    state.trackingState?.nudgeText ?: scan.subjectLabel.uppercase(),
+                                    state.trackingState?.nudgeText ?: "${scan.subjectLabel.uppercase()} · ${scan.compositionRule}",
                                     color = if (isAligned) FrameColors.Mint else FrameColors.Amber,
-                                    fontSize = 11.sp,
+                                    fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = FontFamily.Monospace,
-                                    letterSpacing = 0.6.sp
+                                    letterSpacing = 0.5.sp
                                 )
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
@@ -844,9 +833,76 @@ fun CameraScreen(
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = FontFamily.Monospace,
                                     modifier = Modifier
-                                        .background(FrameColors.Amber, RoundedCornerShape(6.dp))
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(FrameColors.Amber)
                                         .clickable(onClick = onApplyLensSuggestion)
-                                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Sleek automatic Offline Frame Coach Card (shown immediately on camera open without pressing Scan!)
+                androidx.compose.animation.AnimatedVisibility(
+                    visible = state.scanResult == null &&
+                        state.autoSuggestion != null &&
+                        state.settings.autoOfflineSceneSuggestEnabled &&
+                        state.timerCountdownSec == 0 &&
+                        focusIndicator == null &&
+                        state.evSteps == 0 &&
+                        !state.drawFrameMode,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp)
+                ) {
+                    state.autoSuggestion?.let { sug ->
+                        val needsLensSwitch = effCurLens != sug.recommendedLens
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(FrameColors.OverlayDark.copy(alpha = 0.80f))
+                                .border(
+                                    0.8.dp,
+                                    if (needsLensSwitch) FrameColors.Amber.copy(alpha = 0.65f) else FrameColors.Mint.copy(alpha = 0.48f),
+                                    RoundedCornerShape(14.dp)
+                                )
+                                .clickable(onClick = onApplyAutoSuggestion)
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                                Text(
+                                    "AUTO · ${sug.subjectLabel.uppercase()} · ${sug.compositionRule}",
+                                    color = if (needsLensSwitch) FrameColors.Amber else FrameColors.Mint,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    maxLines = 1
+                                )
+                                Text(
+                                    sug.instruction,
+                                    color = FrameColors.Cream,
+                                    fontSize = 11.sp,
+                                    maxLines = 1
+                                )
+                            }
+                            if (needsLensSwitch) {
+                                Text(
+                                    "→ ${sug.recommendedLens.zoomLabel}",
+                                    color = FrameColors.Bg,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(FrameColors.Amber)
+                                        .padding(horizontal = 9.dp, vertical = 5.dp)
                                 )
                             }
                         }
@@ -887,6 +943,12 @@ fun CameraScreen(
                 // Ephemeral status banner or camera error
                 val msg = state.cameraError ?: state.statusBanner
                 if (msg != null && state.scanResult == null) {
+                    val showAutoCard = state.autoSuggestion != null &&
+                        state.settings.autoOfflineSceneSuggestEnabled &&
+                        state.timerCountdownSec == 0 &&
+                        focusIndicator == null &&
+                        state.evSteps == 0 &&
+                        !state.drawFrameMode
                     Text(
                         msg,
                         color = if (state.cameraError != null) FrameColors.Danger else FrameColors.Cream,
@@ -894,8 +956,8 @@ fun CameraScreen(
                         fontFamily = FontFamily.Monospace,
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
-                            .padding(bottom = 12.dp)
-                            .background(FrameColors.OverlayDark, RoundedCornerShape(8.dp))
+                            .padding(bottom = if (showAutoCard) 68.dp else 12.dp)
+                            .background(FrameColors.OverlayDark.copy(alpha = 0.88f), RoundedCornerShape(8.dp))
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     )
                 }

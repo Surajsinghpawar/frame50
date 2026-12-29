@@ -157,4 +157,32 @@ class SceneEnhanceEngineTest {
         assertTrue("Already bright photo must reduce exposure, got ${p.exposure}", p.exposure < 0f)
         assertTrue("Already bright photo must pull highlights, got ${p.highlights}", p.highlights < -0.2f)
     }
+
+    @Test
+    fun effectiveLensMappingPreventsRepeat05Suggestion() {
+        assertEquals(
+            com.framedmoto.camera.data.LensKind.ULTRAWIDE,
+            com.framedmoto.camera.vision.CompositionScanner.effectiveLensKind(
+                com.framedmoto.camera.data.LensKind.WIDE, 0.50f
+            )
+        )
+        assertEquals(
+            com.framedmoto.camera.data.LensKind.WIDE,
+            com.framedmoto.camera.vision.CompositionScanner.effectiveLensKind(
+                com.framedmoto.camera.data.LensKind.ULTRAWIDE, 1.00f
+            )
+        )
+        assertEquals(
+            com.framedmoto.camera.data.LensKind.TELEPHOTO,
+            com.framedmoto.camera.vision.CompositionScanner.effectiveLensKind(
+                com.framedmoto.camera.data.LensKind.WIDE, 3.00f
+            )
+        )
+        assertEquals(
+            com.framedmoto.camera.data.LensKind.SELFIE,
+            com.framedmoto.camera.vision.CompositionScanner.effectiveLensKind(
+                com.framedmoto.camera.data.LensKind.SELFIE, 1.50f
+            )
+        )
+    }
 }
