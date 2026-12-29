@@ -23,6 +23,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -56,6 +59,7 @@ fun SettingsScreen(
     onBack: () -> Unit
 ) {
     var apiKey by remember(settings) { mutableStateOf(settings.geminiApiKey) }
+    var showApiKey by remember { mutableStateOf(false) }
     var useCloud by remember(settings) { mutableStateOf(settings.useCloudAiWhenAvailable) }
     var captureRaw by remember(settings) { mutableStateOf(settings.captureRawWhenSupported) }
     var defaultStamp by remember(settings) { mutableStateOf(settings.defaultDateStamp) }
@@ -167,7 +171,16 @@ fun SettingsScreen(
                     onValueChange = { apiKey = it },
                     label = { Text("Gemini API Key (optional)", fontSize = 12.sp) },
                     singleLine = true,
-                    visualTransformation = PasswordVisualTransformation(),
+                    visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        IconButton(onClick = { showApiKey = !showApiKey }) {
+                            Icon(
+                                if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showApiKey) "Hide API key" else "Show API key",
+                                tint = FrameColors.Muted
+                            )
+                        }
+                    },
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedBorderColor = FrameColors.Amber,
                         unfocusedBorderColor = FrameColors.Border,

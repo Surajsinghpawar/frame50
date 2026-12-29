@@ -474,10 +474,10 @@ private fun LibraryTile(
                 modifier = Modifier
                     .align(Alignment.TopStart)
                     .padding(5.dp)
-                    .size(20.dp)
+                    .size(22.dp)
                     .clip(CircleShape)
-                    .background(if (isSelected) FrameColors.Amber else FrameColors.OverlayDark.copy(alpha = 0.72f))
-                    .border(1.5.dp, if (isSelected) FrameColors.Amber else FrameColors.Cream, CircleShape),
+                    .background(if (isSelected) FrameColors.Amber else Color(0xC20D0D0F))
+                    .border(1.8.dp, if (isSelected) FrameColors.Amber else FrameColors.Cream, CircleShape),
                 contentAlignment = Alignment.Center
             ) {
                 if (isSelected) {

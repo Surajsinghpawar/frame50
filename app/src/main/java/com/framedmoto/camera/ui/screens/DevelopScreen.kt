@@ -51,6 +51,7 @@ import androidx.compose.material.icons.rounded.HdrPlus
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -58,6 +59,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -156,6 +158,7 @@ fun DevelopScreen(
     var activeTab by remember { mutableStateOf(if (autoSceneEnhanceEnabled) LabTab.SCENE else LabTab.LOOKS) }
     var splitCompareEnabled by remember { mutableStateOf(false) }
     var isExporting by remember { mutableStateOf(false) }
+    var showDeleteConfirm by remember { mutableStateOf(false) }
     var showLabHistogram by remember { mutableStateOf(false) }
     var showLabPeaking by remember { mutableStateOf(false) }
     var labHistogram by remember { mutableStateOf<HistogramData?>(null) }
@@ -375,8 +378,43 @@ fun DevelopScreen(
                     }
                 }
             },
-            onDelete = onDelete
+            onDelete = { showDeleteConfirm = true }
         )
+
+        if (showDeleteConfirm) {
+            AlertDialog(
+                onDismissRequest = { showDeleteConfirm = false },
+                containerColor = FrameColors.Surface,
+                title = {
+                    Text(
+                        "Delete this photo?",
+                        color = FrameColors.Cream,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                },
+                text = {
+                    Text(
+                        "Removes this original and its saved recipe from Frame50's Contact Sheet. Already exported copies in Pictures/Frame50 stay safe.",
+                        color = FrameColors.Muted,
+                        fontSize = 13.sp
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        showDeleteConfirm = false
+                        onDelete()
+                    }) {
+                        Text("DELETE", color = FrameColors.Danger, fontWeight = FontWeight.Bold)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { showDeleteConfirm = false }) {
+                        Text("CANCEL", color = FrameColors.Cream)
+                    }
+                }
+            )
+        }
 
         DevelopPreviewArea(
             sourceBitmap = sourceBitmap,
@@ -618,74 +656,97 @@ private fun DevelopTopBar(
     onShare: () -> Unit,
     onDelete: () -> Unit
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 6.dp)
-            .clip(RoundedCornerShape(12.dp))
-            .background(FrameColors.Surface)
-            .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
-            .padding(horizontal = 6.dp, vertical = 4.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        IconButton(onClick = onBack, modifier = Modifier.size(34.dp)) {
-            Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = FrameColors.Cream, modifier = Modifier.size(19.dp))
-        }
-        Spacer(Modifier.width(4.dp))
-        Column(modifier = Modifier.weight(1f)) {
-            Text("FILM LAB", color = FrameColors.Cream, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, letterSpacing = 0.8.sp)
-            Text(record.specs.compactSpecLine, color = FrameColors.Muted, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, maxLines = 1)
-        }
-        if (record.burstFrames.size > 1) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(FrameColors.Surface)
+                .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
+                .padding(horizontal = 6.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            IconButton(onClick = onBack, modifier = Modifier.size(40.dp)) {
+                Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = FrameColors.Cream, modifier = Modifier.size(20.dp))
+            }
+            Spacer(Modifier.width(4.dp))
             Text(
-                "TOP ${record.burstFrames.size}",
-                color = FrameColors.Amber,
-                fontSize = 9.sp,
+                "FILM LAB",
+                color = FrameColors.Cream,
+                fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
-                fontFamily = FontFamily.Monospace,
-                modifier = Modifier
-                    .clip(CircleShape)
-                    .background(FrameColors.Amber.copy(alpha = 0.16f))
-                    .border(1.dp, FrameColors.Amber.copy(alpha = 0.55f), CircleShape)
-                    .clickable(onClick = onOpenBurstPicker)
-                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                letterSpacing = 1.sp,
+                modifier = Modifier.weight(1f)
             )
+            if (record.burstFrames.size > 1) {
+                Text(
+                    "TOP ${record.burstFrames.size}",
+                    color = FrameColors.Amber,
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(FrameColors.Amber.copy(alpha = 0.16f))
+                        .border(1.dp, FrameColors.Amber.copy(alpha = 0.55f), CircleShape)
+                        .clickable(onClick = onOpenBurstPicker)
+                        .padding(horizontal = 9.dp, vertical = 6.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+            }
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(FrameColors.Mint)
+                    .clickable(onClick = onSaveRecipe),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Rounded.Check, contentDescription = "Save Recipe", tint = FrameColors.Bg, modifier = Modifier.size(19.dp))
+            }
             Spacer(Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(FrameColors.SurfaceHigh)
+                    .border(1.dp, FrameColors.Border, CircleShape)
+                    .clickable(onClick = onShare),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Rounded.Share, contentDescription = "Share", tint = FrameColors.Cream, modifier = Modifier.size(17.dp))
+            }
+            Spacer(Modifier.width(10.dp))
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(FrameColors.Danger.copy(alpha = 0.12f))
+                    .border(1.dp, FrameColors.Danger.copy(alpha = 0.55f), CircleShape)
+                    .clickable(onClick = onDelete),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = FrameColors.Danger, modifier = Modifier.size(18.dp))
+            }
         }
-        Box(
+        Text(
+            record.specs.compactSpecLine,
+            color = FrameColors.Muted,
+            fontSize = 9.5.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
             modifier = Modifier
-                .size(32.dp)
+                .fillMaxWidth()
                 .clip(CircleShape)
-                .background(FrameColors.Mint)
-                .clickable(onClick = onSaveRecipe),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Rounded.Check, contentDescription = "Save Recipe", tint = FrameColors.Bg, modifier = Modifier.size(17.dp))
-        }
-        Spacer(Modifier.width(6.dp))
-        Box(
-            modifier = Modifier
-                .size(32.dp)
-                .clip(CircleShape)
-                .background(FrameColors.SurfaceHigh)
-                .border(1.dp, FrameColors.Border, CircleShape)
-                .clickable(onClick = onShare),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Rounded.Share, contentDescription = "Share", tint = FrameColors.Cream, modifier = Modifier.size(16.dp))
-        }
-        Spacer(Modifier.width(6.dp))
-        Box(
-            modifier = Modifier
-                .size(32.dp)
-                .clip(CircleShape)
-                .background(FrameColors.SurfaceHigh)
-                .border(1.dp, FrameColors.Border, CircleShape)
-                .clickable(onClick = onDelete),
-            contentAlignment = Alignment.Center
-        ) {
-            Icon(Icons.Rounded.DeleteOutline, contentDescription = "Delete", tint = FrameColors.Danger, modifier = Modifier.size(16.dp))
-        }
+                .background(FrameColors.Surface.copy(alpha = 0.85f))
+                .border(0.7.dp, FrameColors.Border, CircleShape)
+                .padding(horizontal = 10.dp, vertical = 3.dp)
+        )
     }
 }
 

@@ -1036,47 +1036,47 @@ private fun BoxScope.ViewfinderRightRail(
         IconButton(
             onClick = onToggleDrawFrame,
             modifier = Modifier
-                .size(34.dp)
-                .background(if (state.drawFrameMode) FrameColors.Amber else FrameColors.OverlayDark, CircleShape)
+                .size(38.dp)
+                .background(if (state.drawFrameMode) FrameColors.Amber else Color.Transparent, CircleShape)
         ) {
             Icon(
                 Icons.Rounded.CropFree,
                 contentDescription = "Draw custom frame",
                 tint = if (state.drawFrameMode) FrameColors.Bg else FrameColors.Cream,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(19.dp)
             )
         }
         IconButton(
             onClick = onTogglePoseDrawer,
             modifier = Modifier
-                .size(34.dp)
-                .background(if (state.activePose != null || showPoseDrawer) FrameColors.Amber else FrameColors.OverlayDark, CircleShape)
+                .size(38.dp)
+                .background(if (state.activePose != null || showPoseDrawer) FrameColors.Amber else Color.Transparent, CircleShape)
         ) {
             Icon(
                 Icons.Rounded.AccessibilityNew,
                 contentDescription = "Pose guides",
                 tint = if (state.activePose != null || showPoseDrawer) FrameColors.Bg else FrameColors.Cream,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(19.dp)
             )
         }
         IconButton(
             onClick = onToggleMacro,
             modifier = Modifier
-                .size(34.dp)
-                .background(if (state.manualFocusNormalized != null) FrameColors.Mint else FrameColors.OverlayDark, CircleShape)
+                .size(38.dp)
+                .background(if (state.manualFocusNormalized != null) FrameColors.Mint else Color.Transparent, CircleShape)
         ) {
             Icon(
                 Icons.Rounded.LocalFlorist,
                 contentDescription = "Macro / Telemacro focus lock",
                 tint = if (state.manualFocusNormalized != null) FrameColors.Bg else FrameColors.Cream,
-                modifier = Modifier.size(18.dp)
+                modifier = Modifier.size(19.dp)
             )
         }
         IconButton(
             onClick = onToggleAeAfLock,
             modifier = Modifier
-                .size(34.dp)
-                .background(if (state.aeAfLocked) FrameColors.Amber else FrameColors.OverlayDark, CircleShape)
+                .size(38.dp)
+                .background(if (state.aeAfLocked) FrameColors.Amber else Color.Transparent, CircleShape)
         ) {
             Icon(
                 if (state.aeAfLocked) Icons.Rounded.Lock else Icons.Rounded.LockOpen,
@@ -1088,27 +1088,27 @@ private fun BoxScope.ViewfinderRightRail(
         if (state.canUndoCamera) {
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(38.dp)
                     .clip(CircleShape)
                     .background(FrameColors.Amber.copy(alpha = 0.16f))
                     .border(1.dp, FrameColors.Amber.copy(alpha = 0.65f), CircleShape)
                     .clickable(onClick = onUndoCamera),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Undo camera change", tint = FrameColors.Amber, modifier = Modifier.size(17.dp))
+                Icon(Icons.AutoMirrored.Rounded.Undo, contentDescription = "Undo camera change", tint = FrameColors.Amber, modifier = Modifier.size(18.dp))
             }
         }
         if (state.canRedoCamera) {
             Box(
                 modifier = Modifier
-                    .size(34.dp)
+                    .size(38.dp)
                     .clip(CircleShape)
                     .background(FrameColors.Mint.copy(alpha = 0.16f))
                     .border(1.dp, FrameColors.Mint.copy(alpha = 0.65f), CircleShape)
                     .clickable(onClick = onRedoCamera),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "Redo camera change", tint = FrameColors.Mint, modifier = Modifier.size(17.dp))
+                Icon(Icons.AutoMirrored.Rounded.Redo, contentDescription = "Redo camera change", tint = FrameColors.Mint, modifier = Modifier.size(18.dp))
             }
         }
     }
@@ -2183,13 +2183,14 @@ private fun Chip(label: String, selected: Boolean, onClick: () -> Unit) {
     Text(
         label,
         color = if (selected) FrameColors.Bg else FrameColors.Cream,
-        fontSize = 10.sp,
+        fontSize = 10.5.sp,
         fontFamily = FontFamily.Monospace,
         fontWeight = FontWeight.Bold,
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(CircleShape)
             .background(if (selected) FrameColors.Amber else FrameColors.SurfaceHigh)
+            .border(0.8.dp, if (selected) FrameColors.Amber else FrameColors.Border, CircleShape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp, vertical = 5.dp)
+            .padding(horizontal = 11.dp, vertical = 7.dp)
     )
 }

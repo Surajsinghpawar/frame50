@@ -353,10 +353,10 @@ fun BurstPickerScreen(
                             modifier = Modifier
                                 .align(Alignment.TopStart)
                                 .padding(4.dp)
-                                .size(18.dp)
+                                .size(20.dp)
                                 .clip(CircleShape)
-                                .background(if (checked) FrameColors.Amber else FrameColors.OverlayDark.copy(alpha = 0.7f))
-                                .border(1.2.dp, if (checked) FrameColors.Amber else FrameColors.Cream, CircleShape),
+                                .background(if (checked) FrameColors.Amber else Color(0xC20D0D0F))
+                                .border(1.6.dp, if (checked) FrameColors.Amber else FrameColors.Cream, CircleShape),
                             contentAlignment = Alignment.Center
                         ) {
                             if (checked) {
@@ -373,7 +373,7 @@ fun BurstPickerScreen(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .fillMaxWidth()
-                            .background(if (idx == 0) FrameColors.Mint else FrameColors.OverlayDark)
+                            .background(if (idx == 0) FrameColors.Mint else Color(0xEB0D0D0F))
                             .padding(vertical = 2.dp, horizontal = 4.dp)
                     )
                 }
