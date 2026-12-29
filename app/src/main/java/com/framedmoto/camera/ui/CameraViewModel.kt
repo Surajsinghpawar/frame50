@@ -505,7 +505,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private fun startAutoSuggestLoop() {
         if (autoSuggestJob?.isActive == true) return
         autoSuggestJob = viewModelScope.launch {
-            delay(600L) // give preview stream a beat to warm up AE telemetry
+            delay(950L) // let preview stream warm up smoothly without cold-start ML Kit contention
             while (isActive && _state.value.screen == AppScreen.CAMERA) {
                 val s = _state.value
                 val tv = textureViewRef?.get()
@@ -737,6 +737,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val zoomNow = cameraController.digitalZoomRatio
         val effKind = CompositionScanner.effectiveLensKind(_state.value.activeLens?.kind ?: LensKind.WIDE, zoomNow)
         if (_state.value.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT && !effKind.isFront) {
+            setZoomRatio(sug.recommendedZoomRatio)
+        } else if (sug.recommendedLens == LensKind.TELEPHOTO && sug.recommendedZoomRatio > 3.2f && !effKind.isFront) {
             setZoomRatio(sug.recommendedZoomRatio)
         } else if (effKind != sug.recommendedLens) {
             selectLens(sug.recommendedLens)
@@ -1179,6 +1181,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val scan = _state.value.scanResult ?: return
         pushCameraSnapshot()
         if (_state.value.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT &&
+            _state.value.activeLens?.kind?.isFront != true
+        ) {
+            setZoomRatio(scan.recommendedZoomRatio)
+        } else if (scan.recommendedLens == LensKind.TELEPHOTO &&
+            scan.recommendedZoomRatio > 3.2f &&
             _state.value.activeLens?.kind?.isFront != true
         ) {
             setZoomRatio(scan.recommendedZoomRatio)

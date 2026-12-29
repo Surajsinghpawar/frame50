@@ -4,6 +4,7 @@ import com.framedmoto.camera.camera.Camera2Controller.AnalysisFrame
 import com.framedmoto.camera.data.FrameReadiness
 import com.framedmoto.camera.data.LensKind
 import com.framedmoto.camera.data.NormalizedBox
+import com.framedmoto.camera.editor.SceneEnhanceEngine
 import com.framedmoto.camera.vision.CompositionScanner
 import com.framedmoto.camera.vision.OfflineFrameAi
 import com.framedmoto.camera.vision.SubjectTracker
@@ -162,5 +163,53 @@ class FrameSuggestionTest {
         assertEquals(LensKind.WIDE, CompositionScanner.effectiveLensKind(LensKind.WIDE, 1.0f))
         assertEquals(LensKind.WIDE, CompositionScanner.effectiveLensKind(LensKind.WIDE, 2.0f))
         assertEquals(LensKind.TELEPHOTO, CompositionScanner.effectiveLensKind(LensKind.WIDE, 3.0f))
+    }
+
+    @Test
+    fun distantBuildingRecommends3xThen6xZoom() {
+        val wideAt1x = CompositionScanner.recommendDistantBuildingZoom(
+            aiLabels = listOf("Building", "Sky"),
+            bestBoxWidth = 0.42f, bestBoxHeight = 0.44f, bestScale = 0.40f,
+            currentLens = LensKind.WIDE, currentZoomRatio = 1.0f
+        )
+        assertEquals(3.0f, wideAt1x?.first ?: -1f, 1e-4f)
+
+        val uwTower = CompositionScanner.recommendDistantBuildingZoom(
+            aiLabels = listOf("Tower"),
+            bestBoxWidth = 0.50f, bestBoxHeight = 0.52f, bestScale = 0.56f,
+            currentLens = LensKind.ULTRAWIDE, currentZoomRatio = 0.5f
+        )
+        assertEquals(3.0f, uwTower?.first ?: -1f, 1e-4f)
+
+        val teleStillFar = CompositionScanner.recommendDistantBuildingZoom(
+            aiLabels = listOf("Skyscraper", "Architecture"),
+            bestBoxWidth = 0.38f, bestBoxHeight = 0.42f, bestScale = 0.40f,
+            currentLens = LensKind.TELEPHOTO, currentZoomRatio = 3.0f
+        )
+        assertEquals(6.0f, teleStillFar?.first ?: -1f, 1e-4f)
+
+        // Already filling the frame -> do NOT tell user to zoom in!
+        val closeBuilding = CompositionScanner.recommendDistantBuildingZoom(
+            aiLabels = listOf("Building"),
+            bestBoxWidth = 0.78f, bestBoxHeight = 0.80f, bestScale = 0.74f,
+            currentLens = LensKind.WIDE, currentZoomRatio = 1.0f
+        )
+        assertEquals(null, closeBuilding)
+
+        // Selfie & non-building labels -> null
+        assertEquals(null, CompositionScanner.recommendDistantBuildingZoom(listOf("Building"), 0.4f, 0.4f, 0.4f, LensKind.SELFIE, 1.0f))
+        assertEquals(null, CompositionScanner.recommendDistantBuildingZoom(listOf("Food"), 0.4f, 0.4f, 0.4f, LensKind.WIDE, 1.0f))
+    }
+
+    @Test
+    fun isoAwareNoiseCapsDaylightFoliageAndRaisesNightNoise() {
+        val daylightHighTex = SceneEnhanceEngine.estimateIsoAwareNoise(flatPatchLap = 0.22f, iso = 220)
+        assertTrue("ISO 220 daylight should stay <= 24%, got $daylightHighTex", daylightHighTex <= 0.24f)
+
+        val nightNoisy = SceneEnhanceEngine.estimateIsoAwareNoise(flatPatchLap = 0.14f, iso = 3200)
+        assertTrue("ISO 3200 night shot should report high noise, got $nightNoisy", nightNoisy >= 0.70f)
+
+        val cleanDaylight = SceneEnhanceEngine.estimateIsoAwareNoise(flatPatchLap = 0.01f, iso = 100)
+        assertTrue("ISO 100 clean scene should be near zero noise, got $cleanDaylight", cleanDaylight < 0.08f)
     }
 }

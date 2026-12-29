@@ -1207,18 +1207,25 @@ private fun resolveLensSwitchHint(
     isPortraitMode: Boolean
 ): LensSwitchHint {
     val isPortraitRear = isPortraitMode && !effCurLens.isFront
-    val needsSwitch = if (isPortraitRear) {
-        abs(currentZoomRatio - scan.recommendedZoomRatio) >= 0.45f
-    } else {
-        effCurLens != scan.recommendedLens
+    val needsZoomInTele = !effCurLens.isFront &&
+        scan.recommendedLens == LensKind.TELEPHOTO &&
+        scan.recommendedZoomRatio >= 4.8f &&
+        currentZoomRatio < 4.5f
+    val needsSwitch = when {
+        isPortraitRear -> abs(currentZoomRatio - scan.recommendedZoomRatio) >= 0.45f
+        needsZoomInTele -> true
+        else -> effCurLens != scan.recommendedLens
     }
+    val targetZoomLabel = "${if (scan.recommendedZoomRatio >= 4.8f) "6×" else scan.recommendedLens.zoomLabel}"
     val shortLabel = if (isPortraitRear) {
         "→ ${Edge50UltraProfile.equivalentFocalMm(scan.recommendedZoomRatio, false)}mm"
     } else {
-        "→ ${scan.recommendedLens.zoomLabel}"
+        "→ $targetZoomLabel"
     }
     val longLabel = if (isPortraitRear) {
         "SWITCH → ${Edge50UltraProfile.equivalentFocalMm(scan.recommendedZoomRatio, false)}mm"
+    } else if (needsZoomInTele) {
+        "ZOOM → 6× (${Edge50UltraProfile.equivalentFocalMm(scan.recommendedZoomRatio, false)}mm)"
     } else {
         "SWITCH → ${scan.recommendedLens.zoomLabel} (${scan.recommendedLens.shortSpec})"
     }

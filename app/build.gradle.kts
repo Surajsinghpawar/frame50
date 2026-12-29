@@ -17,8 +17,8 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 31
-        versionName = "2.16.1-live-fixes"
+        versionCode = 32
+        versionName = "2.17.0-smart-noise-zoom"
 
         vectorDrawables {
             useSupportLibrary = true

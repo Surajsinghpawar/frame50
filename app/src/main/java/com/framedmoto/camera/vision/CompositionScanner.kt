@@ -77,13 +77,15 @@ object CompositionScanner {
         currentLens: LensKind,
         currentZoomRatio: Float,
         faceBoxes: List<NormalizedBox>,
-        isPortraitMode: Boolean = false
+        isPortraitMode: Boolean = false,
+        aiLabels: List<String> = emptyList()
     ): ScanResult? = scanOnDeviceInternal(
         frame = frame,
         currentLens = currentLens,
         currentZoomRatio = currentZoomRatio,
         faceBoxes = faceBoxes,
-        isPortraitMode = isPortraitMode
+        isPortraitMode = isPortraitMode,
+        aiLabels = aiLabels
     )
 
     /**
@@ -109,12 +111,49 @@ object CompositionScanner {
             )
     }
 
+    private val BUILDING_KEYWORDS = setOf(
+        "building", "architecture", "tower", "skyscraper", "house", "home",
+        "castle", "monument", "bridge", "temple", "church", "cathedral",
+        "mosque", "lighthouse", "palace", "facade", "dome", "arch", "apartment", "landmark"
+    )
+
+    /**
+     * Pure helper (unit-testable on JVM) that determines whether a distant building/landmark
+     * should prompt zooming to 3× (72mm optical periscope) or 6× (144mm crop-zoom).
+     */
+    fun recommendDistantBuildingZoom(
+        aiLabels: List<String>,
+        bestBoxWidth: Float,
+        bestBoxHeight: Float,
+        bestScale: Float,
+        currentLens: LensKind,
+        currentZoomRatio: Float
+    ): Pair<Float, String>? {
+        if (currentLens.isFront) return null
+        val isBuilding = aiLabels.any { lbl ->
+            val low = lbl.lowercase()
+            BUILDING_KEYWORDS.any { low.contains(it) }
+        }
+        if (!isBuilding) return null
+        val effLens = effectiveLensKind(currentLens, currentZoomRatio)
+        val isCompact = bestScale <= 0.56f || (bestBoxWidth < 0.62f && bestBoxHeight < 0.62f)
+        if (!isCompact) return null
+        return when {
+            effLens == LensKind.ULTRAWIDE || (effLens == LensKind.WIDE && currentZoomRatio < 2.4f) ->
+                3.0f to "Distant building · Try 3× (72mm f/2.4 OIS) to isolate it"
+            effLens == LensKind.TELEPHOTO && currentZoomRatio < 4.8f && bestScale <= 0.44f ->
+                6.0f to "Building still far · Try 6× (144mm) for tighter framing"
+            else -> null
+        }
+    }
+
     private fun scanOnDeviceInternal(
         frame: Bitmap,
         currentLens: LensKind,
         currentZoomRatio: Float,
         faceBoxes: List<NormalizedBox>,
-        isPortraitMode: Boolean = false
+        isPortraitMode: Boolean = false,
+        aiLabels: List<String> = emptyList()
     ): ScanResult? {
         val effLens = effectiveLensKind(currentLens, currentZoomRatio)
         val gw = 48
@@ -435,10 +474,21 @@ object CompositionScanner {
                 "Food / Close-Up",
                 "Tilt 45° or top-down flat lay · Good framing"
             )
+            recommendDistantBuildingZoom(aiLabels, bestBox.width, bestBox.height, bestScale, currentLens, currentZoomRatio) != null -> {
+                val (zTarget, bTip) = recommendDistantBuildingZoom(
+                    aiLabels, bestBox.width, bestBox.height, bestScale, currentLens, currentZoomRatio
+                )!!
+                Quad(LensKind.TELEPHOTO, zTarget, "Distant Building", bTip)
+            }
             bestScale <= 0.44f && effLens != LensKind.TELEPHOTO -> Quad(
                 LensKind.TELEPHOTO, 3.0f,
                 "Distant Subject",
                 "Try 3× (72mm f/2.4 OIS) for tighter framing"
+            )
+            bestScale <= 0.44f && effLens == LensKind.TELEPHOTO && currentZoomRatio < 4.8f -> Quad(
+                LensKind.TELEPHOTO, 6.0f,
+                "Distant Subject",
+                "Subject still small at 3× · Try 6× (144mm)"
             )
             brightSky && bestBox.width > 0.62f && effLens != LensKind.ULTRAWIDE -> Quad(
                 LensKind.ULTRAWIDE, 0.5f,

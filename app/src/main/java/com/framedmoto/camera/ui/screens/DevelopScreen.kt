@@ -303,7 +303,7 @@ fun DevelopScreen(
     LaunchedEffect(sourceBitmap) {
         val src = sourceBitmap ?: return@LaunchedEffect
         isAnalyzingScene = true
-        val stats = withContext(Dispatchers.Default) { SceneEnhanceEngine.computeImageStats(src) }
+        val stats = withContext(Dispatchers.Default) { SceneEnhanceEngine.computeImageStats(src, record.specs.iso) }
         val analysis = SceneEnhanceEngine.analyze(src, record.specs)
         val mask = runCatching { PortraitBlurEngine.computeSubjectMask(src) }.getOrNull()
         rawStats = stats

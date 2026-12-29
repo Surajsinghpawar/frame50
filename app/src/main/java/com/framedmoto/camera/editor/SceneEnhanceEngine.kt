@@ -53,7 +53,7 @@ object SceneEnhanceEngine {
         bitmap: Bitmap,
         specs: ShotExifSpecs? = null
     ): SceneAnalysis = withContext(Dispatchers.Default) {
-        val stats = computeImageStats(bitmap)
+        val stats = computeImageStats(bitmap, specs?.iso)
         // Reuse OfflineFrameAi singleton ML Kit clients concurrently (zero TFLite reload churn!)
         val (mlLabels, faceBoxes) = coroutineScope {
             val lDef = async { OfflineFrameAi.detectLabelsShared(bitmap) }
@@ -538,7 +538,27 @@ object SceneEnhanceEngine {
         return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply { setPixels(px, 0, w, 0, 0, w, h) }
     }
 
-    fun computeImageStats(bitmap: Bitmap): RawStats {
+    /**
+     * Pure ISO-aware flat-patch noise estimator (unit-testable on JVM).
+     * Excludes sharp texture/foliage edges via flat-region Laplacian mean, and scales softly
+     * with EXIF ISO so crisp ISO 100-250 daylight trees don't falsely report 80-90% noise.
+     */
+    fun estimateIsoAwareNoise(flatPatchLap: Float, iso: Int?): Float {
+        val rawNoise = (flatPatchLap / 0.14f).coerceIn(0f, 1f)
+        if (iso == null || iso <= 0) return rawNoise
+        val isoNorm = ((iso - 100f) / 3100f).coerceIn(0f, 1f)
+        // Blend flat-patch measurement with physical sensor ISO floor/ceiling
+        val blended = rawNoise * 0.55f + isoNorm * 0.45f
+        val maxCap = when {
+            iso <= 250 -> 0.24f
+            iso <= 640 -> 0.45f
+            iso <= 1600 -> 0.72f
+            else -> 1.0f
+        }
+        return blended.coerceIn(0f, maxCap)
+    }
+
+    fun computeImageStats(bitmap: Bitmap, iso: Int? = null): RawStats {
         val gw = 64
         val gh = 64
         val small = Bitmap.createScaledBitmap(bitmap, gw, gh, true)
@@ -589,21 +609,27 @@ object SceneEnhanceEngine {
         }
         val n = (gw * gh).toFloat()
 
-        // Fast noise & edge-density estimate from pixel-to-pixel high-frequency residual
-        var hfSum = 0f
+        // Flat-patch noise estimator: sort per-pixel Laplacian magnitudes and measure only the
+        // flattest 35% of pixels (smooth sky, walls, shadows), ignoring crisp foliage/edges!
+        val gradTotal = (gw - 2) * (gh - 2)
+        val laps = FloatArray(gradTotal)
         var strongEdges = 0
         var gradCount = 0
         for (y in 1 until gh - 1) {
+            val rowOff = y * gw
             for (x in 1 until gw - 1) {
-                val idx = y * gw + x
+                val idx = rowOff + x
                 val lap = abs(4f * luma[idx] - luma[idx - 1] - luma[idx + 1] - luma[idx - gw] - luma[idx + gw])
-                hfSum += lap
+                laps[gradCount++] = lap
                 if (lap > 0.22f) strongEdges++
-                gradCount++
             }
         }
-        val meanLap = hfSum / gradCount.coerceAtLeast(1)
-        val noiseProxy = (meanLap / 0.24f).coerceIn(0f, 1f)
+        val flatCount = (gradCount * 0.35f).toInt().coerceAtLeast(1)
+        val sortedLaps = laps.copyOf(gradCount).also { it.sort() }
+        var flatSum = 0f
+        for (i in 0 until flatCount) flatSum += sortedLaps[i]
+        val flatMeanLap = flatSum / flatCount
+        val noiseProxy = estimateIsoAwareNoise(flatMeanLap, iso)
         val edgeDensity = strongEdges.toFloat() / gradCount.coerceAtLeast(1)
 
         fun pct(q: Float): Float {

@@ -5,7 +5,7 @@ Native Android camera app (Kotlin, Jetpack Compose, Camera2 API) engineered spec
 ## Download APK
 Tap **[Download Frame50-debug.apk (~60 MB)](https://github.com/Surajsinghpawar/frame50/raw/main/apk/Frame50-debug.apk)** directly in your phone browser and install it (Android 12+ / API 31+).
 
-## Highlights (`v2.15.0-pro-grade-previews`)
+## Highlights (`v2.17.0-smart-noise-zoom`)
 - **Offline AI Pro Grade (`AiProGradeEngine`)**:
   - 100% on-device (zero upload), non-destructive color grading inside **Film Lab → Scene** with **live mini preview thumbnails**:
     - **`PRO` (`CLEAN_PRO`)**: Highlight recovery, shadow fill, crisp S-curve, natural skin tones.
@@ -13,6 +13,12 @@ Tap **[Download Frame50-debug.apk (~60 MB)](https://github.com/Surajsinghpawar/f
     - **`FILM` (`FILM_EDITORIAL`)**: Dynamically matches `P400`, `N1600`, `G200`, `RELIC`, or `MONO` to the scene.
   - **Skin-tone-protected Auto White Balance** + **AI Subject Pop** (reuses cached Selfie Segmenter mask to gently lift the subject and calm the background).
   - **Strength slider** (`0–100%`) + optional **Auto AI Pro Grade on Capture** toggle in Settings (keeps `original.jpg` untouched; preserves Ultra HDR gainmaps).
+- **Batch AI Pro Grade & Copy/Paste Edit Recipe**:
+  - Multi-select photos in **Contact Sheet** to run **`AI GRADE [PRO] [CINE] [FILM]`** offline with live progress.
+  - Tap **`COPY`** in Film Lab and **`PASTE <LOOK>`** across multiple Contact Sheet shots (preserving each photo's aspect crop & grain seed).
+- **Smart Distant-Building Zoom & ISO-Aware Noise Estimator**:
+  - Detects distant buildings/landmarks and recommends **`3× (72mm)`** (or **`6× (144mm)`** when still small at 3×).
+  - Flat-patch (35% lowest-gradient) + EXIF ISO noise estimator prevents sharp daylight trees/edges from falsely reporting high noise.
 - **Stitch Analog Camera Design System**: Machined OLED dark UI (`#0D0D0F`, Amber `#E89D3C`, Mint `#3AD29F`, Cream `#F5F1E8`) across all 9 screens — Photo, Portrait, Video, Pro Manual Drawer, Film Lab, Contact Sheet, Burst Picker, Settings, and Hardware Inspector.
 - **Fast Zero-Stall Camera2 Engine**:
   - Single-shot `FAST` ZSL (`TEMPLATE_ZERO_SHUTTER_LAG` fallback-safe), pipelined 10-frame bursts (~33 fps on `ctwo`), `RAW_SENSOR` DNG+JPEG, and **Ultra HDR (`JPEG_R`) 10-bit Gainmap** preservation on uncropped exports.
@@ -32,6 +38,9 @@ Tap **[Download Frame50-debug.apk (~60 MB)](https://github.com/Surajsinghpawar/f
   - On-device ML Kit Face + Image Labeling with directional alignment arrows (`← / → / ↑ / ↓ / ↻`), close-up & mm-aware Portrait suggestions, and double-tap / 2-finger pinch zoom.
 
 ## Changelog Summary
+- `v2.17.0-smart-noise-zoom`: Flat-patch ISO-aware noise estimator (fixes `Noise 89%` on sharp daylight foliage), distant-building/landmark `3×`/`6×` zoom suggestions, `3× → 6×` action pill, reduced cold-start ML Kit contention, README synced.
+- `v2.16.1-live-fixes`: Clamped AI brackets inside `4:5`/`1:1` crop matte, noisy dark-desk `ISO ≥ 12800` suppression, `NAT`/`G200` Contact Sheet badges & singular text.
+- `v2.16.0-batch-grade-copy`: Batch offline `AI GRADE [PRO] [CINE] [FILM]` in Contact Sheet multi-select + Film Lab `COPY` / Contact Sheet `PASTE` edit recipe.
 - `v2.15.0-pro-grade-previews`: Live mini preview thumbnails + strength slider for AI Pro Grade (`PRO`/`CINE`/`FILM`), hoisted loop invariants & `ushr` in `FilmLabEngine`, README synced.
 - `v2.14.0-ai-pro-grade`: 100% offline 3-style `AiProGradeEngine`, skin-tone-protected Auto WB, subject-masked AI Pop, optional non-destructive Auto-Grade on capture, shared ML Kit singletons in `SceneEnhanceEngine`.
 - `v2.13.0-frame-ai-opt`: Full Frame Suggestion review — fixed front-camera horizontal mirror math in `AnalysisFrame` & `triggerTapToFocus`, reused singleton `FaceDetector` in `CompositionScanner`, added dark-frame Y-plane short-circuit, concurrent ML Kit inference, zero-Bitmap 8 Hz `SubjectTracker`, 6s manual-tap AF cooldown, crop-clamped guidance arrow, 8 new unit tests.

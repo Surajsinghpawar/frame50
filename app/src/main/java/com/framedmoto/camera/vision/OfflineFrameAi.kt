@@ -205,7 +205,8 @@ object OfflineFrameAi {
             currentLens = currentLens,
             currentZoomRatio = currentZoomRatio,
             faceBoxes = faces.map { it.box },
-            isPortraitMode = isPortraitMode
+            isPortraitMode = isPortraitMode,
+            aiLabels = labels.map { it.first }
         ) ?: return null
 
         val effLens = CompositionScanner.effectiveLensKind(currentLens, currentZoomRatio)
@@ -243,7 +244,7 @@ object OfflineFrameAi {
         val needsLensSwitch = if (isPortraitMode && primaryFace != null) {
             abs(currentZoomRatio - base.recommendedZoomRatio) >= 0.45f
         } else {
-            effLens != base.recommendedLens
+            effLens != base.recommendedLens || abs(currentZoomRatio - base.recommendedZoomRatio) >= 1.2f
         }
         val readinessResult = evaluateReadiness(
             targetBox = base.targetBox,
