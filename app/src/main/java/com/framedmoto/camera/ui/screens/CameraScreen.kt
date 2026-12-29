@@ -401,6 +401,8 @@ fun CameraScreen(
                     visible = showAutoCard,
                     suggestion = state.autoSuggestion,
                     effCurLens = effCurLens,
+                    currentZoomRatio = state.currentZoomRatio,
+                    isPortraitMode = state.captureMode == CaptureMode.PORTRAIT,
                     onApplyAutoSuggestion = onApplyAutoSuggestion,
                     onFocusAiSubject = onFocusAiSubject
                 )
@@ -829,6 +831,51 @@ private fun ViewfinderOverlayCanvas(
                 drawLine(fc, Offset(fx + ringR - 2f, fy), Offset(fx + ringR + tickLen, fy), fStroke, StrokeCap.Round)
                 drawLine(fc, Offset(fx, fy - ringR - tickLen), Offset(fx, fy - ringR + 2f), fStroke, StrokeCap.Round)
                 drawLine(fc, Offset(fx, fy + ringR - 2f), Offset(fx, fy + ringR + tickLen), fStroke, StrokeCap.Round)
+
+                // Visual directional guidance arrow from viewfinder center -> subject box center
+                val targetCx = (box?.centerX ?: activeScan.focusX) * fullW
+                val targetCy = (box?.centerY ?: activeScan.focusY) * fullH
+                val dx = targetCx - cx
+                val dy = targetCy - cy
+                val dist = kotlin.math.hypot(dx, dy)
+                val minOffset = min(cropW, cropH) * 0.09f
+                if (dist > minOffset && !isAligned) {
+                    val ux = dx / dist
+                    val uy = dy / dist
+                    val startX = cx + ux * 18f
+                    val startY = cy + uy * 18f
+                    val endX = targetCx - ux * 20f
+                    val endY = targetCy - uy * 20f
+                    val arrowLen = kotlin.math.hypot(endX - startX, endY - startY)
+                    if (arrowLen > 14f) {
+                        val guideColor = fc.copy(alpha = 0.88f)
+                        drawLine(
+                            color = guideColor,
+                            start = Offset(startX, startY),
+                            end = Offset(endX, endY),
+                            strokeWidth = 3.2f,
+                            cap = StrokeCap.Round,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f))
+                        )
+                        // Arrowhead pointing toward where to pan/tilt
+                        val head = 13f
+                        val wing = 7f
+                        drawLine(
+                            guideColor,
+                            Offset(endX, endY),
+                            Offset(endX - ux * head + uy * wing, endY - uy * head - ux * wing),
+                            3.2f,
+                            StrokeCap.Round
+                        )
+                        drawLine(
+                            guideColor,
+                            Offset(endX, endY),
+                            Offset(endX - ux * head - uy * wing, endY - uy * head + ux * wing),
+                            3.2f,
+                            StrokeCap.Round
+                        )
+                    }
+                }
             }
         }
 
@@ -1106,7 +1153,17 @@ private fun BoxScope.ScanCoachOverlay(
             .padding(10.dp)
     ) {
         state.scanResult?.let { scan ->
-            val needsLensSwitch = effCurLens != scan.recommendedLens
+            val isPortraitRear = state.captureMode == CaptureMode.PORTRAIT && !effCurLens.isFront
+            val needsLensSwitch = if (isPortraitRear) {
+                abs(state.currentZoomRatio - scan.recommendedZoomRatio) >= 0.45f
+            } else {
+                effCurLens != scan.recommendedLens
+            }
+            val switchLabel = if (isPortraitRear) {
+                "SWITCH → ${Edge50UltraProfile.equivalentFocalMm(scan.recommendedZoomRatio, false)}mm"
+            } else {
+                "SWITCH → ${scan.recommendedLens.zoomLabel} (${scan.recommendedLens.shortSpec})"
+            }
             val scanColor = if (isAligned) FrameColors.Mint else readinessColorFor(scan.readiness)
             Column(
                 modifier = Modifier
@@ -1175,7 +1232,7 @@ private fun BoxScope.ScanCoachOverlay(
                     )
                     if (needsLensSwitch) {
                         Text(
-                            "SWITCH → ${scan.recommendedLens.zoomLabel} (${scan.recommendedLens.shortSpec})",
+                            switchLabel,
                             color = FrameColors.Bg,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -1198,6 +1255,8 @@ private fun BoxScope.AutoSuggestOverlay(
     visible: Boolean,
     suggestion: ScanResult?,
     effCurLens: LensKind,
+    currentZoomRatio: Float,
+    isPortraitMode: Boolean,
     onApplyAutoSuggestion: () -> Unit,
     onFocusAiSubject: () -> Unit
 ) {
@@ -1211,7 +1270,17 @@ private fun BoxScope.AutoSuggestOverlay(
             .padding(horizontal = 10.dp, vertical = 8.dp)
     ) {
         suggestion?.let { sug ->
-            val needsLensSwitch = effCurLens != sug.recommendedLens
+            val isPortraitRear = isPortraitMode && !effCurLens.isFront
+            val needsLensSwitch = if (isPortraitRear) {
+                abs(currentZoomRatio - sug.recommendedZoomRatio) >= 0.45f
+            } else {
+                effCurLens != sug.recommendedLens
+            }
+            val switchLabel = if (isPortraitRear) {
+                "→ ${Edge50UltraProfile.equivalentFocalMm(sug.recommendedZoomRatio, false)}mm"
+            } else {
+                "→ ${sug.recommendedLens.zoomLabel}"
+            }
             val sugColor = readinessColorFor(sug.readiness)
             Row(
                 modifier = Modifier
@@ -1271,7 +1340,7 @@ private fun BoxScope.AutoSuggestOverlay(
                     )
                     if (needsLensSwitch) {
                         Text(
-                            "→ ${sug.recommendedLens.zoomLabel}",
+                            switchLabel,
                             color = FrameColors.Bg,
                             fontSize = 9.5.sp,
                             fontWeight = FontWeight.Bold,
@@ -1566,9 +1635,12 @@ private fun PortraitDrawer(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                PortraitFocalLength.entries.forEach { focal ->
-                    val selected = abs(state.currentZoomRatio - focal.zoomRatio) < 0.25f &&
+            LazyRow(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
+            ) {
+                items(PortraitFocalLength.entries) { focal ->
+                    val selected = abs(state.currentZoomRatio - focal.zoomRatio) < 0.22f &&
                         state.activeLens?.kind?.isFront != true
                     Text(
                         focal.label,

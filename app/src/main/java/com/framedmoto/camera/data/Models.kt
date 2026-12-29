@@ -132,7 +132,9 @@ enum class PortraitFocalLength(val label: String, val mm: Int, val zoomRatio: Fl
     MM24("24mm", 24, 1.0f),
     MM35("35mm", 35, 1.52f),
     MM50("50mm", 50, 2.17f),
-    MM85("85mm", 85, 3.70f)
+    MM72("72mm", 72, 3.0f),
+    MM85("85mm", 85, 3.70f),
+    MM100("100mm", 100, 4.35f)
 }
 
 enum class PortraitLighting(val label: String, val shortLabel: String) {

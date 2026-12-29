@@ -17,8 +17,8 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 21
-        versionName = "2.7.0-multiselect-portrait-pro"
+        versionCode = 22
+        versionName = "2.8.0-portrait-tele-lab"
 
         vectorDrawables {
             useSupportLibrary = true

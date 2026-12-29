@@ -1,9 +1,14 @@
 package com.framedmoto.camera.editor
 
 import android.graphics.Bitmap
+import android.graphics.Matrix
+import android.graphics.Rect
 import android.util.Log
 import com.framedmoto.camera.data.PortraitLighting
 import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.face.FaceDetection
+import com.google.mlkit.vision.face.FaceDetector
+import com.google.mlkit.vision.face.FaceDetectorOptions
 import com.google.mlkit.vision.segmentation.Segmentation
 import com.google.mlkit.vision.segmentation.SegmentationMask
 import com.google.mlkit.vision.segmentation.selfie.SelfieSegmenterOptions
@@ -34,6 +39,7 @@ object PortraitBlurEngine {
 
     private val clientLock = Any()
     @Volatile private var cachedSegmenter: com.google.mlkit.vision.segmentation.Segmenter? = null
+    @Volatile private var cachedFaceDetector: FaceDetector? = null
 
     private fun segmenter(): com.google.mlkit.vision.segmentation.Segmenter {
         cachedSegmenter?.let { return it }
@@ -46,10 +52,24 @@ object PortraitBlurEngine {
         }
     }
 
+    private fun faceDetector(): FaceDetector {
+        cachedFaceDetector?.let { return it }
+        synchronized(clientLock) {
+            cachedFaceDetector?.let { return it }
+            val options = FaceDetectorOptions.Builder()
+                .setPerformanceMode(FaceDetectorOptions.PERFORMANCE_MODE_ACCURATE)
+                .setMinFaceSize(0.08f)
+                .build()
+            return FaceDetection.getClient(options).also { cachedFaceDetector = it }
+        }
+    }
+
     fun releaseClient() {
         synchronized(clientLock) {
             cachedSegmenter?.let { runCatching { it.close() } }
             cachedSegmenter = null
+            cachedFaceDetector?.let { runCatching { it.close() } }
+            cachedFaceDetector = null
         }
     }
 
@@ -85,28 +105,100 @@ object PortraitBlurEngine {
         val seg = segmenter()
 
         try {
-            val tSeg = System.nanoTime()
-            val mask = runSegmentation(seg, source)
-                ?: return@withContext Result.failure(IllegalStateException("Could not segment subject"))
-            val segMs = (System.nanoTime() - tSeg) / 1_000_000L
-
             val w = source.width
             val h = source.height
-            val mw = mask.width
-            val mh = mask.height
+            val tSeg = System.nanoTime()
+
+            // Detect faces across 0°, 90°, 270° so lying/sideways babies & portraits are segmented upright
+            val (faceRotDeg, protectedFaces) = detectFacesAnyOrientation(source)
+            val rotatedSrc = if (faceRotDeg != 0) {
+                val m = Matrix().apply { postRotate(faceRotDeg.toFloat()) }
+                Bitmap.createBitmap(source, 0, 0, w, h, m, true)
+            } else source
+
+            val mask = try {
+                runSegmentation(seg, rotatedSrc)
+            } finally {
+                if (rotatedSrc !== source && !rotatedSrc.isRecycled) rotatedSrc.recycle()
+            } ?: return@withContext Result.failure(IllegalStateException("Could not segment subject"))
+            val segMs = (System.nanoTime() - tSeg) / 1_000_000L
+
+            val rawMw = mask.width
+            val rawMh = mask.height
             val buf = mask.buffer
             buf.order(ByteOrder.nativeOrder())
             buf.rewind()
-            val conf = FloatArray(mw * mh)
-            for (i in conf.indices) {
-                conf[i] = buf.float
+            val rawConf = FloatArray(rawMw * rawMh)
+            for (i in rawConf.indices) {
+                rawConf[i] = buf.float
+            }
+
+            // Un-rotate segmentation confidence mask back into source coordinates if rotatedSrc was used
+            val mw: Int
+            val mh: Int
+            val conf: FloatArray
+            when (faceRotDeg) {
+                90 -> {
+                    mw = rawMh; mh = rawMw
+                    conf = FloatArray(mw * mh)
+                    for (ry in 0 until rawMh) {
+                        for (rx in 0 until rawMw) {
+                            val sx = ry
+                            val sy = rawMw - 1 - rx
+                            conf[sy * mw + sx] = rawConf[ry * rawMw + rx]
+                        }
+                    }
+                }
+                270 -> {
+                    mw = rawMh; mh = rawMw
+                    conf = FloatArray(mw * mh)
+                    for (ry in 0 until rawMh) {
+                        for (rx in 0 until rawMw) {
+                            val sx = rawMh - 1 - ry
+                            val sy = rx
+                            conf[sy * mw + sx] = rawConf[ry * rawMw + rx]
+                        }
+                    }
+                }
+                else -> {
+                    mw = rawMw; mh = rawMh; conf = rawConf
+                }
             }
 
             // Verify there is actually a meaningful foreground subject
             val fgFraction = conf.count { it > 0.45f }.toFloat() / conf.size.coerceAtLeast(1)
-            Log.d(TAG, "Mask ${mw}x${mh}, fgFraction=$fgFraction, blur=$blurStrength, lighting=${lighting.name}")
-            if (fgFraction < 0.015f) {
+            Log.d(TAG, "Mask ${mw}x${mh} rot=${faceRotDeg}° faces=${protectedFaces.size}, fgFraction=$fgFraction, blur=$blurStrength, lighting=${lighting.name}")
+            if (fgFraction < 0.015f && protectedFaces.isEmpty()) {
                 return@withContext Result.failure(IllegalStateException("No portrait subject detected"))
+            }
+
+            // Protect detected face/head ovals (forehead + hair + chin) so a face is NEVER accidentally blurred
+            if (protectedFaces.isNotEmpty()) {
+                val sx = mw.toFloat() / w
+                val sy = mh.toFloat() / h
+                for (r in protectedFaces) {
+                    val cxF = (r.left + r.right) * 0.5f * sx
+                    val cyF = (r.top + r.bottom) * 0.5f * sy
+                    val rxF = ((r.width() * 0.68f) * sx).coerceAtLeast(1f)
+                    val ryF = ((r.height() * 0.80f) * sy).coerceAtLeast(1f)
+                    val x0 = (cxF - rxF).toInt().coerceIn(0, mw - 1)
+                    val x1 = (cxF + rxF).toInt().coerceIn(0, mw - 1)
+                    val y0 = (cyF - ryF).toInt().coerceIn(0, mh - 1)
+                    val y1 = (cyF + ryF).toInt().coerceIn(0, mh - 1)
+                    for (py in y0..y1) {
+                        val dy = (py - cyF) / ryF
+                        val rowOff = py * mw
+                        for (px in x0..x1) {
+                            val dx = (px - cxF) / rxF
+                            val d = dx * dx + dy * dy
+                            if (d <= 1.0f) {
+                                val boost = if (d <= 0.62f) 1.0f else ((1.0f - d) / 0.38f).coerceIn(0f, 1f)
+                                val idx = rowOff + px
+                                if (boost > conf[idx]) conf[idx] = boost
+                            }
+                        }
+                    }
+                }
             }
 
             val needBgBlur = lighting != PortraitLighting.STAGE && lighting != PortraitLighting.STAGE_MONO
@@ -147,8 +239,44 @@ object PortraitBlurEngine {
                     Imgproc.erode(upMask, tightMask, erodeK)
                     erodeK.release()
 
-                    // Tight Joint Guided Filter (He et al.) snaps mask cleanly to hair strands, ears, & shirt edges
-                    guidedFilter(guideF, tightMask, guided, radius = 4, eps = 0.004)
+                    // Drop isolated sharp background islands (pillows, sleeves, wall decor) via connected components
+                    val binMask = Mat()
+                    val labels = Mat()
+                    val stats = Mat()
+                    val centroids = Mat()
+                    try {
+                        Imgproc.threshold(tightMask, binMask, 0.42, 255.0, Imgproc.THRESH_BINARY)
+                        binMask.convertTo(binMask, CvType.CV_8UC1)
+                        val numLabels = Imgproc.connectedComponentsWithStats(binMask, labels, stats, centroids)
+                        if (numLabels > 2) {
+                            var largestArea = 0.0
+                            for (i in 1 until numLabels) {
+                                val area = stats.get(i, Imgproc.CC_STAT_AREA)?.firstOrNull() ?: 0.0
+                                if (area > largestArea) largestArea = area
+                            }
+                            val minKeepArea = largestArea * 0.12
+                            val keepArr = IntArray(refinedW * refinedH)
+                            labels.get(0, 0, keepArr)
+                            val maskData = FloatArray(refinedW * refinedH)
+                            tightMask.get(0, 0, maskData)
+                            val keepLut = BooleanArray(numLabels)
+                            for (i in 1 until numLabels) {
+                                val area = stats.get(i, Imgproc.CC_STAT_AREA)?.firstOrNull() ?: 0.0
+                                keepLut[i] = area >= minKeepArea
+                            }
+                            for (p in keepArr.indices) {
+                                val lbl = keepArr[p]
+                                if (lbl > 0 && !keepLut[lbl]) maskData[p] = 0f
+                            }
+                            tightMask.put(0, 0, maskData)
+                        }
+                    } catch (_: Throwable) {
+                    } finally {
+                        binMask.release(); labels.release(); stats.release(); centroids.release()
+                    }
+
+                    // Crisp Joint Guided Filter (He et al.) snaps mask tightly to hair strands, ears, & shirt edges
+                    guidedFilter(guideF, tightMask, guided, radius = 5, eps = 0.0018)
                     tightMask.release()
                     Core.min(guided, Scalar(1.0), guided)
                     Core.max(guided, Scalar(0.0), guided)
@@ -159,10 +287,10 @@ object PortraitBlurEngine {
 
                     if (needBgBlur) {
                         val tBlur = System.nanoTime()
-                        // Dilate foreground slightly so stray subject edge pixels never bleed bright halos into wall blur
+                        // Tight dilation keeps subject edges from bleeding bright halos into blurred background
                         val fgMaskDil = Mat()
                         val bgWeight = Mat()
-                        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(9.0, 9.0))
+                        val kernel = Imgproc.getStructuringElement(Imgproc.MORPH_ELLIPSE, Size(7.0, 7.0))
                         Imgproc.threshold(guided, fgMaskDil, 0.25, 1.0, Imgproc.THRESH_BINARY)
                         Imgproc.dilate(fgMaskDil, fgMaskDil, kernel)
                         kernel.release()
@@ -302,8 +430,8 @@ object PortraitBlurEngine {
                     val bot = v01 + (v11 - v01) * fx
                     val rawAlpha = top + (bot - top) * fy
 
-                    // Tight smoothstep hugs hair/shirt boundary with zero bright halo fringe
-                    var t = (rawAlpha - 0.52f) * 3.85f
+                    // Smooth optical transition preserves fine hair strands without glowing halo
+                    var t = (rawAlpha - 0.46f) * 3.33f
                     if (t < 0f) t = 0f else if (t > 1f) t = 1f
                     val alpha = t * t * (3f - 2f * t)
 
@@ -424,6 +552,43 @@ object PortraitBlurEngine {
             a.release(); b.release(); meanA.release(); meanB.release()
         }
     }
+
+    private suspend fun detectFacesAnyOrientation(bmp: Bitmap): Pair<Int, List<Rect>> {
+        val det = faceDetector()
+        val w = bmp.width
+        val h = bmp.height
+        val faces0 = runFaceDetect(det, bmp, 0)
+        if (faces0.isNotEmpty()) return 0 to faces0
+        val faces90 = runFaceDetect(det, bmp, 90)
+        if (faces90.isNotEmpty()) {
+            val mapped = faces90.map { r ->
+                // Map coords from 90°-CW rotated image back to source image
+                Rect(r.top, h - r.right, r.bottom, h - r.left)
+            }
+            return 90 to mapped
+        }
+        val faces270 = runFaceDetect(det, bmp, 270)
+        if (faces270.isNotEmpty()) {
+            val mapped = faces270.map { r ->
+                // Map coords from 270°-CW (90°-CCW) rotated image back to source image
+                Rect(w - r.bottom, r.left, w - r.top, r.right)
+            }
+            return 270 to mapped
+        }
+        return 0 to emptyList()
+    }
+
+    private suspend fun runFaceDetect(det: FaceDetector, bmp: Bitmap, rotDeg: Int): List<Rect> =
+        suspendCancellableCoroutine { cont ->
+            val input = InputImage.fromBitmap(bmp, rotDeg)
+            det.process(input)
+                .addOnSuccessListener { list ->
+                    if (cont.isActive) cont.resume(list.map { it.boundingBox })
+                }
+                .addOnFailureListener {
+                    if (cont.isActive) cont.resume(emptyList())
+                }
+        }
 
     private suspend fun runSegmentation(
         segmenter: com.google.mlkit.vision.segmentation.Segmenter,

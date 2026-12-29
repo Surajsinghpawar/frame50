@@ -9,6 +9,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -64,9 +68,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
@@ -555,18 +562,97 @@ private fun DevelopPreviewArea(
     onToggleSplit: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    Box(modifier = modifier, contentAlignment = Alignment.Center) {
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var panX by remember { mutableFloatStateOf(0f) }
+    var panY by remember { mutableFloatStateOf(0f) }
+    val origKey = sourceBitmap?.hashCode() ?: 0
+    LaunchedEffect(origKey) {
+        zoomScale = 1f; panX = 0f; panY = 0f
+    }
+
+    Box(modifier = modifier.clipToBounds(), contentAlignment = Alignment.Center) {
         val orig = sourceBitmap
         val edited = previewBitmap ?: sourceBitmap
         if (orig != null && edited != null) {
-            BeforeAfterSlider(
-                originalBitmap = orig,
-                editedBitmap = edited,
-                splitEnabled = splitCompareEnabled,
-                modifier = Modifier.fillMaxSize()
-            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .pointerInput(Unit) {
+                        detectTapGestures(
+                            onDoubleTap = {
+                                if (zoomScale > 1.2f) {
+                                    zoomScale = 1f; panX = 0f; panY = 0f
+                                } else {
+                                    zoomScale = 2.5f
+                                }
+                            }
+                        )
+                    }
+                    .pointerInput(splitCompareEnabled) {
+                        awaitEachGesture {
+                            do {
+                                val event = awaitPointerEvent()
+                                val pressed = event.changes.count { it.pressed }
+                                if (pressed >= 2) {
+                                    val z = event.calculateZoom()
+                                    val pan = event.calculatePan()
+                                    val nextScale = (zoomScale * z).coerceIn(1f, 5f)
+                                    zoomScale = nextScale
+                                    if (nextScale > 1.02f) {
+                                        val maxPanX = size.width * (nextScale - 1f) * 0.5f
+                                        val maxPanY = size.height * (nextScale - 1f) * 0.5f
+                                        panX = (panX + pan.x).coerceIn(-maxPanX, maxPanX)
+                                        panY = (panY + pan.y).coerceIn(-maxPanY, maxPanY)
+                                    } else {
+                                        panX = 0f; panY = 0f
+                                    }
+                                    event.changes.forEach { it.consume() }
+                                } else if (!splitCompareEnabled && pressed == 1 && zoomScale > 1.05f) {
+                                    val pan = event.calculatePan()
+                                    val maxPanX = size.width * (zoomScale - 1f) * 0.5f
+                                    val maxPanY = size.height * (zoomScale - 1f) * 0.5f
+                                    if (abs(pan.x) > 0.5f || abs(pan.y) > 0.5f) {
+                                        panX = (panX + pan.x).coerceIn(-maxPanX, maxPanX)
+                                        panY = (panY + pan.y).coerceIn(-maxPanY, maxPanY)
+                                        event.changes.forEach { it.consume() }
+                                    }
+                                }
+                            } while (event.changes.any { it.pressed })
+                        }
+                    }
+                    .graphicsLayer(
+                        scaleX = zoomScale,
+                        scaleY = zoomScale,
+                        translationX = panX,
+                        translationY = panY
+                    )
+            ) {
+                BeforeAfterSlider(
+                    originalBitmap = orig,
+                    editedBitmap = edited,
+                    splitEnabled = splitCompareEnabled,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
         } else {
             CircularProgressIndicator(color = FrameColors.Amber)
+        }
+
+        if (zoomScale > 1.05f) {
+            Text(
+                String.format(Locale.US, "%.1f× · RESET", zoomScale),
+                color = FrameColors.Bg,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Bold,
+                fontFamily = FontFamily.Monospace,
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(10.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(FrameColors.Amber)
+                    .clickable { zoomScale = 1f; panX = 0f; panY = 0f }
+                    .padding(horizontal = 8.dp, vertical = 4.dp)
+            )
         }
 
         if (isRendering) {

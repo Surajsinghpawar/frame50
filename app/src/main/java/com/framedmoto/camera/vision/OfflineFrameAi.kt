@@ -94,7 +94,8 @@ object OfflineFrameAi {
         rollDeg: Float,
         hasShakeRisk: Boolean = false,
         iso: Int = 100,
-        runImageLabeler: Boolean = true
+        runImageLabeler: Boolean = true,
+        isPortraitMode: Boolean = false
     ): ScanResult? = withContext(Dispatchers.Default) {
         val input = InputImage.fromByteArray(
             analysis.nv21,
@@ -120,7 +121,8 @@ object OfflineFrameAi {
                 currentZoomRatio = currentZoomRatio,
                 rollDeg = rollDeg,
                 hasShakeRisk = hasShakeRisk,
-                iso = iso
+                iso = iso,
+                isPortraitMode = isPortraitMode
             )
         } finally {
             if (!smallBmp.isRecycled) smallBmp.recycle()
@@ -138,7 +140,8 @@ object OfflineFrameAi {
         rollDeg: Float,
         hasShakeRisk: Boolean = false,
         iso: Int = 100,
-        runImageLabeler: Boolean = true
+        runImageLabeler: Boolean = true,
+        isPortraitMode: Boolean = false
     ): ScanResult? = withContext(Dispatchers.Default) {
         val faces = runCatching { detectFaces(frame) }.getOrDefault(emptyList())
         val labels = if (runImageLabeler) {
@@ -152,7 +155,8 @@ object OfflineFrameAi {
             currentZoomRatio = currentZoomRatio,
             rollDeg = rollDeg,
             hasShakeRisk = hasShakeRisk,
-            iso = iso
+            iso = iso,
+            isPortraitMode = isPortraitMode
         )
     }
 
@@ -164,13 +168,15 @@ object OfflineFrameAi {
         currentZoomRatio: Float,
         rollDeg: Float,
         hasShakeRisk: Boolean,
-        iso: Int
+        iso: Int,
+        isPortraitMode: Boolean = false
     ): ScanResult? {
         val base = CompositionScanner.scanLiveWithFaces(
             frame = frame,
             currentLens = currentLens,
             currentZoomRatio = currentZoomRatio,
-            faceBoxes = faces.map { it.box }
+            faceBoxes = faces.map { it.box },
+            isPortraitMode = isPortraitMode
         ) ?: return null
 
         val effLens = CompositionScanner.effectiveLensKind(currentLens, currentZoomRatio)
@@ -194,10 +200,19 @@ object OfflineFrameAi {
             else -> base.subjectLabel
         }
 
-        // Compute TRUE FrameReadiness (fixes always-green bug!)
-        val edgeClipped = base.targetBox.left <= 0.03f || base.targetBox.right >= 0.97f ||
-            base.targetBox.top <= 0.03f || base.targetBox.bottom >= 0.97f
-        val needsLensSwitch = effLens != base.recommendedLens
+        // Compute TRUE FrameReadiness (check raw face box for clipping on close-up portraits, not padded torso box!)
+        val isCloseUpFace = primaryFace != null && (primaryFace.box.height >= 0.34f || primaryFace.box.width >= 0.36f)
+        val edgeClipped = if (primaryFace != null && isCloseUpFace) {
+            primaryFace.box.left <= 0.02f || primaryFace.box.right >= 0.98f || primaryFace.box.top <= 0.02f
+        } else {
+            base.targetBox.left <= 0.03f || base.targetBox.right >= 0.97f ||
+                base.targetBox.top <= 0.03f || base.targetBox.bottom >= 0.97f
+        }
+        val needsLensSwitch = if (isPortraitMode && primaryFace != null) {
+            abs(currentZoomRatio - base.recommendedZoomRatio) >= 0.45f
+        } else {
+            effLens != base.recommendedLens
+        }
         val readinessResult = evaluateReadiness(
             targetBox = base.targetBox,
             rollDeg = rollDeg,
@@ -301,18 +316,18 @@ object OfflineFrameAi {
         when {
             absTilt > 5.0f -> {
                 score -= 24
-                if (priorityTip == null) priorityTip = "Level horizon (${absTilt.toInt()}° tilt)"
+                if (priorityTip == null) priorityTip = "↻ Level horizon (${absTilt.toInt()}° tilt)"
             }
             absTilt > 2.2f -> {
                 score -= 12
-                if (priorityTip == null) priorityTip = "Straighten slightly (${absTilt.toInt()}°)"
+                if (priorityTip == null) priorityTip = "↻ Straighten slightly (${absTilt.toInt()}°)"
             }
         }
 
         // 5) Framing alignment (thirds / center balance + edge clipping)
         if (edgeClipped) {
             score -= 18
-            if (priorityTip == null) priorityTip = "Subject near edge — step back"
+            if (priorityTip == null) priorityTip = "↔ Subject near edge — step back"
         }
         val dx = abs(targetBox.centerX - 0.5f)
         val dy = abs(targetBox.centerY - 0.5f)
@@ -321,10 +336,10 @@ object OfflineFrameAi {
             score -= 16
             if (priorityTip == null) {
                 priorityTip = when {
-                    targetBox.centerX - 0.5f > 0.22f -> "Pan slightly right"
-                    targetBox.centerX - 0.5f < -0.22f -> "Pan slightly left"
-                    targetBox.centerY - 0.5f > 0.22f -> "Tilt slightly down"
-                    else -> "Tilt slightly up"
+                    targetBox.centerX - 0.5f > 0.22f -> "→ Pan right to center"
+                    targetBox.centerX - 0.5f < -0.22f -> "← Pan left to center"
+                    targetBox.centerY - 0.5f > 0.22f -> "↓ Tilt down to center"
+                    else -> "↑ Tilt up to center"
                 }
             }
         } else if (dx > 0.14f || dy > 0.14f) {

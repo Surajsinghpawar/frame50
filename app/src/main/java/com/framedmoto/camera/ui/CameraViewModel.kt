@@ -66,7 +66,7 @@ data class CameraUiState(
     val timerCountdownSec: Int = 0,
     val captureMode: com.framedmoto.camera.data.CaptureMode = com.framedmoto.camera.data.CaptureMode.PHOTO,
     val qualityMode: com.framedmoto.camera.data.CaptureQualityMode = com.framedmoto.camera.data.CaptureQualityMode.QUALITY,
-    val portraitFocalLength: com.framedmoto.camera.data.PortraitFocalLength = com.framedmoto.camera.data.PortraitFocalLength.MM50,
+    val portraitFocalLength: com.framedmoto.camera.data.PortraitFocalLength = com.framedmoto.camera.data.PortraitFocalLength.MM72,
     val portraitFStop: Float = 2.0f,
     val portraitLighting: com.framedmoto.camera.data.PortraitLighting = com.framedmoto.camera.data.PortraitLighting.NATURAL,
     val autoSuggestion: ScanResult? = null,
@@ -534,6 +534,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         val runLabeler = (autoSuggestTick % 3 == 0)
                         autoSuggestTick++
                         val yuvFrame = awaitLiveAnalysisFrame()
+                        val isPort = s.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT
                         val raw = if (yuvFrame != null) {
                             com.framedmoto.camera.vision.OfflineFrameAi.analyzeLiveFrame(
                                 analysis = yuvFrame,
@@ -542,7 +543,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 rollDeg = s.rollDeg,
                                 hasShakeRisk = shakeWarn != null,
                                 iso = iso,
-                                runImageLabeler = runLabeler
+                                runImageLabeler = runLabeler,
+                                isPortraitMode = isPort
                             )
                         } else {
                             val bmp = runCatching { tv.getBitmap(240, 320) }.getOrNull()
@@ -555,7 +557,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                         rollDeg = s.rollDeg,
                                         hasShakeRisk = shakeWarn != null,
                                         iso = iso,
-                                        runImageLabeler = runLabeler
+                                        runImageLabeler = runLabeler,
+                                        isPortraitMode = isPort
                                     )
                                 } finally {
                                     bmp.recycle()
@@ -722,7 +725,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         pushCameraSnapshot()
         val zoomNow = cameraController.digitalZoomRatio
         val effKind = CompositionScanner.effectiveLensKind(_state.value.activeLens?.kind ?: LensKind.WIDE, zoomNow)
-        if (effKind != sug.recommendedLens) {
+        if (_state.value.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT && !effKind.isFront) {
+            setZoomRatio(sug.recommendedZoomRatio)
+        } else if (effKind != sug.recommendedLens) {
             selectLens(sug.recommendedLens)
         }
         val step = _state.value.activeLens?.evStep ?: (1f / 3f)
@@ -730,7 +735,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             setEvSteps((sug.recommendedEv / step).toInt())
         }
         _state.update { it.copy(autoSuggestion = null) }
-        showBanner("Applied: ${sug.subjectLabel} · ${sug.recommendedLens.zoomLabel}")
+        val eqMm = com.framedmoto.camera.data.Edge50UltraProfile.equivalentFocalMm(sug.recommendedZoomRatio, effKind.isFront)
+        showBanner("Applied: ${sug.subjectLabel} · ${eqMm}mm")
     }
 
     fun toggleQualityMode() {
@@ -1124,7 +1130,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     rollDeg = _state.value.rollDeg,
                     hasShakeRisk = _state.value.shakeWarning != null,
                     iso = cameraController.lastObservedIso,
-                    runImageLabeler = true
+                    runImageLabeler = true,
+                    isPortraitMode = _state.value.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT
                 ) ?: CompositionScanner.scan(
                     frame = frame,
                     currentLens = curLens,
@@ -1157,12 +1164,22 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun applyScanLensSuggestion() {
         val scan = _state.value.scanResult ?: return
         pushCameraSnapshot()
-        selectLens(scan.recommendedLens)
+        if (_state.value.captureMode == com.framedmoto.camera.data.CaptureMode.PORTRAIT &&
+            _state.value.activeLens?.kind?.isFront != true
+        ) {
+            setZoomRatio(scan.recommendedZoomRatio)
+        } else {
+            selectLens(scan.recommendedLens)
+        }
         val step = _state.value.activeLens?.evStep ?: (1f / 3f)
         if (scan.recommendedEv != 0f) {
             setEvSteps((scan.recommendedEv / step).toInt())
         }
-        showBanner("Switched to ${scan.recommendedLens.zoomLabel} ${scan.recommendedLens.shortSpec}")
+        val eqMm = com.framedmoto.camera.data.Edge50UltraProfile.equivalentFocalMm(
+            scan.recommendedZoomRatio,
+            _state.value.activeLens?.kind?.isFront == true
+        )
+        showBanner("Switched to ${eqMm}mm")
     }
 
     fun clearScan() {

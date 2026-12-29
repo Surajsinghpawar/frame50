@@ -82,12 +82,14 @@ object CompositionScanner {
         frame: Bitmap,
         currentLens: LensKind,
         currentZoomRatio: Float,
-        faceBoxes: List<NormalizedBox>
+        faceBoxes: List<NormalizedBox>,
+        isPortraitMode: Boolean = false
     ): ScanResult? = scanOnDeviceInternal(
         frame = frame,
         currentLens = currentLens,
         currentZoomRatio = currentZoomRatio,
-        faceBoxes = faceBoxes
+        faceBoxes = faceBoxes,
+        isPortraitMode = isPortraitMode
     )
 
     /**
@@ -117,7 +119,8 @@ object CompositionScanner {
         frame: Bitmap,
         currentLens: LensKind,
         currentZoomRatio: Float,
-        faceBoxes: List<NormalizedBox>
+        faceBoxes: List<NormalizedBox>,
+        isPortraitMode: Boolean = false
     ): ScanResult? {
         val effLens = effectiveLensKind(currentLens, currentZoomRatio)
         val gw = 48
@@ -255,20 +258,25 @@ object CompositionScanner {
         var bestRule = "Rule of Thirds"
 
         if (faceBoxes.isNotEmpty()) {
-            // Advanced face-aware portrait/group framing (keeps generous headroom + eye-line on upper third)
+            // Advanced face-aware portrait/group framing (tighter padding on close-ups so box stays clean)
             val minL = faceBoxes.minOf { it.left }
             val minT = faceBoxes.minOf { it.top }
             val maxR = faceBoxes.maxOf { it.right }
             val maxB = faceBoxes.maxOf { it.bottom }
             val fw = maxR - minL
             val fh = maxB - minT
-            val padX = (fw * 0.45f).coerceIn(0.08f, 0.20f)
-            val padTop = (fh * 0.55f).coerceIn(0.07f, 0.16f)
-            val padBot = (fh * 1.45f).coerceIn(0.18f, 0.42f)
+            val isCloseUp = faceBoxes.size == 1 && (fh >= 0.34f || fw >= 0.36f)
+            val padX = if (isCloseUp) (fw * 0.22f).coerceIn(0.05f, 0.12f) else (fw * 0.45f).coerceIn(0.08f, 0.20f)
+            val padTop = if (isCloseUp) (fh * 0.28f).coerceIn(0.05f, 0.12f) else (fh * 0.55f).coerceIn(0.07f, 0.16f)
+            val padBot = if (isCloseUp) (fh * 0.52f).coerceIn(0.10f, 0.22f) else (fh * 1.45f).coerceIn(0.18f, 0.42f)
             bestBox = NormalizedBox(minL - padX, minT - padTop, maxR + padX, maxB + padBot).clamped()
             bestScale = max(bestBox.width, bestBox.height)
             bestScore = 0.90f
-            bestRule = if (faceBoxes.size >= 2) "Group Balance" else "Eye-Line Thirds"
+            bestRule = when {
+                faceBoxes.size >= 2 -> "Group Balance"
+                isCloseUp -> "Close-Up Portrait"
+                else -> "Eye-Line Thirds"
+            }
         } else {
             val scales = listOf(0.40f, 0.56f, 0.74f)
             val aspectRatios = listOf(0.8f, 0.75f)
@@ -359,14 +367,39 @@ object CompositionScanner {
                 if (effLens == LensKind.TELEPHOTO) "Switch to 1× to fit everyone comfortably"
                 else buildTip(bestBox, "Keep heads below top third · Level horizon")
             )
-            faceBoxes.size == 1 -> Quad(
-                if (effLens == LensKind.ULTRAWIDE) LensKind.WIDE else effLens,
-                if (effLens == LensKind.ULTRAWIDE) 1.0f else currentZoomRatio,
-                if (backlit) "Backlit Portrait" else "Portrait",
-                if (effLens == LensKind.ULTRAWIDE) "Use 1×/PORTRAIT for natural face proportions"
-                else if (backlit) "Tap face to expose · +0.5 EV recommended"
-                else buildTip(bestBox, "Eyes near top third line · Natural headroom")
-            )
+            faceBoxes.size == 1 -> {
+                val fh = faceBoxes[0].height
+                val eqMm = com.framedmoto.camera.data.Edge50UltraProfile.equivalentFocalMm(currentZoomRatio, effLens.isFront)
+                when {
+                    effLens == LensKind.ULTRAWIDE -> Quad(
+                        LensKind.WIDE, if (isPortraitMode) 3.0f else 1.0f,
+                        if (backlit) "Backlit Portrait" else "Portrait",
+                        if (isPortraitMode) "Switch to 72mm (3×) for natural face proportions"
+                        else "Use 1×/PORTRAIT for natural face proportions"
+                    )
+                    isPortraitMode && fh < 0.17f && currentZoomRatio < 2.65f -> Quad(
+                        LensKind.TELEPHOTO, 3.0f,
+                        if (backlit) "Backlit Portrait" else "Portrait",
+                        "Subject small at ${eqMm}mm · try 72mm (3× OIS)"
+                    )
+                    isPortraitMode && fh > 0.52f && currentZoomRatio >= 2.60f -> Quad(
+                        LensKind.WIDE, 1.52f,
+                        if (backlit) "Backlit Close-Up" else "Close-Up Portrait",
+                        "Very tight at ${eqMm}mm · step back or try 35/50mm"
+                    )
+                    else -> Quad(
+                        effLens, currentZoomRatio,
+                        when {
+                            backlit -> "Backlit Portrait"
+                            fh >= 0.34f -> "Close-Up Portrait"
+                            else -> "Portrait"
+                        },
+                        if (backlit) "Tap face to expose · +0.5 EV recommended"
+                        else if (fh >= 0.34f) "Good close-up at ${eqMm}mm · Keep eyes sharp"
+                        else buildTip(bestBox, "Eyes near top third · ${eqMm}mm portrait")
+                    )
+                }
+            }
             document -> Quad(
                 if (effLens == LensKind.ULTRAWIDE) LensKind.WIDE else effLens,
                 if (effLens == LensKind.ULTRAWIDE) 1.0f else currentZoomRatio,
