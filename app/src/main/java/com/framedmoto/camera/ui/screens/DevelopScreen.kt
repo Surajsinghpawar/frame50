@@ -97,6 +97,7 @@ import com.framedmoto.camera.editor.AiProGradeEngine
 import com.framedmoto.camera.editor.CubeLutEngine
 import com.framedmoto.camera.editor.FilmLabEngine
 import com.framedmoto.camera.editor.FilmPresets
+import com.framedmoto.camera.editor.NeuralEnhanceEngine
 import com.framedmoto.camera.editor.OpenCvMergeEngine
 import com.framedmoto.camera.editor.PortraitBlurEngine
 import com.framedmoto.camera.editor.SceneEnhanceEngine
@@ -200,6 +201,7 @@ fun DevelopScreen(
     var autoExposureColor by remember { mutableStateOf(true) }
     var portraitBlurStrength by remember { mutableFloatStateOf(0.65f) }
     var portraitLighting by remember { mutableStateOf(PortraitLighting.NATURAL) }
+    var neuralStrength by remember { mutableFloatStateOf(0.70f) }
     var showCloudConsentDialog by remember { mutableStateOf(false) }
 
     var sceneAnalysis by remember(record.id) { mutableStateOf<SceneAnalysis?>(null) }
@@ -482,7 +484,7 @@ fun DevelopScreen(
 
         val panelHeight by animateDpAsState(
             targetValue = when (activeTab) {
-                LabTab.STUDIO -> 340.dp
+                LabTab.STUDIO -> 410.dp
                 LabTab.SCENE -> 348.dp
                 else -> 220.dp
             },
@@ -609,11 +611,13 @@ fun DevelopScreen(
                     autoExposureColor = autoExposureColor,
                     portraitBlurStrength = portraitBlurStrength,
                     portraitLighting = portraitLighting,
+                    neuralStrength = neuralStrength,
                     cloudAiEditEnabled = cloudAiEditEnabled,
                     onSharpenChange = { sharpenStrength = it },
                     onToggleAutoExposure = { autoExposureColor = !autoExposureColor },
                     onPortraitBlurChange = { portraitBlurStrength = it },
                     onSelectPortraitLighting = { portraitLighting = it },
+                    onNeuralStrengthChange = { neuralStrength = it },
                     onMergeTopFrames = onMergeTopFrames,
                     onOpenSettings = onOpenSettings,
                     onRequestCloudConsent = { showCloudConsentDialog = true },
@@ -1829,11 +1833,13 @@ private fun StudioTabPanel(
     autoExposureColor: Boolean,
     portraitBlurStrength: Float,
     portraitLighting: PortraitLighting,
+    neuralStrength: Float,
     cloudAiEditEnabled: Boolean,
     onSharpenChange: (Float) -> Unit,
     onToggleAutoExposure: () -> Unit,
     onPortraitBlurChange: (Float) -> Unit,
     onSelectPortraitLighting: (PortraitLighting) -> Unit,
+    onNeuralStrengthChange: (Float) -> Unit,
     onMergeTopFrames: ((String, Float) -> Unit, (Boolean, String?) -> Unit) -> Unit,
     onOpenSettings: () -> Unit,
     onRequestCloudConsent: () -> Unit,
@@ -1977,6 +1983,47 @@ private fun StudioTabPanel(
                 }
             )
         }
+
+        StudioActionButton(
+            icon = Icons.Rounded.AutoAwesome,
+            title = "NEURAL TONE (ZERO-DCE)",
+            subtitle = "Offline 0.2 MB LiteRT · GPU tone curve · saves copy",
+            enabled = !isProcessingStudio,
+            highlight = true,
+            accent = true,
+            modifier = Modifier.fillMaxWidth(),
+            onClick = {
+                scope.launch {
+                    onStudioState(true, "Loading Zero-DCE LiteRT…", 0.05f)
+                    var src: Bitmap? = null
+                    var out: Bitmap? = null
+                    try {
+                        src = withContext(Dispatchers.IO) { repository.loadScaledBitmap(record.originalPath, maxEdge = 2800) }
+                        if (src == null) {
+                            Toast.makeText(context, "Could not load original", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val result = NeuralEnhanceEngine.enhance(context, src, neuralStrength) { label, frac ->
+                                onStudioState(true, label, frac)
+                            }
+                            result.onSuccess { (bmp, backend) ->
+                                out = bmp
+                                val newRec = repository.saveDerivedEditAsNewRecord(record, bmp, "NEURAL")
+                                onDerivedRecordCreated(newRec, "Saved Neural Tone ($backend)")
+                            }.onFailure { err ->
+                                Toast.makeText(context, "Neural Tone failed: ${err.message}", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    } catch (t: Throwable) {
+                        Toast.makeText(context, "Neural Tone failed: ${t.message}", Toast.LENGTH_LONG).show()
+                    } finally {
+                        src?.recycle()
+                        out?.recycle()
+                        onStudioState(false, "", -1f)
+                    }
+                }
+            }
+        )
+        LabSlider("Neural Strength", neuralStrength, 0.20f..1.0f, onChange = onNeuralStrengthChange)
 
         Text("Set tweaks below, then tap AUTO + SHARP or PORTRAIT BLUR to save a new copy:", color = FrameColors.Muted, fontSize = 9.sp, fontFamily = FontFamily.Monospace)
 

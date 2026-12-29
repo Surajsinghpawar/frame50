@@ -2358,6 +2358,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         textureViewRef = null
         com.framedmoto.camera.vision.OfflineFrameAi.releaseClients()
         com.framedmoto.camera.editor.PortraitBlurEngine.releaseClient()
+        com.framedmoto.camera.editor.NeuralEnhanceEngine.releaseModel()
         cameraController.release()
     }
 }
