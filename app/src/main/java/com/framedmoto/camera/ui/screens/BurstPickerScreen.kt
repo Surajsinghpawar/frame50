@@ -28,6 +28,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -64,6 +65,7 @@ fun BurstPickerScreen(
     repository: PhotoRepository,
     onSelectFrame: (BurstSavedFrame) -> Unit,
     onMergeTopFrames: ((String, Float) -> Unit, (Boolean, String?) -> Unit) -> Unit = { _, done -> done(false, null) },
+    onSaveAllFrames: ((Int, Int) -> Unit, (Int) -> Unit) -> Unit = { _, done -> done(0) },
     onBack: () -> Unit
 ) {
     val frames = record.burstFrames
@@ -72,6 +74,10 @@ fun BurstPickerScreen(
     var isMerging by remember { mutableStateOf(false) }
     var mergeLabel by remember { mutableStateOf("") }
     var mergeProgress by remember { mutableStateOf(0f) }
+    var isExportingAll by remember { mutableStateOf(false) }
+    var exportDone by remember { mutableIntStateOf(0) }
+    var exportTotal by remember { mutableIntStateOf(0) }
+    var exportNotice by remember { mutableStateOf<String?>(null) }
 
     var previewBmp by remember(activeFrame?.filePath) { mutableStateOf<Bitmap?>(null) }
     LaunchedEffect(activeFrame?.filePath) {
@@ -309,66 +315,115 @@ fun BurstPickerScreen(
             }
         }
 
-        // Confirm + Merge HDR Actions
-        Row(
+        // Confirm + Merge HDR + Batch Export Actions
+        Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 16.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             if (frames.size >= 2) {
                 Button(
                     onClick = {
-                        isMerging = true
-                        mergeLabel = "Aligning frames…"
-                        mergeProgress = 0.05f
-                        onMergeTopFrames(
-                            { label, frac ->
-                                mergeLabel = label
-                                mergeProgress = frac
+                        isExportingAll = true
+                        exportDone = 0
+                        exportTotal = frames.size
+                        exportNotice = null
+                        onSaveAllFrames(
+                            { done, total ->
+                                exportDone = done
+                                exportTotal = total
                             },
-                            { _, _ -> isMerging = false }
+                            { saved ->
+                                isExportingAll = false
+                                exportNotice = "Saved $saved/${frames.size} frames to Pictures/Frame50"
+                            }
                         )
                     },
-                    enabled = !isMerging,
+                    enabled = !isMerging && !isExportingAll,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = FrameColors.SurfaceHigh,
-                        contentColor = FrameColors.Amber
+                        contentColor = FrameColors.Cream
                     ),
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .border(1.dp, FrameColors.Amber.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                        .fillMaxWidth()
+                        .height(40.dp)
+                        .border(1.dp, FrameColors.Border, RoundedCornerShape(12.dp))
                 ) {
+                    Icon(Icons.Rounded.SaveAlt, contentDescription = null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(6.dp))
                     Text(
-                        "MERGE HDR",
+                        when {
+                            isExportingAll -> "SAVING $exportDone/$exportTotal…"
+                            exportNotice != null -> exportNotice!!.uppercase()
+                            else -> "SAVE ALL TOP ${frames.size}"
+                        },
                         fontSize = 11.sp,
                         fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
                         letterSpacing = 0.6.sp
                     )
                 }
             }
-            Button(
-                onClick = { activeFrame?.let(onSelectFrame) },
-                enabled = activeFrame != null && !isMerging,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = if (selectedIdx == 0) FrameColors.Mint else FrameColors.Amber,
-                    contentColor = FrameColors.Bg
-                ),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier
-                    .weight(1.4f)
-                    .height(48.dp)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    if (selectedIdx == 0) "USE BEST" else "USE #${selectedIdx + 1}",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.8.sp
-                )
+                if (frames.size >= 2) {
+                    Button(
+                        onClick = {
+                            isMerging = true
+                            mergeLabel = "Aligning frames…"
+                            mergeProgress = 0.05f
+                            onMergeTopFrames(
+                                { label, frac ->
+                                    mergeLabel = label
+                                    mergeProgress = frac
+                                },
+                                { _, _ -> isMerging = false }
+                            )
+                        },
+                        enabled = !isMerging && !isExportingAll,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = FrameColors.SurfaceHigh,
+                            contentColor = FrameColors.Amber
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(48.dp)
+                            .border(1.dp, FrameColors.Amber.copy(alpha = 0.6f), RoundedCornerShape(12.dp))
+                    ) {
+                        Text(
+                            "MERGE HDR",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp
+                        )
+                    }
+                }
+                Button(
+                    onClick = { activeFrame?.let(onSelectFrame) },
+                    enabled = activeFrame != null && !isMerging && !isExportingAll,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = if (selectedIdx == 0) FrameColors.Mint else FrameColors.Amber,
+                        contentColor = FrameColors.Bg
+                    ),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1.4f)
+                        .height(48.dp)
+                ) {
+                    Icon(Icons.Rounded.Check, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        if (selectedIdx == 0) "USE BEST" else "USE #${selectedIdx + 1}",
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = 0.8.sp
+                    )
+                }
             }
         }
     }

@@ -165,6 +165,11 @@ private fun Frame50App(viewModel: CameraViewModel) {
                         }
                         viewModel.selectCaptureMode(mode)
                     },
+                    onSetVideoResolution = viewModel::setVideoResolution,
+                    onSetVideoFps = viewModel::setVideoFps,
+                    onToggleVideoHlg10 = viewModel::toggleVideoHlg10,
+                    onTogglePauseVideo = viewModel::togglePauseVideo,
+                    onCaptureVideoSnapshot = viewModel::captureVideoSnapshot,
                     onTapFocus = viewModel::triggerTapToFocus,
                     onPinchZoom = viewModel::onPinchZoom,
                     onScanClick = viewModel::triggerAiScan,
@@ -200,6 +205,7 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     repository = viewModel.photoRepository,
                     onSelectFrame = { frame -> viewModel.selectBurstFrame(frame) },
                     onMergeTopFrames = { onProg, onDone -> viewModel.mergeTopBurstFrames(rec, onProg, onDone) },
+                    onSaveAllFrames = { onProg, onDone -> viewModel.exportAllBurstFrames(rec, onProg, onDone) },
                     onBack = { viewModel.navigateTo(AppScreen.CAMERA) }
                 )
             } else {

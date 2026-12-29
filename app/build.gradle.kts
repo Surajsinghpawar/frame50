@@ -17,8 +17,8 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 19
-        versionName = "2.5.0-video-hlg10-fast"
+        versionCode = 20
+        versionName = "2.6.0-pro-suite"
 
         vectorDrawables {
             useSupportLibrary = true

@@ -49,7 +49,10 @@ import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.LocalFlorist
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PhotoCamera
 import androidx.compose.material.icons.rounded.PhotoLibrary
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Timer
 import androidx.compose.material.icons.rounded.Tune
@@ -100,6 +103,8 @@ import com.framedmoto.camera.data.PortraitLighting
 import com.framedmoto.camera.data.ResolvedLens
 import com.framedmoto.camera.data.ScanResult
 import com.framedmoto.camera.data.TimerMode
+import com.framedmoto.camera.data.VideoFps
+import com.framedmoto.camera.data.VideoResolution
 import com.framedmoto.camera.data.WhiteBalancePreset
 import com.framedmoto.camera.ui.CameraUiState
 import com.framedmoto.camera.ui.components.LiveHistogramCard
@@ -141,6 +146,11 @@ fun CameraScreen(
     onToggleHistogram: () -> Unit = {},
     onToggleFocusPeaking: () -> Unit = {},
     onSelectCaptureMode: (CaptureMode) -> Unit = {},
+    onSetVideoResolution: (VideoResolution) -> Unit = {},
+    onSetVideoFps: (VideoFps) -> Unit = {},
+    onToggleVideoHlg10: () -> Unit = {},
+    onTogglePauseVideo: () -> Unit = {},
+    onCaptureVideoSnapshot: () -> Unit = {},
     onTapFocus: (Float, Float) -> Unit,
     onPinchZoom: (Float) -> Unit,
     onScanClick: () -> Unit,
@@ -429,6 +439,15 @@ fun CameraScreen(
             )
         }
 
+        AnimatedVisibility(visible = state.captureMode == CaptureMode.VIDEO && !state.isRecordingVideo) {
+            VideoDrawer(
+                state = state,
+                onSetVideoResolution = onSetVideoResolution,
+                onSetVideoFps = onSetVideoFps,
+                onToggleVideoHlg10 = onToggleVideoHlg10
+            )
+        }
+
         ZoomAndScanRow(
             state = state,
             activeLens = activeLens,
@@ -454,6 +473,8 @@ fun CameraScreen(
             },
             onCapture = onCapture,
             onFlipCamera = onFlipCamera,
+            onTogglePauseVideo = onTogglePauseVideo,
+            onCaptureVideoSnapshot = onCaptureVideoSnapshot,
             onToggleSingleBurst = onToggleSingleBurst
         )
     }
@@ -1253,17 +1274,33 @@ private fun BoxScope.BurstOverlayPills(
     if (state.isRecordingVideo) {
         val mins = state.videoElapsedSec / 60
         val secs = state.videoElapsedSec % 60
-        val timeText = String.format(Locale.US, "● REC %02d:%02d", mins, secs)
+        val prefix = if (state.isVideoPaused) "❚❚ PAUSED" else "● REC"
+        val timeText = String.format(Locale.US, "%s %02d:%02d", prefix, mins, secs)
         Row(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .padding(top = 48.dp)
-                .background(FrameColors.Danger.copy(alpha = 0.92f), RoundedCornerShape(16.dp))
+                .background(
+                    if (state.isVideoPaused) FrameColors.OverlayDark.copy(alpha = 0.92f)
+                    else FrameColors.Danger.copy(alpha = 0.92f),
+                    RoundedCornerShape(16.dp)
+                )
+                .border(
+                    width = if (state.isVideoPaused) 1.dp else 0.dp,
+                    color = if (state.isVideoPaused) FrameColors.Amber else Color.Transparent,
+                    shape = RoundedCornerShape(16.dp)
+                )
                 .padding(horizontal = 14.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Text(timeText, color = Color.White, fontSize = 11.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.Bold)
+            Text(
+                timeText,
+                color = if (state.isVideoPaused) FrameColors.Amber else Color.White,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold
+            )
             Text(state.videoSpecLabel, color = Color.White.copy(alpha = 0.85f), fontSize = 9.sp, fontFamily = FontFamily.Monospace)
         }
     }
@@ -1668,6 +1705,68 @@ private fun CaptureModeBar(
 }
 
 @Composable
+private fun VideoDrawer(
+    state: CameraUiState,
+    onSetVideoResolution: (VideoResolution) -> Unit,
+    onSetVideoFps: (VideoFps) -> Unit,
+    onToggleVideoHlg10: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(FrameColors.Surface)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            VideoResolution.entries.forEach { res ->
+                Chip(res.label, state.videoResolution == res) { onSetVideoResolution(res) }
+            }
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+            VideoFps.entries.forEach { fps ->
+                val disabled60 = fps == VideoFps.FPS_60 && !state.supports60Fps
+                val selected = state.videoFps == fps && !disabled60
+                Text(
+                    if (disabled60) "60×" else fps.label,
+                    color = when {
+                        selected -> FrameColors.Bg
+                        disabled60 -> FrameColors.Muted.copy(alpha = 0.45f)
+                        else -> FrameColors.Cream
+                    },
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(if (selected) FrameColors.Amber else FrameColors.SurfaceHigh)
+                        .clickable { onSetVideoFps(fps) }
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                )
+            }
+        }
+        val hlgSelected = state.videoHlg10Enabled && state.supportsHlg10
+        Text(
+            if (hlgSelected) "HLG10" else "SDR",
+            color = when {
+                hlgSelected -> FrameColors.Bg
+                !state.supportsHlg10 -> FrameColors.Muted.copy(alpha = 0.45f)
+                else -> FrameColors.Cream
+            },
+            fontSize = 10.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(if (hlgSelected) FrameColors.Mint else FrameColors.SurfaceHigh)
+                .clickable(onClick = onToggleVideoHlg10)
+                .padding(horizontal = 9.dp, vertical = 5.dp)
+        )
+    }
+}
+
+@Composable
 private fun ShutterDeck(
     state: CameraUiState,
     activeLens: ResolvedLens?,
@@ -1677,6 +1776,8 @@ private fun ShutterDeck(
     onToggleProDrawer: () -> Unit,
     onCapture: () -> Unit,
     onFlipCamera: () -> Unit,
+    onTogglePauseVideo: () -> Unit,
+    onCaptureVideoSnapshot: () -> Unit,
     onToggleSingleBurst: () -> Unit
 ) {
     Row(
@@ -1717,15 +1818,30 @@ private fun ShutterDeck(
             }
         }
 
-        IconButton(
-            onClick = onToggleProDrawer,
-            modifier = Modifier.size(44.dp).background(if (showProDrawer) FrameColors.Amber else FrameColors.SurfaceHigh, CircleShape)
-        ) {
-            Icon(
-                Icons.Rounded.Tune,
-                contentDescription = "Manual Pro controls",
-                tint = if (showProDrawer) FrameColors.Bg else FrameColors.Cream
-            )
+        if (state.isRecordingVideo) {
+            IconButton(
+                onClick = onTogglePauseVideo,
+                modifier = Modifier
+                    .size(44.dp)
+                    .background(if (state.isVideoPaused) FrameColors.Amber else FrameColors.SurfaceHigh, CircleShape)
+            ) {
+                Icon(
+                    if (state.isVideoPaused) Icons.Rounded.PlayArrow else Icons.Rounded.Pause,
+                    contentDescription = if (state.isVideoPaused) "Resume video" else "Pause video",
+                    tint = if (state.isVideoPaused) FrameColors.Bg else FrameColors.Cream
+                )
+            }
+        } else {
+            IconButton(
+                onClick = onToggleProDrawer,
+                modifier = Modifier.size(44.dp).background(if (showProDrawer) FrameColors.Amber else FrameColors.SurfaceHigh, CircleShape)
+            ) {
+                Icon(
+                    Icons.Rounded.Tune,
+                    contentDescription = "Manual Pro controls",
+                    tint = if (showProDrawer) FrameColors.Bg else FrameColors.Cream
+                )
+            }
         }
 
         val isVideoMode = state.captureMode == CaptureMode.VIDEO
@@ -1765,17 +1881,33 @@ private fun ShutterDeck(
             }
         }
 
-        IconButton(
-            onClick = onFlipCamera,
-            modifier = Modifier
-                .size(44.dp)
-                .background(if (activeLens?.kind?.isFront == true) FrameColors.Amber else FrameColors.SurfaceHigh, CircleShape)
-        ) {
-            Icon(
-                Icons.Rounded.FlipCameraAndroid,
-                contentDescription = "Flip front/rear camera",
-                tint = if (activeLens?.kind?.isFront == true) FrameColors.Bg else FrameColors.Cream
-            )
+        if (state.isRecordingVideo) {
+            IconButton(
+                onClick = onCaptureVideoSnapshot,
+                modifier = Modifier
+                    .size(44.dp)
+                    .background(FrameColors.SurfaceHigh, CircleShape)
+                    .border(1.dp, FrameColors.Mint.copy(alpha = 0.7f), CircleShape)
+            ) {
+                Icon(
+                    Icons.Rounded.PhotoCamera,
+                    contentDescription = "Video snapshot",
+                    tint = FrameColors.Mint
+                )
+            }
+        } else {
+            IconButton(
+                onClick = onFlipCamera,
+                modifier = Modifier
+                    .size(44.dp)
+                    .background(if (activeLens?.kind?.isFront == true) FrameColors.Amber else FrameColors.SurfaceHigh, CircleShape)
+            ) {
+                Icon(
+                    Icons.Rounded.FlipCameraAndroid,
+                    contentDescription = "Flip front/rear camera",
+                    tint = if (activeLens?.kind?.isFront == true) FrameColors.Bg else FrameColors.Cream
+                )
+            }
         }
 
         val canToggleSingleBurst = state.captureMode == CaptureMode.PHOTO &&

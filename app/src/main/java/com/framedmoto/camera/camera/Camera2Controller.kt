@@ -89,14 +89,22 @@ class Camera2Controller(private val context: Context) {
     private var cachedHpModes: IntArray = IntArray(0)
     private var cachedTmModes: IntArray = IntArray(0)
     private var cachedVideoStabModes: IntArray = IntArray(0)
+    private var cachedFpsRanges: Array<android.util.Range<Int>> = emptyArray()
     private var cachedSupportsHlg10: Boolean = false
 
-    // 10-bit HLG10 / SDR video recording state
+    // 10-bit HLG10 / SDR video recording state & user-selectable options
     private val videoRecorder = VideoRecorderHelper(context)
+    var videoResolution: com.framedmoto.camera.data.VideoResolution = com.framedmoto.camera.data.VideoResolution.UHD_4K
+    var videoFps: com.framedmoto.camera.data.VideoFps = com.framedmoto.camera.data.VideoFps.FPS_30
+    var videoHlg10Enabled: Boolean = true
     @Volatile var isVideoRecording: Boolean = false
+        private set
+    @Volatile var isVideoPaused: Boolean = false
         private set
     @Volatile var currentVideoSpecLabel: String = "4K30"
         private set
+    val supportsHlg10: Boolean get() = cachedSupportsHlg10
+    val supports60Fps: Boolean get() = cachedFpsRanges.any { it.upper >= 60 }
 
     var previewBufferSize: Size = Size(1440, 1080)
         private set
@@ -708,13 +716,14 @@ class Camera2Controller(private val context: Context) {
         cachedHpModes = chars?.get(CameraCharacteristics.HOT_PIXEL_AVAILABLE_HOT_PIXEL_MODES) ?: IntArray(0)
         cachedTmModes = chars?.get(CameraCharacteristics.TONEMAP_AVAILABLE_TONE_MAP_MODES) ?: IntArray(0)
         cachedVideoStabModes = chars?.get(CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES) ?: IntArray(0)
+        cachedFpsRanges = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES) ?: emptyArray()
         cachedSupportsHlg10 = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             runCatching {
                 val profiles = chars?.get(CameraCharacteristics.REQUEST_AVAILABLE_DYNAMIC_RANGE_PROFILES)
                 profiles?.supportedProfiles?.contains(android.hardware.camera2.params.DynamicRangeProfiles.HLG10) == true
             }.getOrDefault(false)
         } else false
-        currentVideoSpecLabel = if (cachedSupportsHlg10) "4K30 HLG10" else "4K30"
+        updateVideoSpecLabel()
 
         // Safely resolve Motorola / Qualcomm live telemetry CaptureResult keys if exposed
         val resKeys = chars?.availableCaptureResultKeys.orEmpty()
@@ -1277,7 +1286,22 @@ class Camera2Controller(private val context: Context) {
         pendingOrientationDeg = computeJpegOrientation(lens, deviceRotationDeg)
 
         try {
-            val builder = camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            val wantsManual = (isoManual != null || shutterNsManual != null) && lens.supportsManualSensor
+            val tryZsl = qualityMode == CaptureQualityMode.FAST &&
+                cachedSupportsZsl &&
+                !wantsManual &&
+                !isUltraHdr &&
+                !useRaw &&
+                flashMode == FlashMode.OFF
+            val builder = if (tryZsl) {
+                runCatching {
+                    camera.createCaptureRequest(CameraDevice.TEMPLATE_ZERO_SHUTTER_LAG)
+                }.getOrElse {
+                    camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+                }
+            } else {
+                camera.createCaptureRequest(CameraDevice.TEMPLATE_STILL_CAPTURE)
+            }
             builder.addTarget(jSurface)
             if (useRaw) {
                 rawReader?.surface?.let { builder.addTarget(it) }
@@ -1285,6 +1309,9 @@ class Camera2Controller(private val context: Context) {
             builder.set(CaptureRequest.JPEG_QUALITY, 98.toByte())
             builder.set(CaptureRequest.JPEG_ORIENTATION, pendingOrientationDeg)
             configureRequestControls(builder, isStillCapture = true)
+            if (tryZsl) {
+                runCatching { builder.set(CaptureRequest.CONTROL_ENABLE_ZSL, true) }
+            }
             session.capture(builder.build(), object : CameraCaptureSession.CaptureCallback() {
                 override fun onCaptureCompleted(
                     session: CameraCaptureSession,
@@ -2248,10 +2275,16 @@ class Camera2Controller(private val context: Context) {
         return previewSurfaceTexture === surfaceTexture
     }
 
+    fun updateVideoSpecLabel(): String {
+        val fps = if (videoFps.fps >= 60 && supports60Fps) 60 else 30
+        val hdr = if (videoHlg10Enabled && cachedSupportsHlg10) " HLG10" else ""
+        return "${videoResolution.label}${fps}$hdr".also { currentVideoSpecLabel = it }
+    }
+
     /**
-     * Starts 4K30 (or 1080p30 fallback) video recording using MediaRecorder, enabling
+     * Starts 4K/1080p @ 30/60fps video recording using MediaRecorder, enabling
      * 10-bit HLG10 via DynamicRangeProfiles.HLG10 on API 33+ where exposed by the HAL.
-     * Falls back automatically to 8-bit SDR if the HAL rejects the HLG10 session.
+     * Automatically clamps to 30fps if 60fps isn't exposed and falls back to 8-bit SDR if rejected.
      */
     fun startVideoRecording(
         deviceRotationDeg: Int,
@@ -2274,21 +2307,25 @@ class Camera2Controller(private val context: Context) {
 
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
         val mrSizes = map?.getOutputSizes(android.media.MediaRecorder::class.java)?.toList().orEmpty()
-        val chosenSize = mrSizes.firstOrNull { it.width == 3840 && it.height == 2160 }
+        val chosenSize = mrSizes.firstOrNull { it.width == videoResolution.width && it.height == videoResolution.height }
+            ?: mrSizes.firstOrNull { it.width == 3840 && it.height == 2160 }
             ?: mrSizes.firstOrNull { it.width == 1920 && it.height == 1080 }
             ?: Size(1920, 1080)
+        val targetFps = if (videoFps.fps >= 60 && supports60Fps) 60 else 30
         val orientDeg = computeJpegOrientation(lens, deviceRotationDeg)
-        val tryHlg10 = cachedSupportsHlg10 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
+        val tryHlg10 = videoHlg10Enabled && cachedSupportsHlg10 && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU
 
         startVideoSession(
             camera = camera,
             lens = lens,
             pSurface = pSurface,
             videoSize = chosenSize,
+            fps = targetFps,
             useHlg10 = tryHlg10,
             withAudio = withAudio,
             orientDeg = orientDeg,
             allowSdrFallback = tryHlg10,
+            allowFpsFallback = targetFps >= 60,
             onStarted = onStarted,
             onError = onError
         )
@@ -2299,17 +2336,19 @@ class Camera2Controller(private val context: Context) {
         lens: ResolvedLens,
         pSurface: Surface,
         videoSize: Size,
+        fps: Int,
         useHlg10: Boolean,
         withAudio: Boolean,
         orientDeg: Int,
         allowSdrFallback: Boolean,
+        allowFpsFallback: Boolean,
         onStarted: (label: String) -> Unit,
         onError: (String) -> Unit
     ) {
         val prepared = try {
             videoRecorder.prepare(
                 videoSize = videoSize,
-                fps = 30,
+                fps = fps,
                 useHlg10 = useHlg10,
                 withAudio = withAudio,
                 orientationDeg = orientDeg
@@ -2317,7 +2356,10 @@ class Camera2Controller(private val context: Context) {
         } catch (t: Throwable) {
             if (allowSdrFallback) {
                 Log.w(tag, "HLG10 MediaRecorder prepare failed, retrying SDR", t)
-                startVideoSession(camera, lens, pSurface, videoSize, false, withAudio, orientDeg, false, onStarted, onError)
+                startVideoSession(camera, lens, pSurface, videoSize, fps, false, withAudio, orientDeg, false, allowFpsFallback, onStarted, onError)
+            } else if (allowFpsFallback) {
+                Log.w(tag, "60fps MediaRecorder prepare failed, retrying 30fps", t)
+                startVideoSession(camera, lens, pSurface, videoSize, 30, useHlg10, withAudio, orientDeg, allowSdrFallback, false, onStarted, onError)
             } else {
                 videoRecorder.release()
                 onError("Video prepare failed: ${t.message}")
@@ -2353,7 +2395,10 @@ class Camera2Controller(private val context: Context) {
                 builder.addTarget(pSurface)
                 builder.addTarget(prepared.surface)
                 configureRequestControls(builder, isStillCapture = false)
-                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, android.util.Range(30, 30))
+                val bestRange = cachedFpsRanges.firstOrNull { it.lower == fps && it.upper == fps }
+                    ?: cachedFpsRanges.firstOrNull { it.upper == fps }
+                    ?: android.util.Range(fps.coerceAtMost(30), fps.coerceAtMost(30))
+                builder.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, bestRange)
                 if (cachedVideoStabModes.contains(CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON)) {
                     builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CameraMetadata.CONTROL_VIDEO_STABILIZATION_MODE_ON)
                 }
@@ -2362,18 +2407,27 @@ class Camera2Controller(private val context: Context) {
                     session.setRepeatingRequest(builder.build(), null, bgHandler)
                     videoRecorder.start()
                     isVideoRecording = true
+                    isVideoPaused = false
                     currentVideoSpecLabel = prepared.label
-                    Log.i(tag, "VIDEO started: ${prepared.label}")
+                    Log.i(tag, "VIDEO started: ${prepared.label} fpsRange=$bestRange")
                     onStarted(prepared.label)
                 } catch (t: Throwable) {
                     videoRecorder.release()
                     isVideoRecording = false
-                    if (allowSdrFallback) {
-                        Log.w(tag, "HLG10 video start failed, retrying SDR", t)
-                        startVideoSession(camera, lens, pSurface, videoSize, false, withAudio, orientDeg, false, onStarted, onError)
-                    } else {
-                        onError("Video start failed: ${t.message}")
-                        restorePreviewAfterVideo()
+                    isVideoPaused = false
+                    when {
+                        allowSdrFallback -> {
+                            Log.w(tag, "HLG10 video start failed, retrying SDR", t)
+                            startVideoSession(camera, lens, pSurface, videoSize, fps, false, withAudio, orientDeg, false, allowFpsFallback, onStarted, onError)
+                        }
+                        allowFpsFallback -> {
+                            Log.w(tag, "60fps video start failed, retrying 30fps", t)
+                            startVideoSession(camera, lens, pSurface, videoSize, 30, useHlg10, withAudio, orientDeg, false, false, onStarted, onError)
+                        }
+                        else -> {
+                            onError("Video start failed: ${t.message}")
+                            restorePreviewAfterVideo()
+                        }
                     }
                 }
             }
@@ -2381,12 +2435,19 @@ class Camera2Controller(private val context: Context) {
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 videoRecorder.release()
                 if (myGen != openGeneration) return
-                if (allowSdrFallback) {
-                    Log.w(tag, "HLG10 video session rejected by HAL, retrying 8-bit SDR")
-                    startVideoSession(camera, lens, pSurface, videoSize, false, withAudio, orientDeg, false, onStarted, onError)
-                } else {
-                    onError("Video session configuration failed")
-                    restorePreviewAfterVideo()
+                when {
+                    allowSdrFallback -> {
+                        Log.w(tag, "HLG10 video session rejected by HAL, retrying 8-bit SDR")
+                        startVideoSession(camera, lens, pSurface, videoSize, fps, false, withAudio, orientDeg, false, allowFpsFallback, onStarted, onError)
+                    }
+                    allowFpsFallback -> {
+                        Log.w(tag, "60fps video session rejected by HAL, retrying 30fps")
+                        startVideoSession(camera, lens, pSurface, videoSize, 30, useHlg10, withAudio, orientDeg, false, false, onStarted, onError)
+                    }
+                    else -> {
+                        onError("Video session configuration failed")
+                        restorePreviewAfterVideo()
+                    }
                 }
             }
         }
@@ -2406,14 +2467,35 @@ class Camera2Controller(private val context: Context) {
             camera.createCaptureSession(sessionConfig)
         } catch (t: Throwable) {
             videoRecorder.release()
-            if (allowSdrFallback) {
-                Log.w(tag, "HLG10 session create failed, retrying SDR", t)
-                startVideoSession(camera, lens, pSurface, videoSize, false, withAudio, orientDeg, false, onStarted, onError)
-            } else {
-                onError("Video error: ${t.message}")
-                restorePreviewAfterVideo()
+            when {
+                allowSdrFallback -> {
+                    Log.w(tag, "HLG10 session create failed, retrying SDR", t)
+                    startVideoSession(camera, lens, pSurface, videoSize, fps, false, withAudio, orientDeg, false, allowFpsFallback, onStarted, onError)
+                }
+                allowFpsFallback -> {
+                    Log.w(tag, "60fps session create failed, retrying 30fps", t)
+                    startVideoSession(camera, lens, pSurface, videoSize, 30, useHlg10, withAudio, orientDeg, false, false, onStarted, onError)
+                }
+                else -> {
+                    onError("Video error: ${t.message}")
+                    restorePreviewAfterVideo()
+                }
             }
         }
+    }
+
+    fun pauseVideoRecording(): Boolean {
+        if (!isVideoRecording || isVideoPaused) return false
+        val ok = videoRecorder.pause()
+        if (ok) isVideoPaused = true
+        return ok
+    }
+
+    fun resumeVideoRecording(): Boolean {
+        if (!isVideoRecording || !isVideoPaused) return false
+        val ok = videoRecorder.resume()
+        if (ok) isVideoPaused = false
+        return ok
     }
 
     fun stopVideoRecording(onComplete: (uri: android.net.Uri?, elapsedMs: Long, specLabel: String) -> Unit) {
@@ -2423,6 +2505,7 @@ class Camera2Controller(private val context: Context) {
             return
         }
         isVideoRecording = false
+        isVideoPaused = false
         runCatching { captureSession?.stopRepeating() }
         val (uri, elapsedMs) = videoRecorder.stop()
         restorePreviewAfterVideo()

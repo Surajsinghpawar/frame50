@@ -111,36 +111,42 @@ object PortraitBlurEngine {
             val cy = h * 0.44f
             val maxDist = sqrt(cx * cx + cy * cy).coerceAtLeast(1f)
 
-            // Bilinear mask sample + smoothstep edge feathering + lighting style
+            // Fast integer-channel bilinear mask sample + smoothstep feathering + lighting style
+            val invMaxDist = 1f / maxDist
             for (y in 0 until h) {
                 val my = (y.toFloat() / h * (mh - 1)).coerceIn(0f, (mh - 1).toFloat())
                 val y0 = my.toInt()
-                val y1 = (y0 + 1).coerceAtMost(mh - 1)
+                val y1 = if (y0 + 1 < mh) y0 + 1 else mh - 1
                 val fy = my - y0
+                val row0 = y0 * mw
+                val row1 = y1 * mw
+                val outRow = y * w
+                val dy = y - cy
+                val dySq = dy * dy
 
                 for (x in 0 until w) {
                     val mx = (x.toFloat() / w * (mw - 1)).coerceIn(0f, (mw - 1).toFloat())
                     val x0 = mx.toInt()
-                    val x1 = (x0 + 1).coerceAtMost(mw - 1)
+                    val x1 = if (x0 + 1 < mw) x0 + 1 else mw - 1
                     val fx = mx - x0
 
-                    val v00 = conf[y0 * mw + x0]
-                    val v10 = conf[y0 * mw + x1]
-                    val v01 = conf[y1 * mw + x0]
-                    val v11 = conf[y1 * mw + x1]
+                    val v00 = conf[row0 + x0]
+                    val v10 = conf[row0 + x1]
+                    val v01 = conf[row1 + x0]
+                    val v11 = conf[row1 + x1]
                     val top = v00 + (v10 - v00) * fx
                     val bot = v01 + (v11 - v01) * fx
                     val rawAlpha = top + (bot - top) * fy
 
-                    // Feather between 0.35..0.75 for natural hair/shoulder edges
-                    val t = ((rawAlpha - 0.35f) / 0.40f).coerceIn(0f, 1f)
+                    var t = (rawAlpha - 0.35f) * 2.5f
+                    if (t < 0f) t = 0f else if (t > 1f) t = 1f
                     val alpha = t * t * (3f - 2f * t)
 
-                    val idx = y * w + x
+                    val idx = outRow + x
                     val s = srcPx[idx]
-                    var sr = Color.red(s).toFloat()
-                    var sg = Color.green(s).toFloat()
-                    var sb = Color.blue(s).toFloat()
+                    var sr = ((s ushr 16) and 0xFF).toFloat()
+                    var sg = ((s ushr 8) and 0xFF).toFloat()
+                    var sb = (s and 0xFF).toFloat()
 
                     val br: Float
                     val bg: Float
@@ -149,43 +155,39 @@ object PortraitBlurEngine {
                     when (lighting) {
                         PortraitLighting.NATURAL -> {
                             val b = bgPx[idx]
-                            br = Color.red(b).toFloat()
-                            bg = Color.green(b).toFloat()
-                            bb = Color.blue(b).toFloat()
+                            br = ((b ushr 16) and 0xFF).toFloat()
+                            bg = ((b ushr 8) and 0xFF).toFloat()
+                            bb = (b and 0xFF).toFloat()
                         }
                         PortraitLighting.STUDIO -> {
-                            // Subtle bright clean subject fill + soft bokeh background
                             sr = (sr * 1.07f + 5f).coerceIn(0f, 255f)
                             sg = (sg * 1.06f + 4f).coerceIn(0f, 255f)
                             sb = (sb * 1.05f + 3f).coerceIn(0f, 255f)
                             val b = bgPx[idx]
-                            br = Color.red(b).toFloat() * 0.96f
-                            bg = Color.green(b).toFloat() * 0.96f
-                            bb = Color.blue(b).toFloat() * 0.96f
+                            br = ((b ushr 16) and 0xFF) * 0.96f
+                            bg = ((b ushr 8) and 0xFF) * 0.96f
+                            bb = (b and 0xFF) * 0.96f
                         }
                         PortraitLighting.CONTOUR -> {
-                            // Directional sculpted contrast on subject + softly dimmed background
                             val dx = x - cx
-                            val dy = y - cy
-                            val radial = (sqrt(dx * dx + dy * dy) / maxDist).coerceIn(0f, 1f)
+                            val radial = (sqrt(dx * dx + dySq) * invMaxDist).coerceIn(0f, 1f)
                             val sculpt = (1.08f - radial * 0.24f).coerceIn(0.80f, 1.10f)
                             sr = ((sr - 128f) * 1.14f + 128f) * sculpt
                             sg = ((sg - 128f) * 1.14f + 128f) * sculpt
                             sb = ((sb - 128f) * 1.14f + 128f) * sculpt
                             val b = bgPx[idx]
-                            br = Color.red(b).toFloat() * 0.80f
-                            bg = Color.green(b).toFloat() * 0.80f
-                            bb = Color.blue(b).toFloat() * 0.80f
+                            br = ((b ushr 16) and 0xFF) * 0.80f
+                            bg = ((b ushr 8) and 0xFF) * 0.80f
+                            bb = (b and 0xFF) * 0.80f
                         }
                         PortraitLighting.STAGE -> {
-                            // Subject cleanly lit against dramatic deep stage black
-                            sr = (sr * 1.06f).coerceIn(0f, 255f)
-                            sg = (sg * 1.05f).coerceIn(0f, 255f)
-                            sb = (sb * 1.04f).coerceIn(0f, 255f)
+                            sr *= 1.06f
+                            sg *= 1.05f
+                            sb *= 1.04f
                             br = 6f; bg = 6f; bb = 8f
                         }
                         PortraitLighting.STAGE_MONO -> {
-                            val lum = (0.299f * sr + 0.587f * sg + 0.114f * sb)
+                            val lum = 0.299f * sr + 0.587f * sg + 0.114f * sb
                             val mono = (((lum - 128f) * 1.24f) + 132f).coerceIn(0f, 255f)
                             sr = mono; sg = mono; sb = mono
                             br = 4f; bg = 4f; bb = 5f

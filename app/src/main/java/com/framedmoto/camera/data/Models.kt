@@ -118,6 +118,16 @@ enum class CaptureMode(val label: String) {
     VIDEO("VIDEO")
 }
 
+enum class VideoResolution(val label: String, val width: Int, val height: Int) {
+    UHD_4K("4K", 3840, 2160),
+    FHD_1080("1080p", 1920, 1080)
+}
+
+enum class VideoFps(val label: String, val fps: Int) {
+    FPS_30("30", 30),
+    FPS_60("60", 60)
+}
+
 enum class PortraitFocalLength(val label: String, val mm: Int, val zoomRatio: Float) {
     MM24("24mm", 24, 1.0f),
     MM35("35mm", 35, 1.52f),

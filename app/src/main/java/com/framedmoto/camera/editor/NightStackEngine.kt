@@ -169,14 +169,14 @@ object NightStackEngine {
             accSum = refFloat.clone()
             accWeight = Mat.ones(h, w, CvType.CV_32FC3)
 
-            for (i in 1 until alignedFloat.size) {
-                val curF = alignedFloat[i]
-                val diff = Mat()
-                val grayDiff = Mat()
-                val mask = Mat()
-                val w3 = Mat()
-                val weighted = Mat()
-                try {
+            val diff = Mat()
+            val grayDiff = Mat()
+            val mask = Mat()
+            val w3 = Mat()
+            val weighted = Mat()
+            try {
+                for (i in 1 until alignedFloat.size) {
+                    val curF = alignedFloat[i]
                     Core.absdiff(curF, refFloat, diff)
                     Imgproc.cvtColor(diff, grayDiff, Imgproc.COLOR_BGR2GRAY)
                     // Slightly forgiving threshold in extreme dark so noisy frames still average down
@@ -185,13 +185,13 @@ object NightStackEngine {
                     Core.multiply(curF, w3, weighted)
                     Core.add(accSum, weighted, accSum)
                     Core.add(accWeight, w3, accWeight)
-                } finally {
-                    diff.release()
-                    grayDiff.release()
-                    mask.release()
-                    w3.release()
-                    weighted.release()
                 }
+            } finally {
+                diff.release()
+                grayDiff.release()
+                mask.release()
+                w3.release()
+                weighted.release()
             }
 
             val stackedFloat = Mat()
@@ -212,9 +212,15 @@ object NightStackEngine {
             val ch = ArrayList<Mat>(3)
             Core.split(ycc, ch)
 
-            // Smooth Cr & Cb strongly to erase high-ISO color speckles
-            Imgproc.GaussianBlur(ch[1], ch[1], Size(9.0, 9.0), 0.0)
-            Imgproc.GaussianBlur(ch[2], ch[2], Size(9.0, 9.0), 0.0)
+            // Smooth Cr & Cb at half resolution (visually identical chroma denoise, ~4× faster!)
+            val halfSize = Size((w * 0.5).coerceAtLeast(16.0), (h * 0.5).coerceAtLeast(16.0))
+            val cSmall = Mat()
+            for (idx in 1..2) {
+                Imgproc.resize(ch[idx], cSmall, halfSize, 0.0, 0.0, Imgproc.INTER_AREA)
+                Imgproc.GaussianBlur(cSmall, cSmall, Size(5.0, 5.0), 0.0)
+                Imgproc.resize(cSmall, ch[idx], Size(w.toDouble(), h.toDouble()), 0.0, 0.0, Imgproc.INTER_LINEAR)
+            }
+            cSmall.release()
 
             // Measure scene darkness & lift luminance adaptively via LUT (soft shoulder protects lamps!)
             val lut = buildAdaptiveNightLut(ch[0])

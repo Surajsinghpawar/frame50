@@ -521,17 +521,33 @@ object OpenCvMergeEngine {
         if (radiusPx <= 0) return source.copy(Bitmap.Config.ARGB_8888, true)
         if (ensureInitialized()) {
             val cvBlurred = runCatching {
-                val k = (radiusPx * 2 + 1).coerceIn(3, 99)
+                val w = source.width
+                val h = source.height
+                val downscale = if (radiusPx >= 12 && max(w, h) > 900) 0.5 else 1.0
                 val srcMat = Mat()
+                val workMat = Mat()
+                val dstSmall = Mat()
                 val dstMat = Mat()
                 try {
                     Utils.bitmapToMat(source, srcMat)
-                    Imgproc.GaussianBlur(srcMat, dstMat, Size(k.toDouble(), k.toDouble()), 0.0)
+                    if (downscale < 0.99) {
+                        val smallSize = Size((w * downscale).coerceAtLeast(16.0), (h * downscale).coerceAtLeast(16.0))
+                        val scaledR = (radiusPx * downscale).toInt().coerceAtLeast(2)
+                        val k = (scaledR * 2 + 1).coerceIn(3, 99)
+                        Imgproc.resize(srcMat, workMat, smallSize, 0.0, 0.0, Imgproc.INTER_AREA)
+                        Imgproc.GaussianBlur(workMat, dstSmall, Size(k.toDouble(), k.toDouble()), 0.0)
+                        Imgproc.resize(dstSmall, dstMat, srcMat.size(), 0.0, 0.0, Imgproc.INTER_LINEAR)
+                    } else {
+                        val k = (radiusPx * 2 + 1).coerceIn(3, 99)
+                        Imgproc.GaussianBlur(srcMat, dstMat, Size(k.toDouble(), k.toDouble()), 0.0)
+                    }
                     val out = Bitmap.createBitmap(dstMat.cols(), dstMat.rows(), Bitmap.Config.ARGB_8888)
                     Utils.matToBitmap(dstMat, out)
                     out
                 } finally {
                     srcMat.release()
+                    workMat.release()
+                    dstSmall.release()
                     dstMat.release()
                 }
             }.onFailure {

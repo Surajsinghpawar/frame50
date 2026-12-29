@@ -148,6 +148,51 @@ class PhotoRepository(private val context: Context) {
         File(capturesDir, record.id).deleteRecursively()
     }
 
+    suspend fun exportBurstFramesToGallery(
+        record: CapturedPhotoRecord,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> }
+    ): Int = withContext(Dispatchers.IO) {
+        val frames = record.burstFrames
+        if (frames.isEmpty()) return@withContext 0
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val resolver = context.contentResolver
+        var saved = 0
+        frames.forEachIndexed { idx, frame ->
+            val srcFile = File(frame.filePath)
+            if (!srcFile.exists()) {
+                onProgress(idx + 1, frames.size)
+                return@forEachIndexed
+            }
+            val rank = idx + 1
+            val filename = "FRAME50_${stamp}_BURST_${rank}_S${frame.score.totalScore.toInt()}.jpg"
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Frame50")
+                    put(MediaStore.Images.Media.IS_PENDING, 1)
+                }
+            }
+            val uri = runCatching { resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values) }.getOrNull()
+            if (uri != null) {
+                val ok = runCatching {
+                    resolver.openOutputStream(uri)?.use { out ->
+                        srcFile.inputStream().use { inp -> inp.copyTo(out) }
+                    }
+                    true
+                }.getOrDefault(false)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    values.clear()
+                    values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                    runCatching { resolver.update(uri, values, null, null) }
+                }
+                if (ok) saved++
+            }
+            onProgress(idx + 1, frames.size)
+        }
+        saved
+    }
+
     suspend fun exportToGallery(record: CapturedPhotoRecord, recipe: EditRecipe): Uri? =
         withContext(Dispatchers.IO) {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
@@ -192,6 +237,24 @@ class PhotoRepository(private val context: Context) {
                     }
                     val rendered = FilmLabEngine.render(src, recipe, record.specs, isPreview = false)
                     if (rendered != src) src.recycle()
+
+                    // Preserve Ultra HDR 10-bit gainmap on edited exports when framing stays uncropped (API 34+)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
+                        record.specs.isUltraHdr &&
+                        recipe.frameStyle == FrameStyle.PLAIN &&
+                        recipe.aspectCrop == null
+                    ) {
+                        runCatching {
+                            val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                            val gmSrc = BitmapFactory.decodeFile(record.originalPath, opts)
+                            val gm = gmSrc?.gainmap
+                            if (gm != null) {
+                                rendered.gainmap = gm
+                            }
+                            gmSrc?.recycle()
+                        }
+                    }
+
                     resolver.openOutputStream(uri)?.use { out ->
                         rendered.compress(Bitmap.CompressFormat.JPEG, 97, out)
                     }

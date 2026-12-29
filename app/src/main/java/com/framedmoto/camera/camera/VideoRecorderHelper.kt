@@ -80,8 +80,12 @@ class VideoRecorderHelper(private val context: Context) {
 
         val is4k = videoSize.width >= 3800
         val bitRate = when {
+            is4k && fps >= 60 && useHlg10 -> 60_000_000
+            is4k && fps >= 60 -> 48_000_000
             is4k && useHlg10 -> 40_000_000
             is4k -> 32_000_000
+            fps >= 60 && useHlg10 -> 28_000_000
+            fps >= 60 -> 24_000_000
             useHlg10 -> 20_000_000
             else -> 16_000_000
         }
@@ -150,6 +154,18 @@ class VideoRecorderHelper(private val context: Context) {
         startTimeMs = System.currentTimeMillis()
         Log.i(tag, "Recording started")
     }
+
+    fun pause(): Boolean = runCatching {
+        recorder?.pause()
+        Log.i(tag, "Recording paused")
+        true
+    }.getOrDefault(false)
+
+    fun resume(): Boolean = runCatching {
+        recorder?.resume()
+        Log.i(tag, "Recording resumed")
+        true
+    }.getOrDefault(false)
 
     /** Stops recording, finalizes MediaStore entry, and returns saved Uri (or null if too short/failed). */
     fun stop(): Pair<Uri?, Long> {

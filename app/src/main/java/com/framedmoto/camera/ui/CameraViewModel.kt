@@ -96,8 +96,14 @@ data class CameraUiState(
     val isLevel: Boolean = true,
     val isCapturing: Boolean = false,
     val isRecordingVideo: Boolean = false,
+    val isVideoPaused: Boolean = false,
     val videoElapsedSec: Int = 0,
     val videoSpecLabel: String = "4K30 HLG10",
+    val videoResolution: com.framedmoto.camera.data.VideoResolution = com.framedmoto.camera.data.VideoResolution.UHD_4K,
+    val videoFps: com.framedmoto.camera.data.VideoFps = com.framedmoto.camera.data.VideoFps.FPS_30,
+    val videoHlg10Enabled: Boolean = true,
+    val supportsHlg10: Boolean = true,
+    val supports60Fps: Boolean = false,
     val burstProgress: com.framedmoto.camera.data.BurstProgress? = null,
     val backgroundSaveCount: Int = 0,
     val recentBurstRecord: CapturedPhotoRecord? = null,
@@ -169,6 +175,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(
                     activeLens = lens,
                     currentZoomRatio = cameraController.digitalZoomRatio,
+                    videoSpecLabel = cameraController.updateVideoSpecLabel(),
+                    supportsHlg10 = cameraController.supportsHlg10,
+                    supports60Fps = cameraController.supports60Fps,
                     cameraError = null
                 )
             }
@@ -226,6 +235,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 isCapturing = false,
                 isRecordingVideo = false,
+                isVideoPaused = false,
                 videoElapsedSec = 0,
                 burstProgress = null,
                 timerCountdownSec = 0
@@ -775,7 +785,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             it.copy(
                 captureMode = mode,
                 rawEnabled = if (disableRaw) false else it.rawEnabled,
-                videoSpecLabel = cameraController.currentVideoSpecLabel,
+                videoSpecLabel = cameraController.updateVideoSpecLabel(),
+                supportsHlg10 = cameraController.supportsHlg10,
+                supports60Fps = cameraController.supports60Fps,
                 cameraError = null
             )
         }
@@ -805,6 +817,109 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
+    fun setVideoResolution(res: com.framedmoto.camera.data.VideoResolution) {
+        if (_state.value.isRecordingVideo) return
+        cameraController.videoResolution = res
+        val label = cameraController.updateVideoSpecLabel()
+        _state.update { it.copy(videoResolution = res, videoSpecLabel = label) }
+        showBanner("Video: $label")
+    }
+
+    fun setVideoFps(fps: com.framedmoto.camera.data.VideoFps) {
+        if (_state.value.isRecordingVideo) return
+        if (fps == com.framedmoto.camera.data.VideoFps.FPS_60 && !cameraController.supports60Fps) {
+            showBanner("Rear HAL caps regular video at 30fps (flip to front for 60fps)")
+            return
+        }
+        cameraController.videoFps = fps
+        val label = cameraController.updateVideoSpecLabel()
+        _state.update { it.copy(videoFps = fps, videoSpecLabel = label) }
+        showBanner("Video: $label")
+    }
+
+    fun toggleVideoHlg10() {
+        if (_state.value.isRecordingVideo) return
+        if (!cameraController.supportsHlg10) {
+            showBanner("HLG10 not supported on this lens — SDR only")
+            return
+        }
+        val next = !_state.value.videoHlg10Enabled
+        cameraController.videoHlg10Enabled = next
+        val label = cameraController.updateVideoSpecLabel()
+        _state.update { it.copy(videoHlg10Enabled = next, videoSpecLabel = label) }
+        showBanner(if (next) "Video HDR: HLG10 10-bit" else "Video: 8-bit SDR")
+    }
+
+    fun togglePauseVideo() {
+        if (!_state.value.isRecordingVideo) return
+        if (_state.value.isVideoPaused) {
+            if (cameraController.resumeVideoRecording()) {
+                _state.update { it.copy(isVideoPaused = false) }
+                showBanner("Recording resumed")
+            }
+        } else {
+            if (cameraController.pauseVideoRecording()) {
+                _state.update { it.copy(isVideoPaused = true) }
+                showBanner("Recording paused")
+            }
+        }
+    }
+
+    fun captureVideoSnapshot() {
+        if (!_state.value.isRecordingVideo) return
+        val tv = textureViewRef?.get() ?: return
+        val bmp = runCatching { tv.getBitmap() }.getOrNull() ?: return
+        val aspect = _state.value.aspectRatio
+        val stamp = _state.value.settings.defaultDateStamp
+        val lens = _state.value.activeLens
+        val zoom = cameraController.digitalZoomRatio
+        val eqMm = com.framedmoto.camera.data.Edge50UltraProfile.equivalentFocalMm(zoom, lens?.kind?.isFront == true)
+        val iso = cameraController.lastObservedIso
+        val shutterLabel = com.framedmoto.camera.data.Edge50UltraProfile.formatShutter(cameraController.lastObservedShutterNs)
+        _state.update { it.copy(backgroundSaveCount = it.backgroundSaveCount + 1) }
+        viewModelScope.launch {
+            try {
+                val bytes = withContext(Dispatchers.Default) {
+                    val out = java.io.ByteArrayOutputStream()
+                    try {
+                        bmp.compress(Bitmap.CompressFormat.JPEG, 95, out)
+                        out.toByteArray()
+                    } finally {
+                        if (!bmp.isRecycled) bmp.recycle()
+                    }
+                }
+                val specs = com.framedmoto.camera.data.ShotExifSpecs(
+                    deviceLabel = if (com.framedmoto.camera.data.Edge50UltraProfile.isEdge50UltraDevice()) "EDGE 50 ULTRA" else (android.os.Build.MODEL ?: "ANDROID").uppercase().take(16),
+                    lensName = when {
+                        lens?.kind?.isFront == true -> "SELFIE AF"
+                        zoom <= 0.6f -> "UW 122°"
+                        zoom >= 2.7f -> "PERI 3×"
+                        else -> "OV50H"
+                    },
+                    focalEqMm = eqMm,
+                    aperture = lens?.kind?.apertureLabel ?: "f/1.6",
+                    shutterLabel = shutterLabel,
+                    iso = iso,
+                    evLabel = String.format(java.util.Locale.US, "EV %+.1f", _state.value.evSteps * (lens?.evStep ?: (1f / 3f))),
+                    captureTimeMillis = System.currentTimeMillis(),
+                    captureTag = "VID-SNAP"
+                )
+                val recipe = FilmPresets.byId("natural").recipe.copy(
+                    aspectCrop = aspect,
+                    showDateStamp = stamp,
+                    seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                )
+                photoRepository.saveCapture(bytes, specs, recipe)
+                refreshLibrary()
+                showBanner("Snapshot saved")
+            } catch (t: Throwable) {
+                showBanner("Snapshot failed: ${t.message}")
+            } finally {
+                _state.update { it.copy(backgroundSaveCount = (it.backgroundSaveCount - 1).coerceAtLeast(0)) }
+            }
+        }
+    }
+
     private fun toggleVideoRecordingNow() {
         if (_state.value.isRecordingVideo) {
             stopVideoRecordingNow()
@@ -814,26 +929,28 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             getApplication(),
             android.Manifest.permission.RECORD_AUDIO
         ) == android.content.pm.PackageManager.PERMISSION_GRANTED
-        _state.update { it.copy(isRecordingVideo = true, videoElapsedSec = 0) }
+        _state.update { it.copy(isRecordingVideo = true, isVideoPaused = false, videoElapsedSec = 0) }
         cameraController.startVideoRecording(
             deviceRotationDeg = levelSensor.deviceRotationDeg,
             withAudio = hasAudio,
             onStarted = { label ->
-                _state.update { it.copy(isRecordingVideo = true, videoElapsedSec = 0, videoSpecLabel = label) }
+                _state.update { it.copy(isRecordingVideo = true, isVideoPaused = false, videoElapsedSec = 0, videoSpecLabel = label) }
                 videoTimerJob?.cancel()
                 videoTimerJob = viewModelScope.launch {
                     var secs = 0
                     while (isActive && _state.value.isRecordingVideo) {
                         delay(1000L)
-                        secs++
-                        _state.update { it.copy(videoElapsedSec = secs) }
+                        if (!_state.value.isVideoPaused) {
+                            secs++
+                            _state.update { it.copy(videoElapsedSec = secs) }
+                        }
                     }
                 }
             },
             onError = { msg ->
                 videoTimerJob?.cancel()
                 videoTimerJob = null
-                _state.update { it.copy(isRecordingVideo = false, videoElapsedSec = 0) }
+                _state.update { it.copy(isRecordingVideo = false, isVideoPaused = false, videoElapsedSec = 0) }
                 showBanner(msg)
             }
         )
@@ -843,7 +960,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         videoTimerJob?.cancel()
         videoTimerJob = null
         cameraController.stopVideoRecording { uri, elapsedMs, specLabel ->
-            _state.update { it.copy(isRecordingVideo = false, videoElapsedSec = 0, videoSpecLabel = specLabel) }
+            _state.update { it.copy(isRecordingVideo = false, isVideoPaused = false, videoElapsedSec = 0, videoSpecLabel = specLabel) }
             if (uri != null) {
                 val secs = (elapsedMs / 1000L).coerceAtLeast(1L)
                 showBanner("Saved $specLabel (${secs}s) → Movies/Frame50")
@@ -1729,6 +1846,21 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     fun openBurstPicker() {
         if ((_state.value.activeRecord?.burstFrames?.size ?: 0) > 1) {
             _state.update { it.copy(screen = AppScreen.BURST_PICKER) }
+        }
+    }
+
+    fun exportAllBurstFrames(
+        record: CapturedPhotoRecord,
+        onProgress: (Int, Int) -> Unit,
+        onDone: (Int) -> Unit
+    ) {
+        viewModelScope.launch {
+            val saved = photoRepository.exportBurstFramesToGallery(record, onProgress)
+            onDone(saved)
+            showBanner(
+                if (saved > 0) "Saved $saved/${record.burstFrames.size} frames → Pictures/Frame50"
+                else "No burst frames exported"
+            )
         }
     }
 
