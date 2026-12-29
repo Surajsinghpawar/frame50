@@ -134,6 +134,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var timerJob: Job? = null
     private var proTelemetryJob: Job? = null
     private var autoSuggestJob: Job? = null
+    private var autoSuggestTick: Int = 0
+    private var lastAiAutoFocusMs: Long = 0L
 
     private data class CameraSnapshot(
         val lensKind: LensKind,
@@ -479,17 +481,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     } else null
 
-                    // 2) Live Advanced Offline Auto-Frame + Scene Suggest (runs automatically on camera open!)
+                    // 2) Live Multi-Model Offline AI Frame + Focus Engine (Face + 400-class Labeler + Laplacian Sharpness)
                     var suggestion: ScanResult? = null
                     if (s.settings.autoOfflineSceneSuggestEnabled && s.scanResult == null && !s.drawFrameMode) {
                         val bmp = runCatching { tv.getBitmap(240, 320) }.getOrNull()
                         if (bmp != null) {
                             val zoomNow = cameraController.digitalZoomRatio
                             val curKind = s.activeLens?.kind ?: LensKind.WIDE
-                            val raw = CompositionScanner.scanLiveAdvanced(bmp, curKind, zoomNow)
+                            val runLabeler = (autoSuggestTick % 3 == 0)
+                            autoSuggestTick++
+                            val raw = com.framedmoto.camera.vision.OfflineFrameAi.analyzeLiveFrame(
+                                frame = bmp,
+                                currentLens = curKind,
+                                currentZoomRatio = zoomNow,
+                                rollDeg = s.rollDeg,
+                                hasShakeRisk = shakeWarn != null,
+                                iso = iso,
+                                runImageLabeler = runLabeler
+                            )
                             bmp.recycle()
                             if (raw != null) {
-                                // Smooth box transitions (EMA) so live viewfinder brackets glide steadily
+                                // Smooth box & focus point transitions (EMA) so brackets glide steadily
                                 val prevBox = s.autoSuggestion?.targetBox
                                 val smoothBox = if (prevBox != null) {
                                     val a = 0.45f
@@ -500,7 +512,37 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                         prevBox.bottom + (raw.targetBox.bottom - prevBox.bottom) * a
                                     ).clamped()
                                 } else raw.targetBox
-                                suggestion = raw.copy(targetBox = smoothBox)
+                                val prevSug = s.autoSuggestion
+                                val smoothFocusX = if (prevSug != null) {
+                                    (prevSug.focusX + (raw.focusX - prevSug.focusX) * 0.55f).coerceIn(0.05f, 0.95f)
+                                } else raw.focusX
+                                val smoothFocusY = if (prevSug != null) {
+                                    (prevSug.focusY + (raw.focusY - prevSug.focusY) * 0.55f).coerceIn(0.05f, 0.95f)
+                                } else raw.focusY
+                                val keptLabels = if (raw.aiLabels.isNotEmpty()) raw.aiLabels else s.autoSuggestion?.aiLabels.orEmpty()
+                                val keptSubject = if (runLabeler || s.autoSuggestion == null || raw.source == ScanSource.OFFLINE_AI) {
+                                    raw.subjectLabel
+                                } else {
+                                    s.autoSuggestion?.subjectLabel ?: raw.subjectLabel
+                                }
+                                suggestion = raw.copy(
+                                    targetBox = smoothBox,
+                                    focusX = smoothFocusX,
+                                    focusY = smoothFocusY,
+                                    subjectLabel = keptSubject,
+                                    aiLabels = keptLabels
+                                )
+
+                                // Gentle rate-limited Smart Auto-Focus when AI subject is out of focus
+                                val nowMs = System.currentTimeMillis()
+                                if (!raw.isSubjectInFocus &&
+                                    !s.aeAfLocked &&
+                                    s.manualFocusNormalized == null &&
+                                    nowMs - lastAiAutoFocusMs >= 3500L
+                                ) {
+                                    lastAiAutoFocusMs = nowMs
+                                    cameraController.triggerTapToFocus(raw.focusX, raw.focusY)
+                                }
                             }
                         }
                     }
@@ -821,24 +863,51 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         lockTrackerOnCurrentFrame(clamped)
     }
 
+    fun focusOnAiSubject() {
+        val target = _state.value.scanResult ?: _state.value.autoSuggestion ?: return
+        lastAiAutoFocusMs = System.currentTimeMillis()
+        cameraController.triggerTapToFocus(target.focusX, target.focusY)
+        showBanner("AF locked · ${target.subjectLabel}")
+    }
+
     fun triggerAiScan() {
         val tv = textureViewRef?.get() ?: return
         val frame = tv.getBitmap(360, 480) ?: return
         val curLens = _state.value.activeLens?.kind ?: LensKind.WIDE
         val zoomNow = cameraController.digitalZoomRatio
         val s = _state.value.settings
+        val useCloud = s.useCloudAiWhenAvailable && s.geminiApiKey.isNotBlank()
 
         _state.update { it.copy(isScanning = true, drawFrameMode = false) }
         viewModelScope.launch {
-            val result = CompositionScanner.scan(
-                frame = frame,
-                currentLens = curLens,
-                useCloudAi = s.useCloudAiWhenAvailable,
-                geminiApiKey = s.geminiApiKey,
-                currentZoomRatio = zoomNow
-            )
+            val result = if (useCloud) {
+                CompositionScanner.scan(
+                    frame = frame,
+                    currentLens = curLens,
+                    useCloudAi = true,
+                    geminiApiKey = s.geminiApiKey,
+                    currentZoomRatio = zoomNow
+                )
+            } else {
+                com.framedmoto.camera.vision.OfflineFrameAi.analyzeLiveFrame(
+                    frame = frame,
+                    currentLens = curLens,
+                    currentZoomRatio = zoomNow,
+                    rollDeg = _state.value.rollDeg,
+                    hasShakeRisk = _state.value.shakeWarning != null,
+                    iso = cameraController.lastObservedIso,
+                    runImageLabeler = true
+                ) ?: CompositionScanner.scan(
+                    frame = frame,
+                    currentLens = curLens,
+                    useCloudAi = false,
+                    geminiApiKey = "",
+                    currentZoomRatio = zoomNow
+                )
+            }
             frame.recycle()
 
+            val snapState = _state.value
             _state.update {
                 it.copy(
                     isScanning = false,
@@ -848,7 +917,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             }
             // Start real-time tracking locked on the scanned composition box
             lockTrackerOnCurrentFrame(result.targetBox)
-            showBanner("${result.source.label}: ${result.subjectLabel}")
+            // Focus on the AI-selected subject/eye coordinates unless user locked AE/AF or set manual focus
+            if (!snapState.aeAfLocked && snapState.manualFocusNormalized == null) {
+                lastAiAutoFocusMs = System.currentTimeMillis()
+                cameraController.triggerTapToFocus(result.focusX, result.focusY)
+            }
+            showBanner("${result.source.label}: ${result.subjectLabel} · ${result.readiness.label} ${result.readinessScore}%")
         }
     }
 

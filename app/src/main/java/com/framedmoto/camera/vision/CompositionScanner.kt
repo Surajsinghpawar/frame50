@@ -78,6 +78,18 @@ object CompositionScanner {
         )
     }
 
+    internal fun scanLiveWithFaces(
+        frame: Bitmap,
+        currentLens: LensKind,
+        currentZoomRatio: Float,
+        faceBoxes: List<NormalizedBox>
+    ): ScanResult? = scanOnDeviceInternal(
+        frame = frame,
+        currentLens = currentLens,
+        currentZoomRatio = currentZoomRatio,
+        faceBoxes = faceBoxes
+    )
+
     /**
      * Synchronous fast on-device CV scan (saliency + leading lines + symmetry + scene physics).
      */

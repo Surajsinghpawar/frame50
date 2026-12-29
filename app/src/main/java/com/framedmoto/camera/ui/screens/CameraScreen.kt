@@ -88,6 +88,7 @@ import com.framedmoto.camera.data.CaptureMode
 import com.framedmoto.camera.data.CaptureQualityMode
 import com.framedmoto.camera.data.Edge50UltraProfile
 import com.framedmoto.camera.data.FlashMode
+import com.framedmoto.camera.data.FrameReadiness
 import com.framedmoto.camera.data.GridMode
 import com.framedmoto.camera.data.LensKind
 import com.framedmoto.camera.data.NormalizedBox
@@ -133,6 +134,7 @@ fun CameraScreen(
     onTapFocus: (Float, Float) -> Unit,
     onPinchZoom: (Float) -> Unit,
     onScanClick: () -> Unit,
+    onFocusAiSubject: () -> Unit = {},
     onClearScan: () -> Unit,
     onApplyLensSuggestion: () -> Unit,
     onToggleDrawFrame: () -> Unit,
@@ -505,6 +507,12 @@ fun CameraScreen(
                     }
 
                     // Scanned / Tracked OR Live Offline Auto-Frame Composition Brackets
+                    val activeScan = state.scanResult ?: state.autoSuggestion
+                    val readinessColor = when (activeScan?.readiness) {
+                        FrameReadiness.OPTIMAL -> FrameColors.Mint
+                        FrameReadiness.POOR -> FrameColors.Danger
+                        else -> FrameColors.Amber
+                    }
                     val lockedBox = state.trackingState?.activeBox ?: state.scanResult?.targetBox
                     val autoBox = if (lockedBox == null && state.settings.autoOfflineSceneSuggestEnabled && !state.drawFrameMode) {
                         state.autoSuggestion?.targetBox
@@ -518,9 +526,9 @@ fun CameraScreen(
                         val b = box.bottom * fullH
                         val corner = min(r - l, b - t) * (if (isLocked) 0.18f else 0.14f)
                         val c = when {
-                            isAligned -> FrameColors.Mint
-                            isLocked -> FrameColors.Amber
-                            else -> FrameColors.Mint.copy(alpha = 0.68f)
+                            isLocked && isAligned -> FrameColors.Mint
+                            isLocked -> readinessColor
+                            else -> readinessColor.copy(alpha = 0.85f)
                         }
 
                         drawRect(
@@ -528,7 +536,7 @@ fun CameraScreen(
                             topLeft = Offset(l, t),
                             size = Size(r - l, b - t)
                         )
-                        val sw = if (isAligned) 7f else if (isLocked) 5.5f else 3.2f
+                        val sw = if (isLocked && isAligned) 7f else if (isLocked) 5.5f else 3.8f
                         drawLine(c, Offset(l, t), Offset(l + corner, t), sw, StrokeCap.Round)
                         drawLine(c, Offset(l, t), Offset(l, t + corner), sw, StrokeCap.Round)
                         drawLine(c, Offset(r, t), Offset(r - corner, t), sw, StrokeCap.Round)
@@ -541,6 +549,31 @@ fun CameraScreen(
                             drawCircle(c, radius = 5f, center = Offset((l + r) / 2f, (t + b) / 2f))
                         } else {
                             drawCircle(c, radius = 3.5f, center = Offset((l + r) / 2f, (t + b) / 2f))
+                        }
+                    }
+
+                    // Offline AI Focus Target Crosshair at exact subject/eye coordinates
+                    if (activeScan != null && !state.drawFrameMode && focusIndicator == null) {
+                        val showFocus = state.scanResult != null || state.settings.autoOfflineSceneSuggestEnabled
+                        if (showFocus) {
+                            val fx = activeScan.focusX * fullW
+                            val fy = activeScan.focusY * fullH
+                            val focused = activeScan.isSubjectInFocus
+                            val fc = if (state.scanResult != null && isAligned) FrameColors.Mint else readinessColor
+                            val ringR = if (focused) 14f else 22f
+                            val tickLen = if (focused) 7f else 10f
+                            val fStroke = if (focused) 2.2f else 3.2f
+                            drawCircle(
+                                color = fc.copy(alpha = if (focused) 0.85f else 0.96f),
+                                radius = ringR,
+                                center = Offset(fx, fy),
+                                style = Stroke(width = fStroke)
+                            )
+                            drawCircle(fc, radius = 2.6f, center = Offset(fx, fy))
+                            drawLine(fc, Offset(fx - ringR - tickLen, fy), Offset(fx - ringR + 2f, fy), fStroke, StrokeCap.Round)
+                            drawLine(fc, Offset(fx + ringR - 2f, fy), Offset(fx + ringR + tickLen, fy), fStroke, StrokeCap.Round)
+                            drawLine(fc, Offset(fx, fy - ringR - tickLen), Offset(fx, fy - ringR + 2f), fStroke, StrokeCap.Round)
+                            drawLine(fc, Offset(fx, fy + ringR - 2f), Offset(fx, fy + ringR + tickLen), fStroke, StrokeCap.Round)
                         }
                     }
 
@@ -816,13 +849,19 @@ fun CameraScreen(
                 ) {
                     state.scanResult?.let { scan ->
                         val needsLensSwitch = effCurLens != scan.recommendedLens
+                        val scanColor = when {
+                            isAligned -> FrameColors.Mint
+                            scan.readiness == FrameReadiness.OPTIMAL -> FrameColors.Mint
+                            scan.readiness == FrameReadiness.POOR -> FrameColors.Danger
+                            else -> FrameColors.Amber
+                        }
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(FrameColors.OverlayDark.copy(alpha = 0.88f), RoundedCornerShape(14.dp))
                                 .border(
                                     1.dp,
-                                    if (isAligned) FrameColors.Mint else FrameColors.Amber.copy(alpha = 0.72f),
+                                    scanColor.copy(alpha = 0.82f),
                                     RoundedCornerShape(14.dp)
                                 )
                                 .padding(horizontal = 12.dp, vertical = 9.dp)
@@ -834,20 +873,34 @@ fun CameraScreen(
                             ) {
                                 Text(
                                     state.trackingState?.nudgeText ?: "${scan.subjectLabel.uppercase()} · ${scan.compositionRule}",
-                                    color = if (isAligned) FrameColors.Mint else FrameColors.Amber,
+                                    color = scanColor,
                                     fontSize = 10.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = FontFamily.Monospace,
-                                    letterSpacing = 0.5.sp
+                                    letterSpacing = 0.5.sp,
+                                    maxLines = 1,
+                                    modifier = Modifier.weight(1f).padding(end = 6.dp)
                                 )
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(
-                                        "${scan.source.label} · ${(scan.confidence * 100).toInt()}%",
+                                        "${scan.readiness.label} ${scan.readinessScore}%",
+                                        color = FrameColors.Bg,
+                                        fontSize = 8.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(scanColor)
+                                            .padding(horizontal = 5.dp, vertical = 2.dp)
+                                    )
+                                    Spacer(Modifier.width(5.dp))
+                                    Text(
+                                        "${scan.source.label}",
                                         color = FrameColors.Muted,
-                                        fontSize = 9.sp,
+                                        fontSize = 8.5.sp,
                                         fontFamily = FontFamily.Monospace
                                     )
-                                    Spacer(Modifier.width(6.dp))
+                                    Spacer(Modifier.width(5.dp))
                                     Icon(
                                         Icons.Rounded.Close,
                                         contentDescription = "Clear scan",
@@ -860,20 +913,38 @@ fun CameraScreen(
                             }
                             Spacer(Modifier.height(3.dp))
                             Text(scan.instruction, color = FrameColors.Cream, fontSize = 12.sp)
-                            if (needsLensSwitch) {
-                                Spacer(Modifier.height(6.dp))
+                            Spacer(Modifier.height(6.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 Text(
-                                    "TAP TO SWITCH → ${scan.recommendedLens.zoomLabel} (${scan.recommendedLens.shortSpec})",
-                                    color = FrameColors.Bg,
-                                    fontSize = 10.sp,
+                                    if (scan.isSubjectInFocus) "FOCUS" else "FOCUS NOW",
+                                    color = if (scan.isSubjectInFocus) scanColor else FrameColors.Bg,
+                                    fontSize = 9.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = FontFamily.Monospace,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
-                                        .background(FrameColors.Amber)
-                                        .clickable(onClick = onApplyLensSuggestion)
-                                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                                        .background(if (scan.isSubjectInFocus) scanColor.copy(alpha = 0.16f) else scanColor)
+                                        .border(0.8.dp, scanColor.copy(alpha = 0.72f), RoundedCornerShape(8.dp))
+                                        .clickable(onClick = onFocusAiSubject)
+                                        .padding(horizontal = 9.dp, vertical = 4.dp)
                                 )
+                                if (needsLensSwitch) {
+                                    Text(
+                                        "SWITCH → ${scan.recommendedLens.zoomLabel} (${scan.recommendedLens.shortSpec})",
+                                        color = FrameColors.Bg,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(FrameColors.Amber)
+                                            .clickable(onClick = onApplyLensSuggestion)
+                                            .padding(horizontal = 9.dp, vertical = 4.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -897,30 +968,52 @@ fun CameraScreen(
                 ) {
                     state.autoSuggestion?.let { sug ->
                         val needsLensSwitch = effCurLens != sug.recommendedLens
+                        val sugColor = when (sug.readiness) {
+                            FrameReadiness.OPTIMAL -> FrameColors.Mint
+                            FrameReadiness.POOR -> FrameColors.Danger
+                            FrameReadiness.ADJUST -> FrameColors.Amber
+                        }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(FrameColors.OverlayDark.copy(alpha = 0.80f))
+                                .background(FrameColors.OverlayDark.copy(alpha = 0.84f))
                                 .border(
-                                    0.8.dp,
-                                    if (needsLensSwitch) FrameColors.Amber.copy(alpha = 0.65f) else FrameColors.Mint.copy(alpha = 0.48f),
+                                    0.9.dp,
+                                    sugColor.copy(alpha = 0.72f),
                                     RoundedCornerShape(14.dp)
                                 )
                                 .clickable(onClick = onApplyAutoSuggestion)
-                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                .padding(horizontal = 11.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
-                                Text(
-                                    "AUTO · ${sug.subjectLabel.uppercase()} · ${sug.compositionRule}",
-                                    color = if (needsLensSwitch) FrameColors.Amber else FrameColors.Mint,
-                                    fontSize = 9.5.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Text(
+                                        "${sug.readiness.label} ${sug.readinessScore}%",
+                                        color = FrameColors.Bg,
+                                        fontSize = 8.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(sugColor)
+                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                    )
+                                    Text(
+                                        "${sug.subjectLabel.uppercase()} · ${sug.compositionRule}",
+                                        color = sugColor,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1
+                                    )
+                                }
+                                Spacer(Modifier.height(2.dp))
                                 Text(
                                     sug.instruction,
                                     color = FrameColors.Cream,
@@ -928,18 +1021,36 @@ fun CameraScreen(
                                     maxLines = 1
                                 )
                             }
-                            if (needsLensSwitch) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
                                 Text(
-                                    "→ ${sug.recommendedLens.zoomLabel}",
-                                    color = FrameColors.Bg,
-                                    fontSize = 10.sp,
+                                    "FOCUS",
+                                    color = if (sug.isSubjectInFocus) sugColor else FrameColors.Bg,
+                                    fontSize = 9.5.sp,
                                     fontWeight = FontWeight.Bold,
                                     fontFamily = FontFamily.Monospace,
                                     modifier = Modifier
                                         .clip(RoundedCornerShape(8.dp))
-                                        .background(FrameColors.Amber)
-                                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                                        .background(if (sug.isSubjectInFocus) sugColor.copy(alpha = 0.16f) else sugColor)
+                                        .border(0.8.dp, sugColor.copy(alpha = 0.72f), RoundedCornerShape(8.dp))
+                                        .clickable(onClick = onFocusAiSubject)
+                                        .padding(horizontal = 8.dp, vertical = 5.dp)
                                 )
+                                if (needsLensSwitch) {
+                                    Text(
+                                        "→ ${sug.recommendedLens.zoomLabel}",
+                                        color = FrameColors.Bg,
+                                        fontSize = 9.5.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        fontFamily = FontFamily.Monospace,
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(FrameColors.Amber)
+                                            .padding(horizontal = 8.dp, vertical = 5.dp)
+                                    )
+                                }
                             }
                         }
                     }

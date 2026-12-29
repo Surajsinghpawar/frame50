@@ -185,4 +185,97 @@ class SceneEnhanceEngineTest {
             )
         )
     }
+
+    @Test
+    fun offlineReadinessOptimalOnlyWhenCleanSharpLevelAndBalanced() {
+        val box = com.framedmoto.camera.data.NormalizedBox(0.25f, 0.22f, 0.75f, 0.78f)
+        val res = com.framedmoto.camera.vision.OfflineFrameAi.evaluateReadiness(
+            targetBox = box,
+            rollDeg = 0.8f,
+            subjectSharpness = 0.62f,
+            frameSharpness = 0.50f,
+            meanLuma = 0.48f,
+            clippedHighRatio = 0.03f,
+            needsLensSwitch = false,
+            edgeClipped = false,
+            hasShakeRisk = false,
+            iso = 200,
+            hasFace = true
+        )
+        assertEquals(com.framedmoto.camera.data.FrameReadiness.OPTIMAL, res.readiness)
+        assertTrue("Expected optimal score >= 82, got ${res.score}", res.score >= 82)
+    }
+
+    @Test
+    fun offlineReadinessAdjustOnTiltOffCenterOrWrongLens() {
+        val centerBox = com.framedmoto.camera.data.NormalizedBox(0.25f, 0.22f, 0.75f, 0.78f)
+        val tilted = com.framedmoto.camera.vision.OfflineFrameAi.evaluateReadiness(
+            targetBox = centerBox,
+            rollDeg = 6.5f,
+            subjectSharpness = 0.55f,
+            frameSharpness = 0.45f,
+            meanLuma = 0.48f,
+            clippedHighRatio = 0.02f,
+            needsLensSwitch = false,
+            edgeClipped = false,
+            hasShakeRisk = false,
+            iso = 200,
+            hasFace = false
+        )
+        assertEquals(com.framedmoto.camera.data.FrameReadiness.ADJUST, tilted.readiness)
+        assertTrue(tilted.tipOverride?.contains("horizon") == true)
+
+        val wrongLens = com.framedmoto.camera.vision.OfflineFrameAi.evaluateReadiness(
+            targetBox = centerBox,
+            rollDeg = 0.5f,
+            subjectSharpness = 0.60f,
+            frameSharpness = 0.45f,
+            meanLuma = 0.50f,
+            clippedHighRatio = 0.02f,
+            needsLensSwitch = true,
+            edgeClipped = false,
+            hasShakeRisk = false,
+            iso = 160,
+            hasFace = false
+        )
+        assertEquals(com.framedmoto.camera.data.FrameReadiness.ADJUST, wrongLens.readiness)
+
+        val offCenterBox = com.framedmoto.camera.data.NormalizedBox(0.55f, 0.20f, 0.94f, 0.76f)
+        val offCenter = com.framedmoto.camera.vision.OfflineFrameAi.evaluateReadiness(
+            targetBox = offCenterBox,
+            rollDeg = 0.5f,
+            subjectSharpness = 0.58f,
+            frameSharpness = 0.45f,
+            meanLuma = 0.50f,
+            clippedHighRatio = 0.02f,
+            needsLensSwitch = false,
+            edgeClipped = false,
+            hasShakeRisk = false,
+            iso = 160,
+            hasFace = false
+        )
+        assertEquals(com.framedmoto.camera.data.FrameReadiness.ADJUST, offCenter.readiness)
+        assertTrue(offCenter.tipOverride?.contains("Pan") == true)
+    }
+
+    @Test
+    fun offlineReadinessPoorOnSoftDarkShakeOrEdgeClipped() {
+        val edgeBox = com.framedmoto.camera.data.NormalizedBox(0.01f, 0.20f, 0.60f, 0.80f)
+        val softDark = com.framedmoto.camera.vision.OfflineFrameAi.evaluateReadiness(
+            targetBox = edgeBox,
+            rollDeg = 4.0f,
+            subjectSharpness = 0.10f,
+            frameSharpness = 0.30f,
+            meanLuma = 0.10f,
+            clippedHighRatio = 0.0f,
+            needsLensSwitch = false,
+            edgeClipped = true,
+            hasShakeRisk = true,
+            iso = 3200,
+            hasFace = true
+        )
+        assertEquals(com.framedmoto.camera.data.FrameReadiness.POOR, softDark.readiness)
+        assertTrue("Expected poor score < 52, got ${softDark.score}", softDark.score < 52)
+        assertTrue(softDark.tipOverride?.contains("FOCUS") == true)
+    }
 }

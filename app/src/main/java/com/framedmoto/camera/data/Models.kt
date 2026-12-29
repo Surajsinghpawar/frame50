@@ -232,9 +232,16 @@ data class NormalizedBox(
 }
 
 enum class ScanSource(val label: String) {
+    OFFLINE_AI("Offline AI"),
     ON_DEVICE("On-Device CV"),
     GEMINI_AI("Gemini Vision"),
     MANUAL("Your Frame")
+}
+
+enum class FrameReadiness(val label: String) {
+    OPTIMAL("READY"),
+    ADJUST("ADJUST"),
+    POOR("REFOCUS")
 }
 
 data class ScanResult(
@@ -247,7 +254,14 @@ data class ScanResult(
     val subjectLabel: String,
     val confidence: Float,
     val source: ScanSource,
-    val compositionRule: String = "Rule of Thirds"
+    val compositionRule: String = "Rule of Thirds",
+    val readiness: FrameReadiness = FrameReadiness.ADJUST,
+    val readinessScore: Int = 65,
+    val focusX: Float = 0.5f,
+    val focusY: Float = 0.5f,
+    val focusSharpness: Float = 0.5f,
+    val isSubjectInFocus: Boolean = true,
+    val aiLabels: List<String> = emptyList()
 )
 
 data class TrackingState(

@@ -157,6 +157,7 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     onTapFocus = viewModel::triggerTapToFocus,
                     onPinchZoom = viewModel::onPinchZoom,
                     onScanClick = viewModel::triggerAiScan,
+                    onFocusAiSubject = viewModel::focusOnAiSubject,
                     onClearScan = viewModel::clearScan,
                     onApplyLensSuggestion = viewModel::applyScanLensSuggestion,
                     onToggleDrawFrame = viewModel::toggleDrawFrameMode,
