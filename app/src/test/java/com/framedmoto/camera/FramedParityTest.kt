@@ -17,7 +17,9 @@ import com.framedmoto.camera.editor.FilmLabEngine
 import com.framedmoto.camera.editor.FilmPresets
 import com.framedmoto.camera.vision.PoseCategory
 import com.framedmoto.camera.vision.PoseLibrary
+import com.framedmoto.camera.vision.PoseMatcher
 import com.framedmoto.camera.vision.PoseSubCategory
+import com.framedmoto.camera.vision.SmartFrameGuideEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -167,7 +169,7 @@ class FramedParityTest {
 
     @Test
     fun contactSheetLayoutAndNumberingPlanAreExact() {
-        assertEquals(ContactSheetLayout.GRID_2X2, ContactSheetLayout.bestForCount(3))
+        assertEquals(ContactSheetLayout.GRID_2X2, ContactSheetLayout.bestForCount(4))
         assertEquals(ContactSheetLayout.GRID_3X2, ContactSheetLayout.bestForCount(6))
         assertEquals(ContactSheetLayout.GRID_3X3, ContactSheetLayout.bestForCount(9))
         assertEquals(ContactSheetLayout.GRID_4X3, ContactSheetLayout.bestForCount(12))
@@ -190,5 +192,68 @@ class FramedParityTest {
         )
         assertEquals(12, capped.visibleCount)
         assertEquals(12, capped.lastFrameNumber)
+
+        // New Story / Diptych / Triptych layouts & direct tap hit-testing
+        assertEquals(ContactSheetLayout.DIPTYCH, ContactSheetLayout.bestForCount(2))
+        assertEquals(ContactSheetLayout.TRIPTYCH, ContactSheetLayout.bestForCount(3))
+        assertTrue(ContactSheetLayout.STORY_9_16.isStory)
+        val hitTopLeft = ContactSheetRenderer.hitTestTileIndex(
+            normX = 0.20f,
+            normY = 0.25f,
+            itemCount = 9,
+            options = ContactSheetOptions(layout = ContactSheetLayout.GRID_3X3)
+        )
+        assertEquals(0, hitTopLeft)
+        val hitHeader = ContactSheetRenderer.hitTestTileIndex(
+            normX = 0.50f,
+            normY = 0.02f,
+            itemCount = 9,
+            options = ContactSheetOptions(layout = ContactSheetLayout.GRID_3X3)
+        )
+        assertEquals(null, hitHeader)
+    }
+
+    @Test
+    fun frameStabilizerLocksFrameAcrossZoomAndRequiresSustainedSwitch() {
+        val stab = SmartFrameGuideEngine.FrameSuggestionStabilizer(
+            zoomCooldownMs = 6000L,
+            minSwitchDwellMs = 2000L,
+            requiredSwitchTicks = 3
+        )
+        val boxA = com.framedmoto.camera.data.NormalizedBox(0.30f, 0.30f, 0.70f, 0.70f)
+        val boxB = com.framedmoto.camera.data.NormalizedBox(0.05f, 0.05f, 0.35f, 0.35f)
+
+        // Initial lock onto flower close-up
+        val d0 = stab.evaluate(SmartFrameGuideEngine.SmartScenario.FLOWER_CLOSEUP, boxA, false, nowMs = 1000L)
+        assertFalse(d0.keepPreviousFrame)
+
+        // User zooms 1x -> 2x: opposing scenario & zoom actions MUST be suppressed during cooldown!
+        stab.onZoomChanged(1.0f, 2.0f, nowMs = 1500L)
+        val dZoom = stab.evaluate(SmartFrameGuideEngine.SmartScenario.DISTANT_BUILDING, boxB, false, nowMs = 2500L)
+        assertTrue("Zoom cooldown must keep current frame", dZoom.keepPreviousFrame)
+        assertTrue("Zoom cooldown must suppress new zoom suggestions", dZoom.suppressZoomAction)
+        assertEquals(SmartFrameGuideEngine.SmartScenario.FLOWER_CLOSEUP, dZoom.lockedScenario)
+
+        // After zoom cooldown + dwell, 1-tick flicker does NOT jump; 3 sustained ticks DO switch
+        val dTick1 = stab.evaluate(SmartFrameGuideEngine.SmartScenario.LANDSCAPE, boxB, false, nowMs = 8000L)
+        assertTrue(dTick1.keepPreviousFrame)
+        val dTick2 = stab.evaluate(SmartFrameGuideEngine.SmartScenario.LANDSCAPE, boxB, false, nowMs = 9000L)
+        assertTrue(dTick2.keepPreviousFrame)
+        val dTick3 = stab.evaluate(SmartFrameGuideEngine.SmartScenario.LANDSCAPE, boxB, false, nowMs = 10000L)
+        assertFalse(dTick3.keepPreviousFrame)
+        assertEquals(SmartFrameGuideEngine.SmartScenario.LANDSCAPE, dTick3.lockedScenario)
+
+        // Explicit user tap overrides immediately
+        val dTap = stab.evaluate(SmartFrameGuideEngine.SmartScenario.PORTRAIT, boxA, true, nowMs = 10100L)
+        assertFalse(dTap.keepPreviousFrame)
+        assertEquals(SmartFrameGuideEngine.SmartScenario.PORTRAIT, dTap.lockedScenario)
+    }
+
+    @Test
+    fun poseMatcherScoresExactMatchHighAndDetectsMirroredPoses() {
+        val sample = PoseLibrary.poses.first { it.poseCategory == PoseCategory.HER }.figures.first()
+        val exact = PoseMatcher.scoreSimilarity(sample, sample, mirrored = false)
+        assertTrue("Exact pose match should score >= 95%, got ${exact.scorePercent}", exact.scorePercent >= 95)
+        assertTrue(exact.isMatched)
     }
 }

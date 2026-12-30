@@ -114,6 +114,8 @@ import com.framedmoto.camera.data.TimerMode
 import com.framedmoto.camera.data.VideoFps
 import com.framedmoto.camera.data.VideoResolution
 import com.framedmoto.camera.data.WhiteBalancePreset
+import com.framedmoto.camera.editor.FilmPresets
+import com.framedmoto.camera.editor.FilmShaderRenderer
 import com.framedmoto.camera.ui.CameraUiState
 import com.framedmoto.camera.ui.components.LiveHistogramCard
 import com.framedmoto.camera.ui.components.ManualControlDial
@@ -185,6 +187,7 @@ fun CameraScreen(
     onTogglePoseEdgeOutline: () -> Unit = {},
     onAdjustScanFrame: (NormalizedBox, Boolean) -> Unit = { _, _ -> },
     onToggleFramePreviewInset: () -> Unit = {},
+    onCycleLiveLook: () -> Unit = {},
     onSetIso: (Int?) -> Unit,
     onSetShutter: (Long?) -> Unit,
     onSetEvSteps: (Int) -> Unit,
@@ -264,11 +267,21 @@ fun CameraScreen(
     }
 
     val activeLens = state.activeLens
-    val isAligned = state.trackingState?.isAligned == true
+    val isAligned = state.trackingState?.isAligned == true || state.poseMatch?.isMatched == true
     val shutterGlowColor = when {
         isAligned -> FrameColors.Mint
         state.scanResult != null -> FrameColors.Amber
         else -> FrameColors.Cream
+    }
+
+    // Apply live zero-copy GPU film look preview on TextureView (originals stay clean & untouched!)
+    val activeLiveLook = remember(state.liveLookId, state.customLooks) {
+        (FilmPresets.all + state.customLooks).firstOrNull { it.id == state.liveLookId }
+    }
+    LaunchedEffect(textureViewInstance, activeLiveLook) {
+        textureViewInstance?.let { tv ->
+            FilmShaderRenderer.applyToTextureView(tv, activeLiveLook?.recipe)
+        }
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
@@ -550,27 +563,48 @@ fun CameraScreen(
                     }
                 }
 
-                // Active Pose quick-control badge (opacity / flip / clear)
+                // Active Pose quick-control badge (opacity / flip / 1-tap lens jump / live Pose Match % / clear)
                 if ((state.activePose != null || state.activePoseImage != null) && state.scanResult == null) {
+                    val poseMatched = state.poseMatch?.isMatched == true
+                    val recLens = state.activePose?.bestLens
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
-                            .padding(top = 10.dp, end = 56.dp)
+                            .padding(top = 46.dp, end = 10.dp)
                             .clip(CircleShape)
                             .background(FrameColors.OverlayDark.copy(alpha = 0.88f))
-                            .border(1.dp, FrameColors.Amber.copy(alpha = 0.65f), CircleShape)
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                            .border(
+                                1.dp,
+                                if (poseMatched) FrameColors.Mint else FrameColors.Amber.copy(alpha = 0.65f),
+                                CircleShape
+                            )
+                            .padding(horizontal = 9.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(7.dp)
                     ) {
                         Text(
-                            state.activePose?.title ?: "Ref Pose",
-                            color = FrameColors.Amber,
+                            state.poseMatch?.let { "${it.scorePercent}%" }
+                                ?: (state.activePose?.title ?: "Ref Pose"),
+                            color = if (poseMatched) FrameColors.Mint else FrameColors.Amber,
                             fontSize = 9.sp,
                             fontWeight = FontWeight.Bold,
                             maxLines = 1,
                             modifier = Modifier.clickable { showPoseSheet = true }
                         )
+                        if (recLens != null && state.activeLens?.kind != recLens) {
+                            Text(
+                                "${recLens.focalEqMm}mm",
+                                color = FrameColors.Bg,
+                                fontSize = 8.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(CircleShape)
+                                    .background(FrameColors.Amber)
+                                    .clickable { onSelectLens(recLens) }
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
                         Text(
                             if (state.poseMirrored) "FLIPPED" else "FLIP",
                             color = FrameColors.Cream,
@@ -590,6 +624,8 @@ fun CameraScreen(
                 ViewfinderTelemetryOverlay(
                     state = state,
                     activeLens = activeLens,
+                    liveLookName = activeLiveLook?.name ?: "Natural",
+                    onCycleLiveLook = onCycleLiveLook,
                     onSelectCaptureMode = onSelectCaptureMode
                 )
 
@@ -625,14 +661,17 @@ fun CameraScreen(
                     state.currentZoomRatio
                 )
 
-                ScanCoachOverlay(
-                    state = state,
-                    effCurLens = effCurLens,
-                    isAligned = isAligned,
-                    onClearScan = onClearScan,
-                    onFocusAiSubject = onFocusAiSubject,
-                    onApplyLensSuggestion = onApplyLensSuggestion
-                )
+                // Auto-hide coach card while dragging a frame corner so the bottom-right handle is always reachable
+                if (frameDragMode == null) {
+                    ScanCoachOverlay(
+                        state = state,
+                        effCurLens = effCurLens,
+                        isAligned = isAligned,
+                        onClearScan = onClearScan,
+                        onFocusAiSubject = onFocusAiSubject,
+                        onApplyLensSuggestion = onApplyLensSuggestion
+                    )
+                }
 
                 val showAutoCard = state.scanResult == null &&
                     state.autoSuggestion != null &&
@@ -1242,6 +1281,8 @@ private fun readinessColorFor(readiness: FrameReadiness?): Color = when (readine
 private fun BoxScope.ViewfinderTelemetryOverlay(
     state: CameraUiState,
     activeLens: ResolvedLens?,
+    liveLookName: String = "Natural",
+    onCycleLiveLook: () -> Unit = {},
     onSelectCaptureMode: (CaptureMode) -> Unit
 ) {
     Column(
@@ -1250,39 +1291,58 @@ private fun BoxScope.ViewfinderTelemetryOverlay(
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        activeLens?.let { lens ->
-            val z = state.currentZoomRatio
-            val eqMm = Edge50UltraProfile.equivalentFocalMm(z, lens.kind.isFront)
-            val zStr = if (z < 1f) String.format(Locale.US, "%.2f×", z) else String.format(Locale.US, "%.1f×", z)
-            val ap = when {
-                lens.kind.isFront -> "f/1.9"
-                z <= 0.68f -> "f/2.0"
-                z >= 2.60f -> "f/2.4"
-                else -> "f/1.6"
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            activeLens?.let { lens ->
+                val z = state.currentZoomRatio
+                val eqMm = Edge50UltraProfile.equivalentFocalMm(z, lens.kind.isFront)
+                val zStr = if (z < 1f) String.format(Locale.US, "%.2f×", z) else String.format(Locale.US, "%.1f×", z)
+                val ap = when {
+                    lens.kind.isFront -> "f/1.9"
+                    z <= 0.68f -> "f/2.0"
+                    z >= 2.60f -> "f/2.4"
+                    else -> "f/1.6"
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(FrameColors.OverlayDark.copy(alpha = 0.88f))
+                        .border(1.dp, FrameColors.Border, CircleShape)
+                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(FrameColors.Amber)
+                    )
+                    Text(
+                        "$zStr · ${eqMm}mm · $ap · ${if (state.rawEnabled && lens.supportsRaw) "DNG" else lens.kind.mpLabel}",
+                        color = FrameColors.Cream,
+                        fontSize = 10.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
             }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            val lookActive = state.liveLookId != "natural"
+            Text(
+                if (lookActive) liveLookName.uppercase() else "LOOK",
+                color = if (lookActive) FrameColors.Bg else FrameColors.Cream,
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(FrameColors.OverlayDark.copy(alpha = 0.88f))
-                    .border(1.dp, FrameColors.Border, CircleShape)
-                    .padding(horizontal = 10.dp, vertical = 5.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(FrameColors.Amber)
-                )
-                Text(
-                    "$zStr · ${eqMm}mm · $ap · ${if (state.rawEnabled && lens.supportsRaw) "DNG" else lens.kind.mpLabel}",
-                    color = FrameColors.Cream,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Medium
-                )
-            }
+                    .background(if (lookActive) FrameColors.Amber else FrameColors.OverlayDark.copy(alpha = 0.88f))
+                    .border(1.dp, if (lookActive) FrameColors.Amber else FrameColors.Border, CircleShape)
+                    .clickable(onClick = onCycleLiveLook)
+                    .padding(horizontal = 8.dp, vertical = 5.dp)
+            )
         }
         if (state.showHistogram) {
             state.histogramData?.let { hd ->

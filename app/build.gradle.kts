@@ -17,8 +17,9 @@ android {
         applicationId = "com.framedmoto.camera"
         minSdk = 31
         targetSdk = 35
-        versionCode = 36
-        versionName = "2.21.0-framed-parity"
+        versionCode = 37
+        versionName = "2.22.0-pro-live-looks"
+        testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         vectorDrawables {
             useSupportLibrary = true
@@ -30,7 +31,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -92,10 +94,15 @@ dependencies {
     implementation("com.google.mlkit:object-detection:17.0.2")
     implementation("com.google.mlkit:segmentation-selfie:16.0.0-beta6")
     implementation("com.google.mlkit:image-labeling:17.0.9")
+    implementation("com.google.mlkit:pose-detection:18.0.0-beta5")
     implementation("org.opencv:opencv:4.13.0")
     implementation("com.google.ai.edge.litert:litert:2.0.3")
     implementation("com.google.firebase:firebase-ai:18.0.0")
     implementation("com.google.firebase:firebase-appcheck-playintegrity:20.0.0")
     implementation("com.google.firebase:firebase-appcheck-debug:20.0.0")
     testImplementation("junit:junit:4.13.2")
+    androidTestImplementation("androidx.test.ext:junit:1.2.1")
+    androidTestImplementation("androidx.test:runner:1.6.2")
+    androidTestImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

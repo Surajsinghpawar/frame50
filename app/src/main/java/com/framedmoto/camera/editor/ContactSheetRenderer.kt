@@ -18,16 +18,21 @@ import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.sin
 
-enum class ContactSheetLayout(val label: String, val cols: Int, val rows: Int) {
+enum class ContactSheetLayout(val label: String, val cols: Int, val rows: Int, val isStory: Boolean = false) {
+    DIPTYCH("2-Up", 2, 1),
+    TRIPTYCH("3-Up", 3, 1),
     GRID_2X2("2×2", 2, 2),
     GRID_3X2("3×2", 2, 3),
     GRID_3X3("3×3", 3, 3),
-    GRID_4X3("4×3", 3, 4);
+    GRID_4X3("4×3", 3, 4),
+    STORY_9_16("Story", 2, 2, isStory = true);
 
     val capacity: Int get() = cols * rows
 
     companion object {
         fun bestForCount(count: Int): ContactSheetLayout = when {
+            count <= 2 -> DIPTYCH
+            count == 3 -> TRIPTYCH
             count <= 4 -> GRID_2X2
             count <= 6 -> GRID_3X2
             count <= 9 -> GRID_3X3
@@ -84,6 +89,58 @@ object ContactSheetRenderer {
     fun formatFrameLabel(frameNumber: Int): String =
         String.format(Locale.US, "▸ %02d", frameNumber.coerceIn(1, 999))
 
+    /**
+     * Pure normalized hit-test helper matching the rendered preview geometry so tapping directly
+     * on any photo frame in `ContactSheetExportDialog` toggles its red grease-pencil circle.
+     */
+    fun hitTestTileIndex(
+        normX: Float,
+        normY: Float,
+        itemCount: Int,
+        options: ContactSheetOptions
+    ): Int? {
+        val plan = computeGridPlan(itemCount, options)
+        if (plan.visibleCount <= 0) return null
+        val cols = plan.cols
+        val rows = plan.rows
+        val padX = 0.055f
+        val rawHeaderH = 0.095f
+        val footerH = if (options.showDateFooter) 0.068f else 0.032f
+        val colGap = 0.026f
+        val usableW = 1f - padX * 2f - colGap * (cols - 1)
+        val cellW = (usableW / cols).coerceAtLeast(0.05f)
+        val cellH = cellW / options.aspectTileRatio.coerceIn(0.60f, 1.35f)
+        val sprocketH = if (options.showSprockets) 0.028f else 0.010f
+        val rebateH = 0.034f
+        val stripPadV = 0.012f
+        val rowGap = 0.022f
+        val stripH = stripPadV + sprocketH + cellH + rebateH + sprocketH + stripPadV
+        val contentH = rawHeaderH + rows * stripH + (rows - 1) * rowGap + footerH
+        val targetStoryH = if (options.layout.isStory) (16f / 9f) else contentH
+        val topStoryOffset = ((targetStoryH - contentH).coerceAtLeast(0f)) * 0.5f
+        val headerH = rawHeaderH + topStoryOffset
+        val totalH = max(contentH, targetStoryH)
+        if (totalH <= 0f) return null
+
+        val yPx = normY * totalH
+        for (r in 0 until rows) {
+            val stripTop = headerH + r * (stripH + rowGap)
+            val imgTop = stripTop + stripPadV + sprocketH
+            val imgBot = imgTop + cellH
+            if (yPx in imgTop..imgBot) {
+                for (c in 0 until cols) {
+                    val left = padX + c * (cellW + colGap)
+                    val right = left + cellW
+                    if (normX in left..right) {
+                        val idx = r * cols + c
+                        return if (idx < plan.visibleCount) idx else null
+                    }
+                }
+            }
+        }
+        return null
+    }
+
     fun render(
         tiles: List<Bitmap>,
         specs: List<ShotExifSpecs>,
@@ -96,7 +153,7 @@ object ContactSheetRenderer {
 
         val outW = if (isPreview) 1080 else 2400
         val padX = (outW * 0.055f).toInt()
-        val headerH = (outW * 0.095f).toInt()
+        val rawHeaderH = (outW * 0.095f).toInt()
         val footerH = if (options.showDateFooter) (outW * 0.068f).toInt() else (outW * 0.032f).toInt()
 
         val colGap = (outW * 0.026f).toInt()
@@ -110,7 +167,12 @@ object ContactSheetRenderer {
         val rowGap = (outW * 0.022f).toInt()
         val stripH = stripPadV + sprocketBandH + cellH + rebateLabelH + sprocketBandH + stripPadV
 
-        val outH = headerH + rows * stripH + (rows - 1) * rowGap + footerH
+        val contentH = rawHeaderH + rows * stripH + (rows - 1) * rowGap + footerH
+        val targetStoryH = if (options.layout.isStory) (outW * 16f / 9f).toInt() else contentH
+        val extraStoryPad = (targetStoryH - contentH).coerceAtLeast(0)
+        val topStoryOffset = extraStoryPad / 2
+        val headerH = rawHeaderH + topStoryOffset
+        val outH = max(contentH, targetStoryH)
         val out = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(out)
 
@@ -142,7 +204,7 @@ object ContactSheetRenderer {
             textAlign = Paint.Align.RIGHT
             letterSpacing = 0.06f
         }
-        val headerBaseline = headerH * 0.62f
+        val headerBaseline = topStoryOffset + rawHeaderH * 0.62f
         val cleanTitle = options.filmTitle.trim().ifEmpty { "FRAME50 400" }.uppercase(Locale.US)
         canvas.drawText(cleanTitle, padX.toFloat(), headerBaseline, titlePaint)
 
@@ -160,7 +222,7 @@ object ContactSheetRenderer {
             color = if (options.darkBackground) Color.rgb(54, 52, 48) else Color.rgb(198, 190, 176)
             strokeWidth = max(1f, outW * 0.0014f)
         }
-        canvas.drawLine(padX.toFloat(), headerH * 0.80f, (outW - padX).toFloat(), headerH * 0.80f, rulePaint)
+        canvas.drawLine(padX.toFloat(), topStoryOffset + rawHeaderH * 0.80f, (outW - padX).toFloat(), topStoryOffset + rawHeaderH * 0.80f, rulePaint)
 
         val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
         val holePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = holeColor }

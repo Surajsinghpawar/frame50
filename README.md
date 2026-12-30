@@ -5,7 +5,25 @@ Native Android camera app (Kotlin, Jetpack Compose, Camera2 API) engineered spec
 ## Download APK
 Tap **[Download Frame50-debug.apk (~60 MB)](https://github.com/Surajsinghpawar/frame50/raw/main/apk/Frame50-debug.apk)** directly in your phone browser and install it (Android 12+ / API 31+).
 
-## Highlights (`v2.21.0-framed-parity`)
+## Highlights (`v2.22.0-pro-live-looks`)
+- **Zoom-Locked Smart Frame Suggestion (`FrameSuggestionStabilizer`)**:
+  - Zooming in or out refines the **current** suggestion instead of dropping it and cycling endlessly through new frames (6.5s zoom cooldown, 2.6s dwell lock, 3-tick consensus switch, instant override on explicit tap).
+- **Live GPU Film Look Preview (`FilmShaderRenderer` — AGSL)**:
+  - Tap the **`LOOK`** pill on the viewfinder telemetry bar to preview any of the **13 built-in looks** or your **custom `My Looks`** at zero-copy 60 fps directly on the Camera2 `TextureView` (API 33+ `RuntimeShader`, API 31–32 `ColorMatrix` fallback).
+  - Originals stay completely clean; your selected look persists as a non-destructive `EditRecipe` on every capture (single, burst, portrait, night, HDR, MF-SR, and video snapshot).
+  - Film Lab also uses GPU `RenderEffect` for instant 60 fps Light / Color / Grading / Vignette / Grain slider scrubs.
+- **Custom `"My Looks"` Persistence (`CustomLookStore`)**:
+  - Save any tuned Film Lab recipe via the **`+ SAVE`** card right inside the Looks strip, reuse it in both Film Lab and the live viewfinder `LOOK` pill, or delete it anytime.
+- **Real-Time ML Kit Pose Match Coach (`PoseMatcher`)**:
+  - Active mannequin poses show a live **`%` match badge** and turn the shutter ring mint when aligned (`≥ 75%`), plus a 1-tap recommended focal-length jump pill (e.g., `72mm`) beside `FLIP`.
+  - Upgraded `PoseMannequinRenderer` with subtle joint highlight spheres and `Her`/`Him` crown/hair contour arcs.
+- **Upgraded Contact Sheet & Social Exports**:
+  - Added **`Story` (9:16)**, **`2-Up` (Diptych)**, and **`3-Up` (Triptych)** layouts alongside `2×2`, `3×2`, `3×3`, and `4×3`.
+  - **Direct tap-to-circle**: tap any photo tile in the export preview to toggle its red grease-pencil circle.
+- **Quick UX & Reliability Fixes**:
+  - Auto-hides `ScanCoachOverlay` while dragging locked frame corners.
+  - `thumbVersion = 2` marker in `metadata.json` auto-repairs previously sideways `UHDR` Library thumbnails once.
+  - Enabled R8 minification & resource shrinking (`isMinifyEnabled` / `isShrinkResources`) for release builds + GitHub Actions release workflow (`.github/workflows/android-release.yml`) + Compose UI smoke test (`UiOverlaySmokeTest`).
 - **212-Pose Guided Library (`PoseLibrary` + `PosePickerSheet`)**:
   - 4 categories (**`Her`**, **`Him`**, **`Couples`**, **`Friends`**) with 5 sub-filters (**`All`**, **`Standing`**, **`Sitting`**, **`Walking`**, **`Close-ups`**) rendered with stylized anatomical mannequins (`PoseMannequinRenderer`).
   - **`Copy a pose`** slot lets you overlay any reference photo from Gallery with live **Opacity**, **Mirror Flip** (selfie-ready), **EXIF auto-orientation**, and **Outline** edge-contour mode.
@@ -43,7 +61,7 @@ Tap **[Download Frame50-debug.apk (~60 MB)](https://github.com/Surajsinghpawar/f
 - **Pro Video (`HLG10` / `SDR`)**:
   - `4K / 1080p`, `30 / 60` *(HAL note: rear logical `ID 0` caps regular video at `30fps`; front `ID 1` supports `60fps` natively)*, `HLG10` 10-bit HEVC, **Pause/Resume**, and **live Snapshot** while recording.
 - **Film Lab (`DevelopScreen`)**:
-  - 8 built-in film looks + **custom Adobe/DaVinci `.cube` 3D LUT import** (`0–100%` blend + non-destructive `SAVE` copy).
+  - 13 built-in film looks + custom **`My Looks`** + **custom Adobe/DaVinci `.cube` 3D LUT import** (`0–100%` blend + non-destructive `SAVE` copy).
   - **Live RGB Histogram (`HIST`)**, **Focus Peaking (`PEAK`)**, **pinch-zoom (`1×–5×`) & double-tap zoom (`1× ↔ 2.5×`)**, Before/After split slider, finishing frames, and retro date stamp.
 - **Multi-Select Contact Sheet & Burst Picker**:
   - Long-press or checklist icon for **`ALL/NONE`**, batch **`SAVE`**, **`SHARE`** (`ACTION_SEND_MULTIPLE`), and **`DELETE`** (with confirmation).
@@ -52,6 +70,8 @@ Tap **[Download Frame50-debug.apk (~60 MB)](https://github.com/Surajsinghpawar/f
   - On-device ML Kit Face + Image Labeling with directional alignment arrows (`← / → / ↑ / ↓ / ↻`), close-up & mm-aware Portrait suggestions, and double-tap / 2-finger pinch zoom.
 
 ## Changelog Summary
+- `v2.22.0-pro-live-looks`: Zoom-locked `FrameSuggestionStabilizer`, live AGSL GPU `LOOK` viewfinder & Film Lab previews, `My Looks` persistence, real-time ML Kit `PoseMatcher`, `Story`/`2-Up`/`3-Up` exports + tap-to-circle, auto-hide coach on corner drag, `thumbVersion=2` UHDR thumbnail repair, R8 release minification, CI release workflow & UI smoke tests.
+- `v2.21.0-framed-parity`: Full Framed parity (212 poses, `"Copy a pose"`, manual tick dial, resizable frame + Polaroid inset, 13 looks, HSL/Grading/Curves/Calibration, Quartz 7-seg LED stamp, 35mm Contact Sheet export), Android 17 overlay fix, EXIF-aware `UHDR` decode, sculpted mannequin silhouettes.
 - `v2.17.0-smart-noise-zoom`: Flat-patch ISO-aware noise estimator (fixes `Noise 89%` on sharp daylight foliage), distant-building/landmark `3×`/`6×` zoom suggestions, `3× → 6×` action pill, reduced cold-start ML Kit contention, README synced.
 - `v2.16.1-live-fixes`: Clamped AI brackets inside `4:5`/`1:1` crop matte, noisy dark-desk `ISO ≥ 12800` suppression, `NAT`/`G200` Contact Sheet badges & singular text.
 - `v2.16.0-batch-grade-copy`: Batch offline `AI GRADE [PRO] [CINE] [FILM]` in Contact Sheet multi-select + Film Lab `COPY` / Contact Sheet `PASTE` edit recipe.

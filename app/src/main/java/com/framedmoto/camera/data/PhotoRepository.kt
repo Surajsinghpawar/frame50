@@ -651,6 +651,7 @@ class PhotoRepository(private val context: Context) {
             put("qualityMode", s.qualityMode)
             put("captureTag", s.captureTag)
             put("detectedScenes", JSONArray(s.detectedScenes))
+            put("thumbVersion", 2)
         }
         File(dir, "metadata.json").writeText(metaJson.toString(2))
     }
@@ -789,31 +790,25 @@ class PhotoRepository(private val context: Context) {
         } else EditRecipe()
 
         val rawDng = File(dir, "original.dng").takeIf { it.exists() }?.absolutePath
-        // Auto-repair pre-existing UHDR thumbnails created before EXIF orientation decode was added
-        if (specs.isUltraHdr && thumb.exists()) {
+        // Auto-repair pre-existing UHDR thumbnails once (thumbVersion < 2) using EXIF-aware decode
+        val thumbVersion = m.optInt("thumbVersion", 1)
+        if (specs.isUltraHdr && thumb.exists() && thumbVersion < 2) {
             val origRot = readExifRotation(original.absolutePath)
-            if (origRot == 90 || origRot == 270) {
-                val origB = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(original.absolutePath, origB)
-                val thumbB = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-                BitmapFactory.decodeFile(thumb.absolutePath, thumbB)
-                val origIsLand = origB.outWidth > origB.outHeight
-                val thumbIsLand = thumbB.outWidth > thumbB.outHeight
-                // When EXIF rotates 90/270, upright thumbnail orientation must be opposite raw storage orientation
-                if (origIsLand == thumbIsLand && origB.outWidth > 0 && thumbB.outWidth > 0) {
-                    val src = loadScaledBitmap(original.absolutePath, maxEdge = 480)
-                    if (src != null) {
-                        val popped = AiProGradeEngine.applySubjectPop(src, recipe.subjectPop)
-                        val edited = FilmLabEngine.render(popped, recipe, specs, isPreview = true)
-                        FileOutputStream(thumb).use { out ->
-                            edited.compress(Bitmap.CompressFormat.JPEG, 86, out)
-                        }
-                        if (popped !== src && popped !== edited) popped.recycle()
-                        if (edited !== src) src.recycle()
-                        edited.recycle()
+            if (origRot != 0) {
+                val src = loadScaledBitmap(original.absolutePath, maxEdge = 480)
+                if (src != null) {
+                    val popped = AiProGradeEngine.applySubjectPop(src, recipe.subjectPop)
+                    val edited = FilmLabEngine.render(popped, recipe, specs, isPreview = true)
+                    FileOutputStream(thumb).use { out ->
+                        edited.compress(Bitmap.CompressFormat.JPEG, 86, out)
                     }
+                    if (popped !== src && popped !== edited) popped.recycle()
+                    if (edited !== src) src.recycle()
+                    edited.recycle()
                 }
             }
+            m.put("thumbVersion", 2)
+            metaFile.writeText(m.toString(2))
         }
         CapturedPhotoRecord(
             id = m.optString("id", dir.name),

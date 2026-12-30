@@ -653,4 +653,136 @@ object SmartFrameGuideEngine {
             return SmoothedHint(currentHint, currentScenario, stableReady, justReady)
         }
     }
+
+    /**
+     * Prevents Smart Frame Guide from endlessly jumping to a new frame or issuing
+     * ping-pong zoom suggestions after the user zooms in/out.
+     *
+     * Rules:
+     * 1) Once the user zooms manually or accepts a Zoom pill, hold a zoom-suppression
+     *    window (`ZOOM_COOLDOWN_MS`) during which opposing/new zoom prompts (`ZOOM_2X`,
+     *    `ZOOM_TO_FIT`, "Move closer", "Step back", "Zoom to fit") are silenced so the
+     *    guide calmly helps align/level/focus the CURRENT zoomed composition instead.
+     * 2) Sticky subject lock: a different scenario or far-away bounding box must persist
+     *    for 3 consecutive ticks (`minSwitchDwellMs`) before switching the suggested frame,
+     *    eliminating restless frame-hopping while keeping tap-to-override instant.
+     */
+    class FrameSuggestionStabilizer(
+        private val zoomCooldownMs: Long = 6500L,
+        private val minSwitchDwellMs: Long = 2600L,
+        private val requiredSwitchTicks: Int = 3
+    ) {
+        data class StabilizedDecision(
+            val keepPreviousFrame: Boolean,
+            val suppressZoomAction: Boolean,
+            val lockedScenario: SmartScenario
+        )
+
+        private var lockedScenario: SmartScenario = SmartScenario.UNKNOWN
+        private var lockedBox: NormalizedBox? = null
+        private var lockEstablishedAtMs: Long = 0L
+        private var lastZoomActionAtMs: Long = Long.MIN_VALUE / 2
+        private var lastZoomRatio: Float = 1.0f
+        private var pendingScenario: SmartScenario? = null
+        private var pendingTicks: Int = 0
+
+        fun reset() {
+            lockedScenario = SmartScenario.UNKNOWN
+            lockedBox = null
+            lockEstablishedAtMs = 0L
+            lastZoomActionAtMs = Long.MIN_VALUE / 2
+            pendingScenario = null
+            pendingTicks = 0
+        }
+
+        /** Notify whenever user pinches, spins the zoom wheel, or taps a Zoom action pill. */
+        fun onZoomChanged(prevZoom: Float, nextZoom: Float, nowMs: Long) {
+            if (prevZoom <= 0f) return
+            val relDelta = abs(nextZoom - prevZoom) / prevZoom.coerceAtLeast(0.5f)
+            if (relDelta >= 0.08f) {
+                lastZoomActionAtMs = nowMs
+                lastZoomRatio = nextZoom
+                // Extend lock on the current composition so zoom refines it instead of resetting!
+                lockEstablishedAtMs = nowMs
+                pendingScenario = null
+                pendingTicks = 0
+            }
+        }
+
+        fun evaluate(
+            candidateScenario: SmartScenario,
+            candidateBox: NormalizedBox,
+            hasExplicitTap: Boolean,
+            nowMs: Long
+        ): StabilizedDecision {
+            val inZoomCooldown = (nowMs - lastZoomActionAtMs) in 0L..zoomCooldownMs
+
+            if (hasExplicitTap || lockedBox == null || lockedScenario == SmartScenario.UNKNOWN) {
+                if (candidateScenario != SmartScenario.UNKNOWN || hasExplicitTap) {
+                    lockedScenario = candidateScenario
+                    lockedBox = candidateBox
+                    lockEstablishedAtMs = nowMs
+                    pendingScenario = null
+                    pendingTicks = 0
+                }
+                return StabilizedDecision(
+                    keepPreviousFrame = false,
+                    suppressZoomAction = inZoomCooldown,
+                    lockedScenario = candidateScenario
+                )
+            }
+
+            // Same scenario -> stay locked smoothly & update reference box
+            if (candidateScenario == lockedScenario) {
+                lockedBox = candidateBox
+                pendingScenario = null
+                pendingTicks = 0
+                return StabilizedDecision(
+                    keepPreviousFrame = false,
+                    suppressZoomAction = inZoomCooldown,
+                    lockedScenario = lockedScenario
+                )
+            }
+
+            // Inside zoom cooldown -> strongly stick to the current frame so zooming doesn't jump!
+            val iou = UniversalObjectDetector.iou(lockedBox!!, candidateBox)
+            if (inZoomCooldown) {
+                return StabilizedDecision(
+                    keepPreviousFrame = true,
+                    suppressZoomAction = true,
+                    lockedScenario = lockedScenario
+                )
+            }
+
+            // Require sustained new scenario before switching (prevents 1-frame flicker jumps)
+            val dwellPassed = (nowMs - lockEstablishedAtMs) >= minSwitchDwellMs
+            val isSameArea = iou >= 0.25f
+            if (dwellPassed && (!isSameArea || candidateScenario != SmartScenario.UNKNOWN)) {
+                if (pendingScenario == candidateScenario) {
+                    pendingTicks++
+                } else {
+                    pendingScenario = candidateScenario
+                    pendingTicks = 1
+                }
+                if (pendingTicks >= requiredSwitchTicks) {
+                    lockedScenario = candidateScenario
+                    lockedBox = candidateBox
+                    lockEstablishedAtMs = nowMs
+                    pendingScenario = null
+                    pendingTicks = 0
+                    return StabilizedDecision(
+                        keepPreviousFrame = false,
+                        suppressZoomAction = false,
+                        lockedScenario = candidateScenario
+                    )
+                }
+            }
+
+            return StabilizedDecision(
+                keepPreviousFrame = true,
+                suppressZoomAction = false,
+                lockedScenario = lockedScenario
+            )
+        }
+    }
 }

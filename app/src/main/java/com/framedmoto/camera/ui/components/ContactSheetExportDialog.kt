@@ -7,6 +7,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,6 +28,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
@@ -201,7 +203,30 @@ fun ContactSheetExportDialog(
                             bitmap = bmp.asImageBitmap(),
                             contentDescription = "Contact sheet preview",
                             contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize().padding(6.dp)
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(6.dp)
+                                .pointerInput(options, cappedRecords.size, bmp.width, bmp.height) {
+                                    detectTapGestures { pt ->
+                                        val bw = bmp.width.toFloat().coerceAtLeast(1f)
+                                        val bh = bmp.height.toFloat().coerceAtLeast(1f)
+                                        val cw = size.width.toFloat().coerceAtLeast(1f)
+                                        val ch = size.height.toFloat().coerceAtLeast(1f)
+                                        val scale = minOf(cw / bw, ch / bh)
+                                        val dispW = bw * scale
+                                        val dispH = bh * scale
+                                        val offX = (cw - dispW) * 0.5f
+                                        val offY = (ch - dispH) * 0.5f
+                                        val nx = (pt.x - offX) / dispW
+                                        val ny = (pt.y - offY) / dispH
+                                        if (nx in 0f..1f && ny in 0f..1f) {
+                                            val hit = ContactSheetRenderer.hitTestTileIndex(nx, ny, cappedRecords.size, options)
+                                            if (hit != null) {
+                                                markedIndices = if (hit in markedIndices) markedIndices - hit else markedIndices + hit
+                                            }
+                                        }
+                                    }
+                                }
                         )
                     } ?: CircularProgressIndicator(color = FrameColors.Amber)
 
@@ -226,34 +251,32 @@ fun ContactSheetExportDialog(
                         .padding(horizontal = 14.dp, vertical = 6.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    // Layout + Theme + Toggles row
-                    Row(
+                    // Layout + Theme + Toggles row (scrollable for Story / 2-Up / 3-Up / 2x2 / 3x2 / 3x3 / 4x3)
+                    LazyRow(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            ContactSheetLayout.entries.forEach { l ->
-                                val active = l == layout
-                                Text(
-                                    l.label,
-                                    color = if (active) FrameColors.Bg else FrameColors.Cream,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .background(if (active) FrameColors.Amber else FrameColors.SurfaceHigh)
-                                        .clickable { layout = l }
-                                        .padding(horizontal = 9.dp, vertical = 6.dp)
-                                )
-                            }
+                        items(ContactSheetLayout.entries.size) { i ->
+                            val l = ContactSheetLayout.entries[i]
+                            val active = l == layout
+                            Text(
+                                l.label,
+                                color = if (active) FrameColors.Bg else FrameColors.Cream,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(7.dp))
+                                    .background(if (active) FrameColors.Amber else FrameColors.SurfaceHigh)
+                                    .clickable { layout = l }
+                                    .padding(horizontal = 9.dp, vertical = 6.dp)
+                            )
                         }
-                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            SheetToggleChip(if (darkBg) "DARK" else "PAPER", true) { darkBg = !darkBg }
-                            SheetToggleChip("HOLES", showSprockets) { showSprockets = !showSprockets }
-                            SheetToggleChip("DATE", showDateFooter) { showDateFooter = !showDateFooter }
-                        }
+                        item { Spacer(Modifier.width(4.dp)) }
+                        item { SheetToggleChip(if (darkBg) "DARK" else "PAPER", true) { darkBg = !darkBg } }
+                        item { SheetToggleChip("HOLES", showSprockets) { showSprockets = !showSprockets } }
+                        item { SheetToggleChip("DATE", showDateFooter) { showDateFooter = !showDateFooter } }
                     }
 
                     // Roll title input + Start frame stepper

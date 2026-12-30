@@ -39,10 +39,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.BlurOn
 import androidx.compose.material.icons.rounded.CalendarToday
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Compare
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -56,6 +58,8 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
@@ -74,6 +78,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeRenderEffect
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -89,6 +94,7 @@ import com.framedmoto.camera.data.AspectRatioMode
 import com.framedmoto.camera.data.CapturedPhotoRecord
 import com.framedmoto.camera.data.DateStampStyle
 import com.framedmoto.camera.data.EditRecipe
+import com.framedmoto.camera.data.FilmLook
 import com.framedmoto.camera.data.FrameStyle
 import com.framedmoto.camera.data.PhotoRepository
 import com.framedmoto.camera.data.PortraitLighting
@@ -98,6 +104,7 @@ import com.framedmoto.camera.editor.AiProGradeEngine
 import com.framedmoto.camera.editor.CubeLutEngine
 import com.framedmoto.camera.editor.FilmLabEngine
 import com.framedmoto.camera.editor.FilmPresets
+import com.framedmoto.camera.editor.FilmShaderRenderer
 import com.framedmoto.camera.editor.NeuralEnhanceEngine
 import com.framedmoto.camera.editor.OpenCvMergeEngine
 import com.framedmoto.camera.editor.PortraitBlurEngine
@@ -151,6 +158,9 @@ fun DevelopScreen(
     onRedoDerivedRecord: () -> Unit = {},
     onSaveRecipe: (EditRecipe) -> Unit,
     onCopyRecipe: (EditRecipe) -> Unit = {},
+    customLooks: List<FilmLook> = emptyList(),
+    onSaveCustomLook: (String, EditRecipe) -> Unit = { _, _ -> },
+    onDeleteCustomLook: (String) -> Unit = {},
     onExport: (EditRecipe, (Boolean) -> Unit) -> Unit,
     onOpenBurstPicker: () -> Unit = {},
     onOpenSettings: () -> Unit = {},
@@ -320,8 +330,23 @@ fun DevelopScreen(
         isAnalyzingScene = false
     }
 
-    LaunchedEffect(sourceBitmap, recipe, sceneAnalysis, aiSubjectMask, selectedSceneTags, sceneStrength, activeTab, activeCubeLut, cubeLutStrength) {
+    val useGpuLivePreview = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+        !splitCompareEnabled &&
+        activeTab != LabTab.SCENE &&
+        activeCubeLut == null &&
+        !showLabHistogram &&
+        !showLabPeaking &&
+        recipe.aspectCrop == null &&
+        FilmShaderRenderer.canUseGpuPreview(recipe)
+
+    LaunchedEffect(sourceBitmap, recipe, sceneAnalysis, aiSubjectMask, selectedSceneTags, sceneStrength, activeTab, activeCubeLut, cubeLutStrength, useGpuLivePreview) {
         val src = sourceBitmap ?: return@LaunchedEffect
+        if (useGpuLivePreview) {
+            // Instant 60 fps zero-copy AGSL GPU RenderEffect preview!
+            previewBitmap = src
+            isRendering = false
+            return@LaunchedEffect
+        }
         delay(35L)
         isRendering = true
         val lut = activeCubeLut
@@ -440,6 +465,7 @@ fun DevelopScreen(
             sourceBitmap = sourceBitmap,
             previewBitmap = previewBitmap,
             splitCompareEnabled = splitCompareEnabled,
+            gpuRecipe = if (useGpuLivePreview) recipe else null,
             isRendering = isRendering,
             isProcessingStudio = isProcessingStudio,
             studioLabel = studioLabel,
@@ -554,6 +580,9 @@ fun DevelopScreen(
                     record = record,
                     sourceBitmap = sourceBitmap,
                     recipe = recipe,
+                    customLooks = customLooks,
+                    onSaveCustomLook = onSaveCustomLook,
+                    onDeleteCustomLook = onDeleteCustomLook,
                     activeCubeLut = activeCubeLut,
                     cubeLutStrength = cubeLutStrength,
                     onSelectLook = ::applyRecipeDiscrete,
@@ -802,6 +831,7 @@ private fun DevelopPreviewArea(
     sourceBitmap: Bitmap?,
     previewBitmap: Bitmap?,
     splitCompareEnabled: Boolean,
+    gpuRecipe: EditRecipe? = null,
     isRendering: Boolean,
     isProcessingStudio: Boolean,
     studioLabel: String,
@@ -873,12 +903,17 @@ private fun DevelopPreviewArea(
                             } while (event.changes.any { it.pressed })
                         }
                     }
-                    .graphicsLayer(
-                        scaleX = zoomScale,
-                        scaleY = zoomScale,
-                        translationX = panX,
+                    .graphicsLayer {
+                        scaleX = zoomScale
+                        scaleY = zoomScale
+                        translationX = panX
                         translationY = panY
-                    )
+                        renderEffect = if (gpuRecipe != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            runCatching {
+                                FilmShaderRenderer.buildRenderEffect(gpuRecipe, size.width, size.height).asComposeRenderEffect()
+                            }.getOrNull()
+                        } else null
+                    }
             ) {
                 BeforeAfterSlider(
                     originalBitmap = orig,
@@ -1585,6 +1620,9 @@ private fun LooksTabPanel(
     record: CapturedPhotoRecord,
     sourceBitmap: Bitmap?,
     recipe: EditRecipe,
+    customLooks: List<FilmLook> = emptyList(),
+    onSaveCustomLook: (String, EditRecipe) -> Unit = { _, _ -> },
+    onDeleteCustomLook: (String) -> Unit = {},
     activeCubeLut: CubeLutEngine.CubeLut?,
     cubeLutStrength: Float,
     onSelectLook: (EditRecipe) -> Unit,
@@ -1595,10 +1633,13 @@ private fun LooksTabPanel(
     onClearLut: () -> Unit,
     onBakeLutCopy: () -> Unit
 ) {
-    var lookThumbs by remember(record.id) { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
+    val allLooks = remember(customLooks) { FilmPresets.all + customLooks }
+    var lookThumbs by remember(record.id, customLooks.size) { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
     var showStrengthSlider by remember(record.id) { mutableStateOf(true) }
+    var showSaveDialog by remember { mutableStateOf(false) }
+    var newLookName by remember { mutableStateOf("") }
 
-    LaunchedEffect(sourceBitmap) {
+    LaunchedEffect(sourceBitmap, allLooks) {
         val src = sourceBitmap ?: return@LaunchedEffect
         val generated = withContext(Dispatchers.Default) {
             val maxE = 148
@@ -1611,7 +1652,7 @@ private fun LooksTabPanel(
             )
             try {
                 val map = linkedMapOf<String, Bitmap>()
-                FilmPresets.all.forEach { look ->
+                allLooks.forEach { look ->
                     val r = look.recipe.copy(frameStyle = FrameStyle.PLAIN, showDateStamp = false, aspectCrop = null)
                     map[look.id] = FilmLabEngine.render(mini, r, record.specs, isPreview = true)
                 }
@@ -1630,7 +1671,45 @@ private fun LooksTabPanel(
         }
     }
 
-    val activeLook = remember(recipe.lookId) { FilmPresets.all.firstOrNull { it.id == recipe.lookId } }
+    if (showSaveDialog) {
+        AlertDialog(
+            onDismissRequest = { showSaveDialog = false },
+            containerColor = FrameColors.Surface,
+            title = { Text("Save Custom Look", color = FrameColors.Cream, fontSize = 15.sp, fontWeight = FontWeight.Bold) },
+            text = {
+                OutlinedTextField(
+                    value = newLookName,
+                    onValueChange = { newLookName = it.take(18) },
+                    label = { Text("Look Name (e.g. Golden Street)", fontSize = 11.sp) },
+                    singleLine = true,
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = FrameColors.Amber,
+                        unfocusedBorderColor = FrameColors.Border,
+                        focusedTextColor = FrameColors.Cream,
+                        unfocusedTextColor = FrameColors.Cream
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    val label = newLookName.trim().ifEmpty { "MY LOOK" }
+                    onSaveCustomLook(label, recipe)
+                    newLookName = ""
+                    showSaveDialog = false
+                }) {
+                    Text("SAVE", color = FrameColors.Amber, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showSaveDialog = false }) {
+                    Text("CANCEL", color = FrameColors.Muted)
+                }
+            }
+        )
+    }
+
+    val activeLook = remember(recipe.lookId, allLooks) { allLooks.firstOrNull { it.id == recipe.lookId } }
     val showLookTune = showStrengthSlider && activeLook != null && activeLook.id != "natural"
 
     Column(modifier = Modifier.fillMaxSize()) {
@@ -1638,6 +1717,32 @@ private fun LooksTabPanel(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.spacedBy(9.dp)
         ) {
+            item {
+                Column(
+                    modifier = Modifier
+                        .width(74.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(FrameColors.Bg)
+                        .border(1.dp, FrameColors.Mint.copy(alpha = 0.65f), RoundedCornerShape(12.dp))
+                        .clickable { showSaveDialog = true }
+                        .padding(6.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(68.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(FrameColors.Mint.copy(alpha = 0.14f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Add, contentDescription = "Save My Look", tint = FrameColors.Mint, modifier = Modifier.size(28.dp))
+                    }
+                    Spacer(Modifier.height(5.dp))
+                    Text("SAVE", color = FrameColors.Mint, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                    Text("My Look", color = FrameColors.Muted, fontSize = 8.sp, maxLines = 1)
+                }
+            }
             item {
                 Column(
                     modifier = Modifier
@@ -1664,15 +1769,20 @@ private fun LooksTabPanel(
                     Text(activeCubeLut?.title?.take(8) ?: "Import", color = FrameColors.Muted, fontSize = 8.sp, maxLines = 1)
                 }
             }
-            items(FilmPresets.all, key = { it.id }) { look ->
+            items(allLooks, key = { it.id }) { look ->
                 val selected = recipe.lookId == look.id
+                val isCustom = look.id.startsWith("custom_")
                 val thumb = lookThumbs[look.id]
                 Column(
                     modifier = Modifier
                         .width(78.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (selected) FrameColors.SurfaceHigh else FrameColors.Bg)
-                        .border(if (selected) 2.dp else 1.dp, if (selected) FrameColors.Amber else FrameColors.Border, RoundedCornerShape(12.dp))
+                        .border(
+                            if (selected) 2.dp else 1.dp,
+                            if (selected) FrameColors.Amber else if (isCustom) FrameColors.Mint.copy(alpha = 0.5f) else FrameColors.Border,
+                            RoundedCornerShape(12.dp)
+                        )
                         .clickable {
                             if (selected && look.id != "natural") {
                                 showStrengthSlider = !showStrengthSlider
@@ -1715,6 +1825,20 @@ private fun LooksTabPanel(
                                     tint = FrameColors.Cream,
                                     modifier = Modifier.size(20.dp)
                                 )
+                            }
+                        }
+                        if (isCustom && selected) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(3.dp)
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(FrameColors.Danger)
+                                    .clickable { onDeleteCustomLook(look.id) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(Icons.Rounded.Close, contentDescription = "Delete custom look", tint = Color.White, modifier = Modifier.size(11.dp))
                             }
                         }
                     }

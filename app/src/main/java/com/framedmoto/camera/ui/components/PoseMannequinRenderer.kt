@@ -248,11 +248,21 @@ object PoseMannequinRenderer {
         // 3) Neck column
         drawTaperedLimb(shMid, neckPt, headR * 0.30f, headR * 0.26f, torsoBrush, outlineCol, outlineW * 0.85f, null, forLightCard)
 
-        // 4) Tapered arms + rounded shoulder joints + oval hands
+        // 4) Tapered arms + rounded shoulder joints + subtle joint spheres + oval hands
         drawTaperedLimb(sL, eL, armTopR, armMidR, shadedBrush(sL, eL), outlineCol, outlineW, dashEffect, forLightCard)
         drawTaperedLimb(eL, hdL, armMidR * 0.94f, wristR, shadedBrush(eL, hdL), outlineCol, outlineW, dashEffect, forLightCard)
         drawTaperedLimb(sR, eR, armTopR, armMidR, shadedBrush(sR, eR), outlineCol, outlineW, dashEffect, forLightCard)
         drawTaperedLimb(eR, hdR, armMidR * 0.94f, wristR, shadedBrush(eR, hdR), outlineCol, outlineW, dashEffect, forLightCard)
+
+        if (forLightCard) {
+            val jColor = Color.White.copy(alpha = 0.24f * alpha)
+            drawCircle(jColor, armTopR * 0.55f, sL)
+            drawCircle(jColor, armTopR * 0.55f, sR)
+            drawCircle(jColor, armMidR * 0.52f, eL)
+            drawCircle(jColor, armMidR * 0.52f, eR)
+            kL?.let { drawCircle(jColor, kneeR * 0.48f, it) }
+            kR?.let { drawCircle(jColor, kneeR * 0.48f, it) }
+        }
 
         val handR = wristR * 1.15f
         listOf(hdL, hdR).forEach { hp ->
@@ -298,6 +308,29 @@ object PoseMannequinRenderer {
                 size = Size(ovalW, ovalH),
                 style = Stroke(width = outlineW, pathEffect = dashEffect)
             )
+            // Subtle crown/hair contour distinguishing Her vs Him silhouettes on picker cards
+            if (forLightCard) {
+                val crownColor = if (isBack) Color(0xFF6B6862).copy(alpha = alpha * 0.45f) else Color(0xFF3E3B36).copy(alpha = alpha * 0.50f)
+                val hairPath = if (fig.isFemaleSilhouette) {
+                    Path().apply {
+                        moveTo(headPt.x - ovalW * 0.48f, headPt.y + ovalH * 0.12f)
+                        cubicTo(
+                            headPt.x - ovalW * 0.58f, headPt.y - ovalH * 0.42f,
+                            headPt.x + ovalW * 0.58f, headPt.y - ovalH * 0.42f,
+                            headPt.x + ovalW * 0.48f, headPt.y + ovalH * 0.12f
+                        )
+                    }
+                } else {
+                    Path().apply {
+                        moveTo(headPt.x - ovalW * 0.44f, headPt.y - ovalH * 0.16f)
+                        quadraticTo(
+                            headPt.x, headPt.y - ovalH * 0.62f,
+                            headPt.x + ovalW * 0.44f, headPt.y - ovalH * 0.16f
+                        )
+                    }
+                }
+                drawPath(hairPath, crownColor, style = Stroke(width = (headR * 0.19f).coerceAtLeast(2f), cap = StrokeCap.Round))
+            }
             // Subtle face center-line cross for natural pose orientation cue
             val cueAlpha = if (forLightCard) alpha * 0.22f else alpha * 0.48f
             drawLine(

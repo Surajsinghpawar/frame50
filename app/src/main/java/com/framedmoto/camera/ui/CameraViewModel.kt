@@ -122,6 +122,9 @@ data class CameraUiState(
     val canUndoCamera: Boolean = false,
     val canRedoCamera: Boolean = false,
     val copiedRecipe: EditRecipe? = null,
+    val customLooks: List<com.framedmoto.camera.data.FilmLook> = emptyList(),
+    val liveLookId: String = "natural",
+    val poseMatch: com.framedmoto.camera.vision.PoseMatchResult? = null,
     val statusBanner: String? = null,
     val cameraError: String? = null
 )
@@ -129,6 +132,7 @@ data class CameraUiState(
 class CameraViewModel(application: Application) : AndroidViewModel(application) {
 
     private val settingsStore = SettingsStore(application)
+    private val customLookStore = com.framedmoto.camera.data.CustomLookStore(application)
     val photoRepository = PhotoRepository(application)
     val cameraController = Camera2Controller(application)
     private val tracker = SubjectTracker()
@@ -142,7 +146,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             qualityMode = initialSettings.qualityMode,
             availableLenses = cameraController.resolvedLenses,
             capabilityReport = cameraController.capabilityReport,
-            activeLens = cameraController.lensForKind(LensKind.WIDE)
+            activeLens = cameraController.lensForKind(LensKind.WIDE),
+            customLooks = customLookStore.loadAll()
         )
     )
     val state: StateFlow<CameraUiState> = _state.asStateFlow()
@@ -162,6 +167,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
     private var lastCenterX: Float? = null
     private var lastCenterY: Float? = null
     private val hintSmoother = com.framedmoto.camera.vision.SmartFrameGuideEngine.HintSmoother()
+    private val frameStabilizer = com.framedmoto.camera.vision.SmartFrameGuideEngine.FrameSuggestionStabilizer()
 
     private data class CameraSnapshot(
         val lensKind: LensKind,
@@ -653,26 +659,72 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                             val scenarioEnum = runCatching {
                                 com.framedmoto.camera.vision.SmartFrameGuideEngine.SmartScenario.valueOf(raw.smartScenario ?: "UNKNOWN")
                             }.getOrDefault(com.framedmoto.camera.vision.SmartFrameGuideEngine.SmartScenario.UNKNOWN)
+                            val stab = frameStabilizer.evaluate(
+                                candidateScenario = scenarioEnum,
+                                candidateBox = raw.targetBox,
+                                hasExplicitTap = tapNow != null,
+                                nowMs = nowMs
+                            )
+                            val prevForStabilize = s.autoSuggestion
+                            val effectiveRaw = if (stab.keepPreviousFrame && prevForStabilize != null) {
+                                // Stay locked on the current suggested frame & refine alignment/focus calmly
+                                val refHint = if (stab.suppressZoomAction && prevForStabilize.guideActionType != null) {
+                                    if (raw.isGuideReady || s.isLevel) "Frame locked · Shoot" else "Level horizon"
+                                } else {
+                                    prevForStabilize.shortHint.orEmpty()
+                                }
+                                raw.copy(
+                                    targetBox = prevForStabilize.targetBox,
+                                    idealBox = prevForStabilize.idealBox,
+                                    subjectLabel = prevForStabilize.subjectLabel,
+                                    smartScenario = stab.lockedScenario.name,
+                                    shortHint = refHint.ifBlank { null },
+                                    instruction = refHint.ifBlank { prevForStabilize.instruction },
+                                    guideActionType = if (stab.suppressZoomAction) null else prevForStabilize.guideActionType,
+                                    guideActionLabel = if (stab.suppressZoomAction) null else prevForStabilize.guideActionLabel,
+                                    recommendedZoomRatio = if (stab.suppressZoomAction) zoomNow else prevForStabilize.recommendedZoomRatio,
+                                    isGuideReady = if (stab.suppressZoomAction) (s.isLevel && raw.isSubjectInFocus) else prevForStabilize.isGuideReady
+                                )
+                            } else if (stab.suppressZoomAction) {
+                                val calmHint = when {
+                                    raw.isGuideReady -> raw.shortHint ?: "Ready to shoot"
+                                    !s.isLevel -> "Level horizon"
+                                    !raw.isSubjectInFocus -> "Hold still to focus"
+                                    else -> "Framing locked · Shoot"
+                                }
+                                val isZoomAction = raw.guideActionType == "ZOOM_2X" || raw.guideActionType == "ZOOM_TO_FIT"
+                                raw.copy(
+                                    shortHint = calmHint,
+                                    instruction = calmHint,
+                                    guideActionType = if (isZoomAction) null else raw.guideActionType,
+                                    guideActionLabel = if (isZoomAction) null else raw.guideActionLabel,
+                                    recommendedZoomRatio = if (isZoomAction) zoomNow else raw.recommendedZoomRatio,
+                                    recommendedLens = if (isZoomAction) curKind else raw.recommendedLens,
+                                    isGuideReady = if (isZoomAction) (s.isLevel && raw.isSubjectInFocus) else raw.isGuideReady
+                                )
+                            } else {
+                                raw
+                            }
                             val smoothed = hintSmoother.update(
                                 com.framedmoto.camera.vision.SmartFrameGuideEngine.SmartGuideOutput(
-                                    scenario = scenarioEnum,
-                                    showFrame = raw.showTargetFrame,
-                                    targetFrame = smoothIdeal ?: smoothBox,
-                                    shortHint = raw.shortHint.orEmpty(),
-                                    arrowDx = raw.guideArrowX,
-                                    arrowDy = raw.guideArrowY,
-                                    isReady = raw.isGuideReady
+                                    scenario = stab.lockedScenario,
+                                    showFrame = effectiveRaw.showTargetFrame,
+                                    targetFrame = smoothIdeal ?: effectiveRaw.idealBox ?: effectiveRaw.targetBox,
+                                    shortHint = effectiveRaw.shortHint.orEmpty(),
+                                    arrowDx = effectiveRaw.guideArrowX,
+                                    arrowDy = effectiveRaw.guideArrowY,
+                                    isReady = effectiveRaw.isGuideReady
                                 ),
                                 nowMs = nowMs
                             )
-                            suggestion = raw.copy(
-                                targetBox = smoothBox,
-                                idealBox = smoothIdeal,
+                            suggestion = effectiveRaw.copy(
+                                targetBox = if (stab.keepPreviousFrame) effectiveRaw.targetBox else smoothBox,
+                                idealBox = if (stab.keepPreviousFrame) effectiveRaw.idealBox else smoothIdeal,
                                 focusX = smoothFocusX,
                                 focusY = smoothFocusY,
-                                subjectLabel = keptSubject,
+                                subjectLabel = if (stab.keepPreviousFrame) effectiveRaw.subjectLabel else keptSubject,
                                 shortHint = smoothed.hint.ifBlank { null },
-                                instruction = smoothed.hint.ifBlank { raw.instruction },
+                                instruction = smoothed.hint.ifBlank { effectiveRaw.instruction },
                                 isGuideReady = smoothed.isReady,
                                 aiLabels = keptLabels
                             )
@@ -694,11 +746,27 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                         }
                     }
 
+                    var poseMatchNow: com.framedmoto.camera.vision.PoseMatchResult? = null
+                    val activePoseNow = s.activePose
+                    if (activePoseNow != null && s.activePoseImage == null && !s.drawFrameMode) {
+                        val yuvPose = awaitLiveAnalysisFrame(timeoutMs = 220L)
+                        if (yuvPose != null) {
+                            poseMatchNow = runCatching {
+                                com.framedmoto.camera.vision.PoseMatcher.evaluateLiveFrame(
+                                    analysis = yuvPose,
+                                    guide = activePoseNow,
+                                    mirrored = s.poseMirrored
+                                )
+                            }.getOrNull()
+                        }
+                    }
+
                     _state.update {
                         val syncedLens = syncActiveLensForZoom(it.activeLens, cameraController.digitalZoomRatio)
                         it.copy(
                             activeLens = syncedLens,
                             autoSuggestion = if (it.scanResult == null) (suggestion ?: it.autoSuggestion) else null,
+                            poseMatch = if (it.activePose != null && it.activePoseImage == null) poseMatchNow else null,
                             shakeWarning = shakeWarn,
                             lowLightWarning = lowLightWarn,
                             liveIso = iso,
@@ -1019,10 +1087,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     captureTimeMillis = System.currentTimeMillis(),
                     captureTag = "VID-SNAP"
                 )
-                val recipe = FilmPresets.byId("natural").recipe.copy(
+                val recipe = activeCaptureRecipe(
                     aspectCrop = aspect,
-                    showDateStamp = stamp,
-                    seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                    showDateStamp = stamp
                 )
                 photoRepository.saveCapture(bytes, specs, recipe)
                 refreshLibrary()
@@ -1149,6 +1216,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         lastManualTapMs = System.currentTimeMillis()
         tappedSubjectPoint = normX.coerceIn(0.02f, 0.98f) to normY.coerceIn(0.02f, 0.98f)
         hintSmoother.reset()
+        frameStabilizer.reset()
         cameraController.triggerTapToFocus(normX, normY)
     }
 
@@ -1158,6 +1226,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         settingsStore.save(updated)
         if (!next) {
             hintSmoother.reset()
+            frameStabilizer.reset()
             tappedSubjectPoint = null
         }
         _state.update {
@@ -1200,13 +1269,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val prevZoom = cameraController.digitalZoomRatio
         val next = (prevZoom * scaleFactor).coerceIn(minZ, maxZ)
         cameraController.setZoom(next)
+        frameStabilizer.onZoomChanged(prevZoom, next, System.currentTimeMillis())
         _state.update { cur ->
             val synced = syncActiveLensForZoom(cur.activeLens, next)
-            val clearSug = kotlin.math.abs(next - prevZoom) / prevZoom.coerceAtLeast(0.5f) > 0.08f
-            cur.copy(
-                activeLens = synced,
-                autoSuggestion = if (clearSug) null else cur.autoSuggestion
-            )
+            cur.copy(activeLens = synced)
         }
     }
 
@@ -1217,13 +1283,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val prevZoom = cameraController.digitalZoomRatio
         val clamped = zoom.coerceIn(minZ, maxZ)
         cameraController.setZoom(clamped)
+        frameStabilizer.onZoomChanged(prevZoom, clamped, System.currentTimeMillis())
         _state.update { cur ->
             val synced = syncActiveLensForZoom(cur.activeLens, clamped)
-            val clearSug = kotlin.math.abs(clamped - prevZoom) / prevZoom.coerceAtLeast(0.5f) > 0.08f
-            cur.copy(
-                activeLens = synced,
-                autoSuggestion = if (clearSug) null else cur.autoSuggestion
-            )
+            cur.copy(activeLens = synced)
         }
     }
 
@@ -1340,6 +1403,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         stopTrackingLoop()
         tracker.reset()
         hintSmoother.reset()
+        frameStabilizer.reset()
         tappedSubjectPoint = null
         lastCenterX = null
         lastCenterY = null
@@ -1353,7 +1417,8 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _state.update {
             it.copy(
                 activePose = pose,
-                activePoseImage = if (pose != null) null else it.activePoseImage
+                activePoseImage = if (pose != null) null else it.activePoseImage,
+                poseMatch = null
             )
         }
         if (pose != null) {
@@ -1369,9 +1434,49 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _state.update {
             it.copy(
                 activePose = null,
-                activePoseImage = null
+                activePoseImage = null,
+                poseMatch = null
             )
         }
+    }
+
+    private fun activeCaptureRecipe(
+        aspectCrop: AspectRatioMode?,
+        showDateStamp: Boolean
+    ): EditRecipe {
+        val pool = FilmPresets.all + _state.value.customLooks
+        val base = pool.firstOrNull { it.id == _state.value.liveLookId }?.recipe
+            ?: FilmPresets.byId("natural").recipe
+        return base.copy(
+            aspectCrop = aspectCrop,
+            showDateStamp = showDateStamp,
+            seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+        )
+    }
+
+    fun cycleLiveViewfinderLook() {
+        val pool = FilmPresets.all + _state.value.customLooks
+        val curIdx = pool.indexOfFirst { it.id == _state.value.liveLookId }
+        val next = pool[(curIdx + 1) % pool.size]
+        _state.update { it.copy(liveLookId = next.id) }
+        showBanner(if (next.id == "natural") "Live Look: OFF (Natural)" else "Live Look: ${next.name} (non-destructive)")
+    }
+
+    fun saveCustomLook(name: String, recipe: EditRecipe) {
+        val updated = customLookStore.saveCustomLook(name, recipe)
+        _state.update { it.copy(customLooks = updated) }
+        showBanner("Saved custom look: ${name.trim().uppercase()}")
+    }
+
+    fun deleteCustomLook(id: String) {
+        val updated = customLookStore.deleteCustomLook(id)
+        _state.update {
+            it.copy(
+                customLooks = updated,
+                liveLookId = if (it.liveLookId == id) "natural" else it.liveLookId
+            )
+        }
+        showBanner("Deleted custom look")
     }
 
     fun setPoseOpacity(opacity: Float) {
@@ -1688,10 +1793,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                         if (!stacked.isRecycled) stacked.recycle()
                                     }
                                 }
-                                val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                                val defaultRecipe = activeCaptureRecipe(
                                     aspectCrop = _state.value.aspectRatio,
-                                    showDateStamp = _state.value.settings.defaultDateStamp,
-                                    seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                                    showDateStamp = _state.value.settings.defaultDateStamp
                                 )
                                 val record = photoRepository.saveCapture(
                                     jpegBytes = jpegBytes,
@@ -1740,10 +1844,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
             cameraController.capturePhoto(deviceRotationDeg = levelSensor.deviceRotationDeg) { result ->
                 viewModelScope.launch {
                     result.onSuccess { frame ->
-                        val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                        val defaultRecipe = activeCaptureRecipe(
                             aspectCrop = _state.value.aspectRatio,
-                            showDateStamp = _state.value.settings.defaultDateStamp,
-                            seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                            showDateStamp = _state.value.settings.defaultDateStamp
                         )
                         val origRecord = photoRepository.saveCapture(
                             jpegBytes = frame.jpegBytes,
@@ -1868,10 +1971,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                         if (!merged.isRecycled) merged.recycle()
                                     }
                                 }
-                                val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                                val defaultRecipe = activeCaptureRecipe(
                                     aspectCrop = _state.value.aspectRatio,
-                                    showDateStamp = settingsSnap.defaultDateStamp,
-                                    seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                                    showDateStamp = settingsSnap.defaultDateStamp
                                 )
                                 val record = photoRepository.saveCapture(jpegBytes, res.specs, defaultRecipe)
                                 _state.update {
@@ -1954,10 +2056,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                         if (!sharpened.isRecycled) sharpened.recycle()
                                     }
                                 }
-                                val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                                val defaultRecipe = activeCaptureRecipe(
                                     aspectCrop = _state.value.aspectRatio,
-                                    showDateStamp = settingsSnap.defaultDateStamp,
-                                    seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                                    showDateStamp = settingsSnap.defaultDateStamp
                                 )
                                 val record = photoRepository.saveCapture(jpegBytes, res.specs, defaultRecipe)
                                 _state.update {
@@ -2013,10 +2114,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     viewModelScope.launch {
                         try {
-                            val baseRecipe = FilmPresets.byId("natural").recipe.copy(
+                            val baseRecipe = activeCaptureRecipe(
                                 aspectCrop = captureAspect,
-                                showDateStamp = captureStamp,
-                                seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                                showDateStamp = captureStamp
                             )
                             val capSettings = _state.value.settings
                             val initialRecipe = if (capSettings.autoAiGradeOnCapture && !frame.specs.isUltraHdr) {
@@ -2109,10 +2209,9 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     viewModelScope.launch {
                         try {
-                            val defaultRecipe = FilmPresets.byId("natural").recipe.copy(
+                            val defaultRecipe = activeCaptureRecipe(
                                 aspectCrop = captureAspect,
-                                showDateStamp = captureStamp,
-                                seed = (System.currentTimeMillis() and 0xFFFF).toInt()
+                                showDateStamp = captureStamp
                             )
                             val tSave = System.nanoTime()
                             val savedRecord = photoRepository.saveBurstCapture(burstResult, defaultRecipe)
@@ -2642,6 +2741,7 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         textureViewRef?.clear()
         textureViewRef = null
         com.framedmoto.camera.vision.OfflineFrameAi.releaseClients()
+        com.framedmoto.camera.vision.PoseMatcher.release()
         com.framedmoto.camera.editor.PortraitBlurEngine.releaseClient()
         com.framedmoto.camera.editor.NeuralEnhanceEngine.releaseModel()
         customPoseRawBitmap?.recycle()
