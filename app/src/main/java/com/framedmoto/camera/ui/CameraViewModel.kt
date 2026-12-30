@@ -716,12 +716,15 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
                                 val heldBox = if (overlapsAnchor) smoothBox else prevForStabilize.targetBox
                                 val heldFocusX = if (overlapsAnchor) smoothFocusX else prevForStabilize.focusX
                                 val heldFocusY = if (overlapsAnchor) smoothFocusY else prevForStabilize.focusY
-                                val liveReady = !raw.isSubjectInFocus.not() && s.isLevel && shakeWarn == null
+                                val liveReady = raw.isSubjectInFocus && s.isLevel && shakeWarn == null &&
+                                    (prevForStabilize.isGuideReady || stab.suppressZoomAction)
                                 val liveHint = when {
                                     shakeWarn != null -> "Hold steady"
                                     !raw.isSubjectInFocus -> "Hold still to focus"
                                     !s.isLevel -> "Level horizon"
                                     stab.suppressZoomAction -> "Frame locked · Shoot"
+                                    !prevForStabilize.isGuideReady && !prevForStabilize.shortHint.isNullOrBlank() ->
+                                        prevForStabilize.shortHint
                                     else -> "Ready to shoot"
                                 }
                                 raw.copy(

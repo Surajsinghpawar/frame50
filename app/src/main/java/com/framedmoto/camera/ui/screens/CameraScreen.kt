@@ -1628,7 +1628,7 @@ private fun BoxScope.ScanCoachOverlay(
                     .fillMaxWidth()
                     .background(FrameColors.OverlayDark.copy(alpha = 0.88f), RoundedCornerShape(14.dp))
                     .border(1.dp, scanColor.copy(alpha = 0.82f), RoundedCornerShape(14.dp))
-                    .padding(horizontal = 12.dp, vertical = 9.dp)
+                    .padding(horizontal = 11.dp, vertical = 7.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1748,6 +1748,7 @@ private fun BoxScope.AutoSuggestOverlay(
                 else -> ""
             }
             val actionLabel = sug.guideActionLabel ?: if (
+                sug.smartScenario.isNullOrBlank() &&
                 UniversalObjectDetector.needsLensOrZoomSwitch(effCurLens, currentZoomRatio, sug.recommendedLens, sug.recommendedZoomRatio)
             ) {
                 resolveLensSwitchHint(sug, effCurLens, currentZoomRatio, isPortraitMode).shortLabel

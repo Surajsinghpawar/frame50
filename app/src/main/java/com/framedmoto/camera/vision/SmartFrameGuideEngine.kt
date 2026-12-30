@@ -255,7 +255,7 @@ object SmartFrameGuideEngine {
                 when {
                     roofCut || baseCut -> SmartGuideOutput(
                         scenario = scenario, showFrame = true, targetFrame = box,
-                        shortHint = if (roofCut && baseCut) "Step back for roof" else if (roofCut) "Tilt up for roof" else "Tilt down for base",
+                        shortHint = if (roofCut && baseCut) "Step back slightly" else if (roofCut) "Tilt up for roof" else "Tilt down for base",
                         arrowDx = 0f, arrowDy = if (roofCut) -0.2f else 0.2f, isReady = false,
                         digitalZoomWarning = digitalWarn
                     )

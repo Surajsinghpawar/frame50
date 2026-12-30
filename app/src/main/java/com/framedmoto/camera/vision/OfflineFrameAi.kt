@@ -47,7 +47,9 @@ object OfflineFrameAi {
         "event", "room", "interior", "space", "pattern", "design", "snapshot",
         "image", "photo", "photography", "art", "material", "rectangle", "circle",
         "line", "surface", "color", "texture", "light", "dark", "object", "product",
-        "stuff", "thing", "background", "wallpaper", "visual arts"
+        "stuff", "thing", "background", "wallpaper", "visual arts",
+        "wall", "door", "doorway", "ceiling", "floor", "plaster", "concrete",
+        "wood", "tile", "brick", "shelf", "cabinet", "curtain", "window", "shadow"
     )
 
     private val COARSE_OBJECT_LABELS = setOf(
@@ -489,10 +491,20 @@ object OfflineFrameAi {
             )
         )
 
-        val effectiveRecZoom = smartOut.targetZoomRatio ?: base.recommendedZoomRatio
-        val effectiveRecLens = if (smartOut.targetZoomRatio != null) {
-            CompositionScanner.effectiveLensKind(LensKind.WIDE, smartOut.targetZoomRatio)
-        } else base.recommendedLens
+        // SmartFrameGuideEngine is the single source of truth for zoom prompts so bogus legacy
+        // `recommendedZoomRatio` chips (e.g. `→ 0.5×` on a wall or `→ 2×` on flat paper) never appear.
+        val smartWantsZoom = smartOut.actionType == SmartFrameGuideEngine.GuideActionType.ZOOM_2X ||
+            smartOut.actionType == SmartFrameGuideEngine.GuideActionType.ZOOM_TO_FIT
+        val effectiveRecZoom = when {
+            smartOut.targetZoomRatio != null -> smartOut.targetZoomRatio
+            smartOut.scenario != SmartFrameGuideEngine.SmartScenario.UNKNOWN && !smartWantsZoom -> currentZoomRatio
+            else -> base.recommendedZoomRatio
+        }
+        val effectiveRecLens = when {
+            smartOut.targetZoomRatio != null -> CompositionScanner.effectiveLensKind(LensKind.WIDE, smartOut.targetZoomRatio)
+            smartOut.scenario != SmartFrameGuideEngine.SmartScenario.UNKNOWN && !smartWantsZoom -> effLens
+            else -> base.recommendedLens
+        }
 
         return base.copy(
             targetBox = effectiveTargetBox,
