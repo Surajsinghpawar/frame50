@@ -71,7 +71,8 @@ object SmartFrameGuideEngine {
         val velY: Float, // per-tick normalized deltaY (>0 moving down)
         val detectionConfidence: Float,
         val maxZoom: Float = 10.0f,
-        val minZoom: Float = 0.5f
+        val minZoom: Float = 0.5f,
+        val visibleCrop: NormalizedBox = NormalizedBox(0f, 0f, 1f, 1f)
     )
 
     data class SmartGuideOutput(
@@ -134,17 +135,16 @@ object SmartFrameGuideEngine {
             input.faceCount >= 2 -> SmartScenario.GROUP
             hasKeyword(labels, PET_CHILD_KW) && !input.isSunset -> SmartScenario.PET_CHILD
             input.faceCount == 1 -> if (input.isBacklit || input.isSunset) SmartScenario.SUNSET_BACKLIT else SmartScenario.PORTRAIT
-            speed >= 0.048f && (input.detectedByObjectModel || input.hasTappedPoint) -> SmartScenario.MOVING_SUBJECT
+            speed >= 0.065f && !input.hasShakeRisk && abs(input.rollDeg) <= 4.0f &&
+                (input.detectedByObjectModel || input.hasTappedPoint) -> SmartScenario.MOVING_SUBJECT
             isNight -> SmartScenario.NIGHT
             input.isSunset || input.isBacklit -> SmartScenario.SUNSET_BACKLIT
             hasKeyword(labels, FOOD_KW) -> SmartScenario.FOOD
             hasKeyword(labels, FLOWER_CLOSEUP_KW) -> SmartScenario.FLOWER_CLOSEUP
             hasKeyword(labels, BUILDING_KW) -> SmartScenario.DISTANT_BUILDING
             hasKeyword(labels, LANDSCAPE_KW) || input.isBrightSky -> SmartScenario.LANDSCAPE
-            input.hasTappedPoint || input.detectedByObjectModel -> {
-                val fill = max(input.subjectBox.width, input.subjectBox.height)
-                if (fill in 0.45f..0.75f && input.subjectSharpness >= 0.20f) SmartScenario.FLOWER_CLOSEUP
-                else SmartScenario.UNKNOWN
+            input.hasTappedPoint -> {
+                if (input.subjectSharpness >= 0.20f) SmartScenario.UNKNOWN else SmartScenario.UNKNOWN
             }
             else -> SmartScenario.UNKNOWN
         }
@@ -152,8 +152,16 @@ object SmartFrameGuideEngine {
 
     fun evaluate(input: SmartGuideInput): SmartGuideOutput {
         val scenario = classifyScenario(input)
+        val crop = input.visibleCrop.clamped()
+        val cropW = crop.width.coerceAtLeast(0.25f)
+        val cropH = crop.height.coerceAtLeast(0.25f)
+        val cropCx = crop.centerX
+        val cropCy = crop.centerY
         val box = input.subjectBox.clamped()
-        val fill = max(box.width, box.height)
+        // Measure fill relative to the actual final photo crop (4:5, 1:1, 3:4, 9:16)
+        val relW = (box.width / cropW).coerceIn(0f, 1f)
+        val relH = (box.height / cropH).coerceIn(0f, 1f)
+        val fill = max(relW, relH)
         val isFront = input.currentLens.isFront
         val digitalWarn = if (Edge50UltraProfile.isBeyondOpticalZoom(input.currentZoomRatio, isFront)) {
             "Digital zoom · May lose detail"
@@ -162,14 +170,19 @@ object SmartFrameGuideEngine {
         val absRoll = abs(input.rollDeg)
         val absPitch = abs(input.pitchDeg)
         val isLevel = absRoll <= 2.4f
-        val isEdgeClipped = box.left <= 0.03f || box.right >= 0.97f || box.top <= 0.03f || box.bottom >= 0.97f
+        val edgePadX = cropW * 0.03f
+        val edgePadY = cropH * 0.03f
+        val isEdgeClipped = box.left <= crop.left + edgePadX ||
+            box.right >= crop.right - edgePadX ||
+            box.top <= crop.top + edgePadY ||
+            box.bottom >= crop.bottom - edgePadY
 
         // UNKNOWN: clean rule-of-thirds grid only — zero distracting box or hint!
         if (scenario == SmartScenario.UNKNOWN && !input.hasTappedPoint) {
             return SmartGuideOutput(
                 scenario = SmartScenario.UNKNOWN,
                 showFrame = false,
-                targetFrame = NormalizedBox(0.20f, 0.20f, 0.80f, 0.80f),
+                targetFrame = cropCenteredBox(crop, 0.60f, 0.60f),
                 shortHint = "",
                 arrowDx = 0f,
                 arrowDy = 0f,
@@ -187,19 +200,19 @@ object SmartFrameGuideEngine {
                     (fill >= 0.52f && input.subjectSharpness < 0.20f)
                 val tooBig = fill > 0.74f
                 val tooSmall = fill < 0.48f
-                val dx = cx - 0.5f
-                val dy = cy - 0.48f
-                val target = centeredBox(0.60f, 0.58f)
+                val dx = (cx - cropCx) / cropW
+                val dy = (cy - (crop.top + cropH * 0.48f)) / cropH
+                val target = cropCenteredBox(crop, 0.60f, 0.58f)
                 when {
                     tooNearFocus || tooBig -> SmartGuideOutput(
                         scenario = scenario, showFrame = true, targetFrame = target,
-                        shortHint = "Move back a little",
+                        shortHint = "Move back slightly",
                         arrowDx = 0f, arrowDy = 0f, isReady = false,
                         digitalZoomWarning = digitalWarn
                     )
                     tooSmall && !isFront && input.currentZoomRatio < 1.85f -> SmartGuideOutput(
                         scenario = scenario, showFrame = true, targetFrame = target,
-                        shortHint = "Move closer or Zoom 2×",
+                        shortHint = "Zoom in closer",
                         arrowDx = dx, arrowDy = dy, isReady = false,
                         actionType = GuideActionType.ZOOM_2X,
                         actionLabel = "Zoom 2×",
@@ -234,8 +247,8 @@ object SmartFrameGuideEngine {
             }
 
             SmartScenario.DISTANT_BUILDING -> {
-                val roofCut = box.top <= 0.04f
-                val baseCut = box.bottom >= 0.96f
+                val roofCut = box.top <= crop.top + cropH * 0.04f
+                val baseCut = box.bottom >= crop.bottom - cropH * 0.04f
                 val tooSmall = fill < 0.50f
                 val fitZoom = computeZoomToFit(input.currentZoomRatio, fill, targetFill = 0.68f, input.minZoom, input.maxZoom)
                 val showZoomToFit = !isFront && tooSmall && fitZoom > input.currentZoomRatio * 1.18f
@@ -249,7 +262,7 @@ object SmartFrameGuideEngine {
                     showZoomToFit -> SmartGuideOutput(
                         scenario = scenario, showFrame = true, targetFrame = box,
                         shortHint = "Zoom to fit",
-                        arrowDx = cx - 0.5f, arrowDy = cy - 0.5f, isReady = false,
+                        arrowDx = (cx - cropCx) / cropW, arrowDy = (cy - cropCy) / cropH, isReady = false,
                         actionType = GuideActionType.ZOOM_TO_FIT,
                         actionLabel = "Zoom to fit",
                         targetZoomRatio = fitZoom,
@@ -272,14 +285,15 @@ object SmartFrameGuideEngine {
 
             SmartScenario.PORTRAIT -> {
                 val eyeY = input.eyeY ?: input.primaryFaceBox?.let { it.top + it.height * 0.38f } ?: (box.top + box.height * 0.32f)
-                val eyesOff = eyeY - 0.333f
-                val bottomCut = box.bottom >= 0.96f && box.height >= 0.52f
-                val topCut = (input.primaryFaceBox?.top ?: box.top) <= 0.03f
+                val idealEyeY = crop.top + cropH * 0.333f
+                val eyesOff = (eyeY - idealEyeY) / cropH
+                val bottomCut = box.bottom >= crop.bottom - cropH * 0.04f && relH >= 0.52f
+                val topCut = (input.primaryFaceBox?.top ?: box.top) <= crop.top + cropH * 0.03f
                 val target = NormalizedBox(
-                    (cx - box.width * 0.5f).coerceIn(0.08f, 0.42f),
-                    0.18f,
-                    (cx + box.width * 0.5f).coerceIn(0.58f, 0.92f),
-                    0.86f
+                    (cx - box.width * 0.5f).coerceIn(crop.left + cropW * 0.08f, crop.left + cropW * 0.42f),
+                    crop.top + cropH * 0.16f,
+                    (cx + box.width * 0.5f).coerceIn(crop.left + cropW * 0.58f, crop.right - cropW * 0.08f),
+                    crop.top + cropH * 0.86f
                 ).clamped()
                 when {
                     topCut -> SmartGuideOutput(
@@ -290,7 +304,7 @@ object SmartFrameGuideEngine {
                     )
                     bottomCut -> SmartGuideOutput(
                         scenario = scenario, showFrame = true, targetFrame = target,
-                        shortHint = "Don't cut hands/feet",
+                        shortHint = "Don't cut feet",
                         arrowDx = 0f, arrowDy = 0.2f, isReady = false,
                         digitalZoomWarning = digitalWarn
                     )
@@ -328,8 +342,15 @@ object SmartFrameGuideEngine {
             }
 
             SmartScenario.GROUP -> {
-                val tightMargins = box.left <= 0.06f || box.right >= 0.94f || box.top <= 0.04f
-                val target = NormalizedBox(0.08f, 0.16f, 0.92f, 0.86f)
+                val tightMargins = box.left <= crop.left + cropW * 0.06f ||
+                    box.right >= crop.right - cropW * 0.06f ||
+                    box.top <= crop.top + cropH * 0.04f
+                val target = NormalizedBox(
+                    crop.left + cropW * 0.08f,
+                    crop.top + cropH * 0.16f,
+                    crop.right - cropW * 0.08f,
+                    crop.top + cropH * 0.86f
+                ).clamped()
                 when {
                     tightMargins -> SmartGuideOutput(
                         scenario = scenario, showFrame = true, targetFrame = target,
@@ -367,7 +388,7 @@ object SmartFrameGuideEngine {
                     isEdgeClipped -> SmartGuideOutput(
                         scenario = scenario, showFrame = true, targetFrame = box,
                         shortHint = "Step back slightly",
-                        arrowDx = cx - 0.5f, arrowDy = cy - 0.5f, isReady = false,
+                        arrowDx = (cx - cropCx) / cropW, arrowDy = (cy - cropCy) / cropH, isReady = false,
                         digitalZoomWarning = digitalWarn
                     )
                     input.subjectSharpness < 0.20f -> SmartGuideOutput(
@@ -390,13 +411,13 @@ object SmartFrameGuideEngine {
                 val is45Deg = absPitch in 32f..60f
                 when {
                     !isTopDown && !is45Deg -> SmartGuideOutput(
-                        scenario = scenario, showFrame = true, targetFrame = centeredBox(0.66f, 0.58f),
+                        scenario = scenario, showFrame = true, targetFrame = cropCenteredBox(crop, 0.66f, 0.58f),
                         shortHint = if (absPitch < 32f) "Shoot from above" else "Tilt to 45°",
                         arrowDx = 0f, arrowDy = 0.2f, isReady = false,
                         digitalZoomWarning = digitalWarn
                     )
                     isEdgeClipped -> SmartGuideOutput(
-                        scenario = scenario, showFrame = true, targetFrame = centeredBox(0.66f, 0.58f),
+                        scenario = scenario, showFrame = true, targetFrame = cropCenteredBox(crop, 0.66f, 0.58f),
                         shortHint = "Move back slightly",
                         arrowDx = 0f, arrowDy = 0f, isReady = false,
                         digitalZoomWarning = digitalWarn
@@ -411,7 +432,12 @@ object SmartFrameGuideEngine {
             }
 
             SmartScenario.LANDSCAPE -> {
-                val targetHorizon = NormalizedBox(0.06f, 0.333f, 0.94f, 0.667f)
+                val targetHorizon = NormalizedBox(
+                    crop.left + cropW * 0.06f,
+                    crop.top + cropH * 0.333f,
+                    crop.right - cropW * 0.06f,
+                    crop.top + cropH * 0.667f
+                ).clamped()
                 when {
                     !isLevel -> SmartGuideOutput(
                         scenario = scenario, showFrame = true, targetFrame = targetHorizon,
@@ -458,8 +484,12 @@ object SmartFrameGuideEngine {
 
             SmartScenario.DOCUMENT -> {
                 val isFlat = absPitch >= 70f
-                val cornersClipped = box.left <= 0.03f || box.right >= 0.97f || box.top <= 0.03f || box.bottom >= 0.97f
-                val docTarget = NormalizedBox(0.10f, 0.14f, 0.90f, 0.86f)
+                val docTarget = NormalizedBox(
+                    crop.left + cropW * 0.10f,
+                    crop.top + cropH * 0.14f,
+                    crop.right - cropW * 0.10f,
+                    crop.bottom - cropH * 0.14f
+                ).clamped()
                 when {
                     !isFlat -> SmartGuideOutput(
                         scenario = scenario, showFrame = true, targetFrame = docTarget,
@@ -467,10 +497,10 @@ object SmartFrameGuideEngine {
                         arrowDx = 0f, arrowDy = 0f, isReady = false,
                         digitalZoomWarning = digitalWarn
                     )
-                    cornersClipped -> SmartGuideOutput(
+                    isEdgeClipped -> SmartGuideOutput(
                         scenario = scenario, showFrame = true, targetFrame = docTarget,
                         shortHint = "Show all 4 corners",
-                        arrowDx = cx - 0.5f, arrowDy = cy - 0.5f, isReady = false,
+                        arrowDx = (cx - cropCx) / cropW, arrowDy = (cy - cropCy) / cropH, isReady = false,
                         digitalZoomWarning = digitalWarn
                     )
                     else -> SmartGuideOutput(
@@ -486,16 +516,16 @@ object SmartFrameGuideEngine {
                 val movingRight = input.velX > 0.02f
                 val movingLeft = input.velX < -0.02f
                 val idealCx = when {
-                    movingRight -> 0.34f // leave lead space on the right
-                    movingLeft -> 0.66f  // leave lead space on the left
-                    else -> 0.50f
+                    movingRight -> crop.left + cropW * 0.34f // leave lead space on the right
+                    movingLeft -> crop.left + cropW * 0.66f  // leave lead space on the left
+                    else -> cropCx
                 }
-                val hw = (box.width * 0.5f).coerceIn(0.12f, 0.34f)
-                val hh = (box.height * 0.5f).coerceIn(0.12f, 0.34f)
+                val hw = (box.width * 0.5f).coerceIn(cropW * 0.12f, cropW * 0.34f)
+                val hh = (box.height * 0.5f).coerceIn(cropH * 0.12f, cropH * 0.34f)
                 val leadTarget = NormalizedBox(idealCx - hw, cy - hh, idealCx + hw, cy + hh).clamped()
                 val spaceAheadOk = when {
-                    movingRight -> (1f - box.right) >= 0.24f
-                    movingLeft -> box.left >= 0.24f
+                    movingRight -> (crop.right - box.right) >= cropW * 0.24f
+                    movingLeft -> (box.left - crop.left) >= cropW * 0.24f
                     else -> true
                 }
                 when {
@@ -536,13 +566,33 @@ object SmartFrameGuideEngine {
                 scenario = SmartScenario.UNKNOWN,
                 showFrame = input.hasTappedPoint,
                 targetFrame = box,
-                shortHint = if (input.hasTappedPoint) "Subject locked" else "",
+                shortHint = if (input.hasTappedPoint) {
+                    if (input.subjectSharpness >= 0.22f) "Subject locked" else "Hold still to focus"
+                } else "",
                 arrowDx = 0f,
                 arrowDy = 0f,
                 isReady = input.hasTappedPoint && input.subjectSharpness >= 0.22f,
                 digitalZoomWarning = digitalWarn
             )
         }
+    }
+
+    /**
+     * Pure visible aspect-crop calculator matching `ViewfinderOverlayCanvas` matte bounds
+     * so edge-clipping and thirds lines reflect the user's ACTUAL output photo (`4:5`, `1:1`, etc.).
+     */
+    fun computeVisibleCrop(targetAspectPortrait: Float, viewAspect: Float): NormalizedBox {
+        val safeTarget = targetAspectPortrait.coerceIn(0.45f, 1.8f)
+        val safeView = viewAspect.coerceIn(0.40f, 2.0f)
+        return if (safeView > safeTarget) {
+            val w = (safeTarget / safeView).coerceIn(0.35f, 1f)
+            val l = (1f - w) * 0.5f
+            NormalizedBox(l, 0f, l + w, 1f)
+        } else {
+            val h = (safeView / safeTarget).coerceIn(0.35f, 1f)
+            val t = (1f - h) * 0.5f
+            NormalizedBox(0f, t, 1f, t + h)
+        }.clamped()
     }
 
     private fun computeZoomToFit(
@@ -553,13 +603,19 @@ object SmartFrameGuideEngine {
         maxZoom: Float
     ): Float {
         val raw = currentZoom * (targetFill / max(subjectFill, 0.14f))
-        val stops = floatArrayOf(1.0f, 1.5f, 2.0f, 3.0f, 5.0f, 6.0f)
+        // Snap to clean optical/sensor stops on Edge 50 Ultra (0.5x UW, 1x OV50H, 2x, 3x OV64B, 6x ISZ)
+        val stops = floatArrayOf(0.5f, 1.0f, 2.0f, 3.0f, 6.0f)
         val clamped = raw.coerceIn(minZoom, min(maxZoom, 6.0f))
         return stops.minByOrNull { abs(it - clamped) }?.coerceIn(minZoom, maxZoom) ?: clamped
     }
 
-    private fun centeredBox(w: Float, h: Float): NormalizedBox =
-        NormalizedBox(0.5f - w * 0.5f, 0.48f - h * 0.5f, 0.5f + w * 0.5f, 0.48f + h * 0.5f).clamped()
+    private fun cropCenteredBox(crop: NormalizedBox, wFrac: Float, hFrac: Float): NormalizedBox {
+        val w = crop.width * wFrac
+        val h = crop.height * hFrac
+        val cx = crop.centerX
+        val cy = crop.top + crop.height * 0.48f
+        return NormalizedBox(cx - w * 0.5f, cy - h * 0.5f, cx + w * 0.5f, cy + h * 0.5f).clamped()
+    }
 
     private fun directionHint(dx: Float, dy: Float): String = when {
         abs(dx) >= abs(dy) && dx > 0f -> "Move right"
@@ -601,7 +657,7 @@ object SmartFrameGuideEngine {
 
         fun update(next: SmartGuideOutput, nowMs: Long): SmoothedHint {
             val dwellOk = (nowMs - lastStableAtMs) >= 1400L
-            val urgent = next.shortHint == "Hold still" || next.shortHint == "Move back a little" || next.shortHint == "Step back"
+            val urgent = next.shortHint == "Hold still" || next.shortHint == "Move back slightly" || next.shortHint == "Step back"
 
             if (next.shortHint.isEmpty()) {
                 currentHint = ""

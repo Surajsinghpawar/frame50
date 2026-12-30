@@ -158,6 +158,7 @@ fun CameraScreen(
     onSetPortraitFStop: (Float) -> Unit = {},
     onSelectPortraitLighting: (PortraitLighting) -> Unit = {},
     onApplyAutoSuggestion: () -> Unit = {},
+    onLockAutoSuggestion: () -> Unit = {},
     onToggleSmartGuide: () -> Unit = {},
     onSmartGuideAction: (ScanResult) -> Unit = {},
     onUndoCamera: () -> Unit = {},
@@ -536,7 +537,7 @@ fun CameraScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             modifier = Modifier
                                 .align(Alignment.TopEnd)
-                                .padding(top = 8.dp, end = 60.dp)
+                                .padding(top = 46.dp, end = 10.dp)
                                 .graphicsLayer(rotationZ = 2.5f)
                                 .clip(RoundedCornerShape(6.dp))
                                 .background(Color(0xFFFAF8F3))
@@ -673,13 +674,14 @@ fun CameraScreen(
                     )
                 }
 
+                val evBarVisible = (focusIndicator != null || state.evSteps != 0) &&
+                    state.scanResult == null &&
+                    state.timerCountdownSec == 0
                 val showAutoCard = state.scanResult == null &&
                     state.autoSuggestion != null &&
                     !state.autoSuggestion.shortHint.isNullOrBlank() &&
                     state.settings.autoOfflineSceneSuggestEnabled &&
                     state.timerCountdownSec == 0 &&
-                    focusIndicator == null &&
-                    state.evSteps == 0 &&
                     !state.drawFrameMode
 
                 AutoSuggestOverlay(
@@ -688,8 +690,9 @@ fun CameraScreen(
                     effCurLens = effCurLens,
                     currentZoomRatio = state.currentZoomRatio,
                     isPortraitMode = state.captureMode == CaptureMode.PORTRAIT,
+                    bottomOffsetDp = if (evBarVisible) 62 else 10,
                     onSmartGuideAction = { sug -> onSmartGuideAction(sug) },
-                    onFocusAiSubject = onFocusAiSubject
+                    onLockAutoSuggestion = onLockAutoSuggestion
                 )
 
                 BurstOverlayPills(
@@ -1141,37 +1144,16 @@ private fun ViewfinderOverlayCanvas(
                 val ir = (ideal.right * fullW).coerceIn(il + 40f, cropR - 4f)
                 val ib = (ideal.bottom * fullH).coerceIn(itTop + 40f, cropB - 4f)
                 val dashColor = FrameColors.Mint.copy(alpha = 0.74f)
+                // Dashed "How to Frame" ghost target box when repositioning helps
                 drawRect(
                     color = dashColor,
                     topLeft = Offset(il, itTop),
                     size = Size(ir - il, ib - itTop),
                     style = Stroke(
-                        width = 2.6f,
+                        width = 2.4f,
                         pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 9f))
                     )
                 )
-                // Directional arrow from detected object center -> ideal target center
-                val fromX = (l + r) * 0.5f
-                val fromY = (t + b) * 0.5f
-                val toX = (il + ir) * 0.5f
-                val toY = (itTop + ib) * 0.5f
-                val dist = hypot(toX - fromX, toY - fromY)
-                if (dist > 28f) {
-                    val angle = atan2(toY - fromY, toX - fromX)
-                    val endX = toX - cos(angle) * 10f
-                    val endY = toY - sin(angle) * 10f
-                    drawLine(dashColor, Offset(fromX, fromY), Offset(endX, endY), 3f, StrokeCap.Round)
-                    val headLen = 14f
-                    val wing1 = angle + Math.toRadians(150.0).toFloat()
-                    val wing2 = angle - Math.toRadians(150.0).toFloat()
-                    val arrowPath = Path().apply {
-                        moveTo(endX, endY)
-                        lineTo(endX + cos(wing1) * headLen, endY + sin(wing1) * headLen)
-                        moveTo(endX, endY)
-                        lineTo(endX + cos(wing2) * headLen, endY + sin(wing2) * headLen)
-                    }
-                    drawPath(arrowPath, dashColor, style = Stroke(width = 3f, cap = StrokeCap.Round))
-                }
             }
 
             drawRect(c.copy(alpha = if (isLocked) 0.08f else 0.04f), Offset(l, t), Size(r - l, b - t))
@@ -1212,54 +1194,48 @@ private fun ViewfinderOverlayCanvas(
                 drawLine(fc, Offset(fx, fy - ringR - tickLen), Offset(fx, fy - ringR + 2f), fStroke, StrokeCap.Round)
                 drawLine(fc, Offset(fx, fy + ringR - 2f), Offset(fx, fy + ringR + tickLen), fStroke, StrokeCap.Round)
 
-                // Visual directional guidance arrow from viewfinder center -> subject box center
-                // Only when locked scan is running OR when no ideal ghost box arrow is already shown
-                val hasIdealArrow = state.scanResult == null &&
-                    activeScan.idealBox != null &&
-                    box != null &&
-                    UniversalObjectDetector.iou(box, activeScan.idealBox) < 0.78f
-                if (!hasIdealArrow) {
-                    val targetCx = ((box?.centerX ?: activeScan.focusX) * fullW).coerceIn(cropL + 16f, cropR - 16f)
-                    val targetCy = ((box?.centerY ?: activeScan.focusY) * fullH).coerceIn(cropT + 16f, cropB - 16f)
-                    val dx = targetCx - cx
-                    val dy = targetCy - cy
-                    val dist = hypot(dx, dy)
-                    val minOffset = min(cropW, cropH) * 0.09f
-                    if (dist > minOffset && !isAligned) {
-                        val ux = dx / dist
-                        val uy = dy / dist
-                        val startX = cx + ux * 18f
-                        val startY = cy + uy * 18f
-                        val endX = targetCx - ux * 20f
-                        val endY = targetCy - uy * 20f
-                        val arrowLen = hypot(endX - startX, endY - startY)
-                        if (arrowLen > 14f) {
-                            val guideColor = fc.copy(alpha = 0.88f)
-                            drawLine(
-                                color = guideColor,
-                                start = Offset(startX, startY),
-                                end = Offset(endX, endY),
-                                strokeWidth = 3.2f,
-                                cap = StrokeCap.Round,
-                                pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f))
-                            )
-                            val head = 13f
-                            val wing = 7f
-                            drawLine(
-                                guideColor,
-                                Offset(endX, endY),
-                                Offset(endX - ux * head + uy * wing, endY - uy * head - ux * wing),
-                                3.2f,
-                                StrokeCap.Round
-                            )
-                            drawLine(
-                                guideColor,
-                                Offset(endX, endY),
-                                Offset(endX - ux * head - uy * wing, endY - uy * head + ux * wing),
-                                3.2f,
-                                StrokeCap.Round
-                            )
-                        }
+                // Consistent camera-pan arrow from viewfinder center -> subject center
+                // (always matches the text pill hint direction: → Move right pans camera RIGHT toward subject)
+                val targetCx = ((box?.centerX ?: activeScan.focusX) * fullW).coerceIn(cropL + 16f, cropR - 16f)
+                val targetCy = ((box?.centerY ?: activeScan.focusY) * fullH).coerceIn(cropT + 16f, cropB - 16f)
+                val dx = targetCx - cx
+                val dy = targetCy - cy
+                val dist = hypot(dx, dy)
+                val minOffset = min(cropW, cropH) * 0.09f
+                if (dist > minOffset && !isAligned && !isGuideReady) {
+                    val ux = dx / dist
+                    val uy = dy / dist
+                    val startX = cx + ux * 18f
+                    val startY = cy + uy * 18f
+                    val endX = targetCx - ux * 20f
+                    val endY = targetCy - uy * 20f
+                    val arrowLen = hypot(endX - startX, endY - startY)
+                    if (arrowLen > 14f) {
+                        val guideColor = fc.copy(alpha = 0.88f)
+                        drawLine(
+                            color = guideColor,
+                            start = Offset(startX, startY),
+                            end = Offset(endX, endY),
+                            strokeWidth = 3.2f,
+                            cap = StrokeCap.Round,
+                            pathEffect = PathEffect.dashPathEffect(floatArrayOf(10f, 8f))
+                        )
+                        val head = 13f
+                        val wing = 7f
+                        drawLine(
+                            guideColor,
+                            Offset(endX, endY),
+                            Offset(endX - ux * head + uy * wing, endY - uy * head - ux * wing),
+                            3.2f,
+                            StrokeCap.Round
+                        )
+                        drawLine(
+                            guideColor,
+                            Offset(endX, endY),
+                            Offset(endX - ux * head - uy * wing, endY - uy * head + ux * wing),
+                            3.2f,
+                            StrokeCap.Round
+                        )
                     }
                 }
             }
@@ -1728,6 +1704,13 @@ private fun BoxScope.ScanCoachOverlay(
                                 .padding(horizontal = 9.dp, vertical = 4.dp)
                         )
                     }
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        "Drag corners",
+                        color = FrameColors.Muted,
+                        fontSize = 8.sp,
+                        fontFamily = FontFamily.Monospace
+                    )
                 }
             }
         }
@@ -1741,8 +1724,9 @@ private fun BoxScope.AutoSuggestOverlay(
     effCurLens: LensKind,
     currentZoomRatio: Float,
     isPortraitMode: Boolean,
+    bottomOffsetDp: Int = 10,
     onSmartGuideAction: (ScanResult) -> Unit,
-    onFocusAiSubject: () -> Unit
+    onLockAutoSuggestion: () -> Unit
 ) {
     AnimatedVisibility(
         visible = visible,
@@ -1750,7 +1734,7 @@ private fun BoxScope.AutoSuggestOverlay(
         exit = fadeOut(),
         modifier = Modifier
             .align(Alignment.BottomCenter)
-            .padding(horizontal = 14.dp, vertical = 10.dp)
+            .padding(start = 14.dp, end = 14.dp, bottom = bottomOffsetDp.dp)
     ) {
         suggestion?.let { sug ->
             val hintText = sug.shortHint ?: return@let
@@ -1769,12 +1753,17 @@ private fun BoxScope.AutoSuggestOverlay(
                 resolveLensSwitchHint(sug, effCurLens, currentZoomRatio, isPortraitMode).shortLabel
             } else null
 
+            val subjectPrefix = sug.subjectLabel.takeIf {
+                it.isNotBlank() && !hintText.contains(it, ignoreCase = true) && sug.showTargetFrame
+            }?.let { "$it · " } ?: ""
+
             Row(
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(FrameColors.OverlayDark.copy(alpha = 0.88f))
+                    .background(FrameColors.OverlayDark.copy(alpha = 0.90f))
                     .border(1.1.dp, accent.copy(alpha = if (ready) 0.95f else 0.72f), CircleShape)
-                    .padding(start = 12.dp, end = if (actionLabel != null) 6.dp else 12.dp, top = 6.dp, bottom = 6.dp),
+                    .clickable(onClick = onLockAutoSuggestion)
+                    .padding(start = 12.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
@@ -1785,12 +1774,13 @@ private fun BoxScope.AutoSuggestOverlay(
                         .background(accent)
                 )
                 Text(
-                    "$arrow$hintText",
+                    "$arrow$subjectPrefix$hintText",
                     color = accent,
-                    fontSize = 11.5.sp,
+                    fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
                 )
                 if (actionLabel != null) {
                     Text(
@@ -1805,6 +1795,21 @@ private fun BoxScope.AutoSuggestOverlay(
                             .background(if (ready) FrameColors.Mint else FrameColors.Amber)
                             .clickable { onSmartGuideAction(sug) }
                             .padding(horizontal = 10.dp, vertical = 4.dp)
+                    )
+                } else {
+                    Text(
+                        "LOCK",
+                        color = if (ready) FrameColors.Bg else FrameColors.Mint,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(CircleShape)
+                            .background(if (ready) FrameColors.Mint else FrameColors.Mint.copy(alpha = 0.16f))
+                            .border(0.8.dp, FrameColors.Mint.copy(alpha = 0.65f), CircleShape)
+                            .clickable(onClick = onLockAutoSuggestion)
+                            .padding(horizontal = 9.dp, vertical = 4.dp)
                     )
                 }
             }

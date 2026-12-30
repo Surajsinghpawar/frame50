@@ -44,7 +44,8 @@ class SmartFrameGuideTest {
         velX: Float = 0f,
         velY: Float = 0f,
         hasTap: Boolean = false,
-        detectedByModel: Boolean = false
+        detectedByModel: Boolean = false,
+        visibleCrop: NormalizedBox = NormalizedBox(0f, 0f, 1f, 1f)
     ) = SmartGuideInput(
         subjectBox = box,
         hasTappedPoint = hasTap,
@@ -72,7 +73,8 @@ class SmartFrameGuideTest {
         minFocusDist = minFocusDist,
         velX = velX,
         velY = velY,
-        detectionConfidence = 0.85f
+        detectionConfidence = 0.85f,
+        visibleCrop = visibleCrop
     )
 
     @Test
@@ -85,7 +87,7 @@ class SmartFrameGuideTest {
         val tooNear = SmartFrameGuideEngine.evaluate(
             baseInput(box = NormalizedBox(0.22f, 0.22f, 0.78f, 0.78f), labels = listOf("Flower"), liveFocusDist = 9.5f, minFocusDist = 10.0f)
         )
-        assertEquals("Move back a little", tooNear.shortHint)
+        assertEquals("Move back slightly", tooNear.shortHint)
         assertFalse(tooNear.isReady)
 
         val justRight = SmartFrameGuideEngine.evaluate(
@@ -115,7 +117,7 @@ class SmartFrameGuideTest {
             baseInput(box = NormalizedBox(0.25f, 0.18f, 0.75f, 0.98f), faceCount = 1, primaryFace = NormalizedBox(0.40f, 0.22f, 0.60f, 0.42f), eyeY = 0.30f)
         )
         assertEquals(SmartScenario.PORTRAIT, cutBottom.scenario)
-        assertTrue(cutBottom.shortHint.contains("hands", ignoreCase = true))
+        assertTrue(cutBottom.shortHint.contains("feet", ignoreCase = true))
         assertFalse(cutBottom.isReady)
 
         val ready = SmartFrameGuideEngine.evaluate(
@@ -231,5 +233,48 @@ class SmartFrameGuideTest {
         val s5 = smoother.update(ready, 3800L)
         assertTrue(s5.isReady)
         assertFalse(s5.justBecameReady)
+    }
+
+    @Test
+    fun visibleCropDetectsClippingInsideSquareMatte() {
+        // 1:1 matte inside a 0.71 portrait container sits around y=0.145..0.855
+        val squareCrop = SmartFrameGuideEngine.computeVisibleCrop(targetAspectPortrait = 1.0f, viewAspect = 0.71f)
+        assertTrue(squareCrop.top > 0.12f && squareCrop.bottom < 0.88f)
+
+        // Building roof at y=0.16 is right at the top of the 1:1 matte -> must warn instead of Ready!
+        val clippedInSquare = SmartFrameGuideEngine.evaluate(
+            baseInput(
+                box = NormalizedBox(0.22f, 0.16f, 0.78f, 0.72f),
+                labels = listOf("Building"),
+                visibleCrop = squareCrop
+            )
+        )
+        assertFalse(clippedInSquare.isReady)
+        assertTrue(clippedInSquare.shortHint.contains("roof", ignoreCase = true))
+    }
+
+    @Test
+    fun handheldShakeSuppressesFalseMovingSubjectAndUntaggedBlobStaysQuiet() {
+        val shakyPan = SmartFrameGuideEngine.evaluate(
+            baseInput(
+                box = NormalizedBox(0.55f, 0.30f, 0.88f, 0.70f),
+                velX = 0.08f,
+                hasShakeRisk = true,
+                detectedByModel = true
+            )
+        )
+        assertFalse(shakyPan.scenario == SmartScenario.MOVING_SUBJECT)
+
+        val randomSharpWall = SmartFrameGuideEngine.evaluate(
+            baseInput(
+                box = NormalizedBox(0.22f, 0.22f, 0.78f, 0.78f),
+                detectedByModel = true,
+                labels = emptyList(),
+                sharpness = 0.65f,
+                hasTap = false
+            )
+        )
+        assertEquals(SmartScenario.UNKNOWN, randomSharpWall.scenario)
+        assertFalse(randomSharpWall.showFrame)
     }
 }

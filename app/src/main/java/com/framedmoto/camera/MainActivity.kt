@@ -158,6 +158,7 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     onSetPortraitFStop = viewModel::setPortraitFStop,
                     onSelectPortraitLighting = viewModel::selectPortraitLighting,
                     onApplyAutoSuggestion = viewModel::applyAutoSuggestion,
+                    onLockAutoSuggestion = viewModel::lockAutoSuggestion,
                     onToggleSmartGuide = viewModel::toggleSmartFrameGuide,
                     onSmartGuideAction = viewModel::handleSmartGuideAction,
                     onUndoCamera = viewModel::undoCameraAction,

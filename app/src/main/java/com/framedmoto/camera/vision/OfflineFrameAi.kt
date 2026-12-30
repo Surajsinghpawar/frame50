@@ -139,7 +139,8 @@ object OfflineFrameAi {
         minFocusDist: Float = 0f,
         tappedPoint: Pair<Float, Float>? = null,
         velX: Float = 0f,
-        velY: Float = 0f
+        velY: Float = 0f,
+        visibleCrop: NormalizedBox = NormalizedBox(0f, 0f, 1f, 1f)
     ): ScanResult? = withContext(Dispatchers.Default) {
         // Fast Y-plane darkness pre-check: skip ML Kit neural inference on pocket/covered frames
         if (analysis.estimateMeanLuma() < 0.045f) return@withContext null
@@ -206,7 +207,8 @@ object OfflineFrameAi {
                 tappedPoint = tappedPoint,
                 tappedFace = tappedFace,
                 velX = velX,
-                velY = velY
+                velY = velY,
+                visibleCrop = visibleCrop
             )
         } finally {
             if (!smallBmp.isRecycled) smallBmp.recycle()
@@ -234,7 +236,8 @@ object OfflineFrameAi {
         minFocusDist: Float = 0f,
         tappedPoint: Pair<Float, Float>? = null,
         velX: Float = 0f,
-        velY: Float = 0f
+        velY: Float = 0f,
+        visibleCrop: NormalizedBox = NormalizedBox(0f, 0f, 1f, 1f)
     ): ScanResult? = withContext(Dispatchers.Default) {
         val (faces, objects, fullLabels) = coroutineScope {
             val facesDeferred = async {
@@ -316,7 +319,8 @@ object OfflineFrameAi {
         tappedPoint: Pair<Float, Float>? = null,
         tappedFace: FaceHint? = null,
         velX: Float = 0f,
-        velY: Float = 0f
+        velY: Float = 0f,
+        visibleCrop: NormalizedBox = NormalizedBox(0f, 0f, 1f, 1f)
     ): ScanResult? {
         val effMode = captureMode
         // If user tapped a non-face region and ML Kit found a matching object, prioritize that object;
@@ -345,7 +349,15 @@ object OfflineFrameAi {
         // Refine label on a tight padded crop of the detected hero object so background clutter doesn't win
         val effectiveTargetBox = if (tappedPoint != null && tappedFace == null && bestObject == null) {
             val (tx, ty) = tappedPoint
-            NormalizedBox(tx - 0.16f, ty - 0.16f, tx + 0.16f, ty + 0.16f).clamped()
+            val crop = visibleCrop.clamped()
+            NormalizedBox(tx - 0.16f, ty - 0.16f, tx + 0.16f, ty + 0.16f).clamped().let { b ->
+                NormalizedBox(
+                    b.left.coerceIn(crop.left, crop.right - 0.08f),
+                    b.top.coerceIn(crop.top, crop.bottom - 0.08f),
+                    b.right.coerceIn(crop.left + 0.08f, crop.right),
+                    b.bottom.coerceIn(crop.top + 0.08f, crop.bottom)
+                ).clamped()
+            }
         } else {
             base.targetBox
         }
@@ -472,7 +484,8 @@ object OfflineFrameAi {
                 velY = velY,
                 detectionConfidence = finalConf,
                 maxZoom = maxZoom,
-                minZoom = minZoom
+                minZoom = minZoom,
+                visibleCrop = visibleCrop
             )
         )
 
