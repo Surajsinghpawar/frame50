@@ -311,6 +311,138 @@ enum class FrameStyle(val label: String) {
     SPECS("Specs")
 }
 
+enum class DateStampStyle(val label: String, val preview: String) {
+    CLASSIC_YMD("Classic", "'26 12 30"),
+    QUARTZ_7SEG("Quartz", "12 30 '26"),
+    US_MDY("MDY", "12/30/26"),
+    FULL_DOT("Full", "2026.12.30")
+}
+
+enum class HslChannel(val label: String, val shortLabel: String, val hueCenterDeg: Float, val swatchHex: Long) {
+    RED("Red", "R", 0f, 0xFFE35B5B),
+    ORANGE("Orange", "O", 30f, 0xFFEA8D43),
+    YELLOW("Yellow", "Y", 60f, 0xFFE7C84B),
+    GREEN("Green", "G", 120f, 0xFF56BD6C),
+    AQUA("Aqua", "A", 180f, 0xFF42BFB9),
+    BLUE("Blue", "B", 220f, 0xFF4F8DE6),
+    PURPLE("Purple", "P", 275f, 0xFF9A68E2),
+    MAGENTA("Magenta", "M", 325f, 0xFFDA5CA6)
+}
+
+data class HslAdjustment(
+    val hue: Float = 0f,  // -1..1 (~ ±30°)
+    val sat: Float = 0f,  // -1..1
+    val lum: Float = 0f   // -1..1
+) {
+    val isNeutral: Boolean get() = hue == 0f && sat == 0f && lum == 0f
+}
+
+data class HslMixer(
+    val red: HslAdjustment = HslAdjustment(),
+    val orange: HslAdjustment = HslAdjustment(),
+    val yellow: HslAdjustment = HslAdjustment(),
+    val green: HslAdjustment = HslAdjustment(),
+    val aqua: HslAdjustment = HslAdjustment(),
+    val blue: HslAdjustment = HslAdjustment(),
+    val purple: HslAdjustment = HslAdjustment(),
+    val magenta: HslAdjustment = HslAdjustment()
+) {
+    operator fun get(channel: HslChannel): HslAdjustment = when (channel) {
+        HslChannel.RED -> red
+        HslChannel.ORANGE -> orange
+        HslChannel.YELLOW -> yellow
+        HslChannel.GREEN -> green
+        HslChannel.AQUA -> aqua
+        HslChannel.BLUE -> blue
+        HslChannel.PURPLE -> purple
+        HslChannel.MAGENTA -> magenta
+    }
+
+    fun withChannel(channel: HslChannel, adj: HslAdjustment): HslMixer = when (channel) {
+        HslChannel.RED -> copy(red = adj)
+        HslChannel.ORANGE -> copy(orange = adj)
+        HslChannel.YELLOW -> copy(yellow = adj)
+        HslChannel.GREEN -> copy(green = adj)
+        HslChannel.AQUA -> copy(aqua = adj)
+        HslChannel.BLUE -> copy(blue = adj)
+        HslChannel.PURPLE -> copy(purple = adj)
+        HslChannel.MAGENTA -> copy(magenta = adj)
+    }
+
+    val isNeutral: Boolean
+        get() = red.isNeutral && orange.isNeutral && yellow.isNeutral && green.isNeutral &&
+            aqua.isNeutral && blue.isNeutral && purple.isNeutral && magenta.isNeutral
+}
+
+data class ColorWheelGrade(
+    val hueDeg: Float = 0f, // 0..360
+    val sat: Float = 0f,    // 0..1
+    val lum: Float = 0f     // -1..1
+) {
+    val isNeutral: Boolean get() = sat < 0.005f && kotlin.math.abs(lum) < 0.005f
+}
+
+enum class CurveChannel(val label: String, val accentHex: Long) {
+    RGB("RGB", 0xFFF5F1E8),
+    RED("R", 0xFFE35B5B),
+    GREEN("G", 0xFF56BD6C),
+    BLUE("B", 0xFF4F8DE6)
+}
+
+data class CurvePoint(val x: Float, val y: Float)
+
+data class ToneCurves(
+    val rgb: List<CurvePoint> = IDENTITY,
+    val red: List<CurvePoint> = IDENTITY,
+    val green: List<CurvePoint> = IDENTITY,
+    val blue: List<CurvePoint> = IDENTITY
+) {
+    operator fun get(channel: CurveChannel): List<CurvePoint> = when (channel) {
+        CurveChannel.RGB -> rgb
+        CurveChannel.RED -> red
+        CurveChannel.GREEN -> green
+        CurveChannel.BLUE -> blue
+    }
+
+    fun withChannel(channel: CurveChannel, points: List<CurvePoint>): ToneCurves = when (channel) {
+        CurveChannel.RGB -> copy(rgb = points)
+        CurveChannel.RED -> copy(red = points)
+        CurveChannel.GREEN -> copy(green = points)
+        CurveChannel.BLUE -> copy(blue = points)
+    }
+
+    val isNeutral: Boolean
+        get() = isIdentityCurve(rgb) && isIdentityCurve(red) &&
+            isIdentityCurve(green) && isIdentityCurve(blue)
+
+    companion object {
+        val IDENTITY: List<CurvePoint> = listOf(
+            CurvePoint(0f, 0f),
+            CurvePoint(0.25f, 0.25f),
+            CurvePoint(0.50f, 0.50f),
+            CurvePoint(0.75f, 0.75f),
+            CurvePoint(1f, 1f)
+        )
+
+        fun isIdentityCurve(points: List<CurvePoint>): Boolean =
+            points.all { kotlin.math.abs(it.x - it.y) < 0.006f }
+    }
+}
+
+data class CameraCalibration(
+    val shadowsTint: Float = 0f, // -1..1 (green..magenta)
+    val redHue: Float = 0f,      // -1..1
+    val redSat: Float = 0f,      // -1..1
+    val greenHue: Float = 0f,    // -1..1
+    val greenSat: Float = 0f,    // -1..1
+    val blueHue: Float = 0f,     // -1..1
+    val blueSat: Float = 0f      // -1..1
+) {
+    val isNeutral: Boolean
+        get() = shadowsTint == 0f && redHue == 0f && redSat == 0f &&
+            greenHue == 0f && greenSat == 0f && blueHue == 0f && blueSat == 0f
+}
+
 enum class AiGradeStyle(val label: String, val shortLabel: String, val description: String) {
     CLEAN_PRO("Clean Pro", "PRO", "Balanced WB, highlight recovery & crisp skin"),
     CINEMATIC("Cinematic", "CINE", "Cool shadows, warm highlights & soft glow"),
@@ -319,6 +451,7 @@ enum class AiGradeStyle(val label: String, val shortLabel: String, val descripti
 
 data class EditRecipe(
     val lookId: String = "natural",
+    val lookStrength: Float = 1f, // 0..1 intensity when dialing a film look preset
     // Light (-1f..1f unless noted)
     val exposure: Float = 0f,     // -1..1 (~ ±2 stops)
     val contrast: Float = 0f,     // -1..1
@@ -329,27 +462,60 @@ data class EditRecipe(
     val fade: Float = 0f,         // 0..1
     val temperature: Float = 0f,  // -1..1 (cool..warm)
     val tint: Float = 0f,         // -1..1 (green..magenta)
-    // Color
+    // Color (Basic + HSL Mixer + 3-Way Color Grading + Curves + Calibration)
     val saturation: Float = 0f,   // -1..1
     val vibrance: Float = 0f,     // -1..1
     val shadowTint: Float = 0f,   // -1..1 (cool teal .. warm amber)
     val highlightTint: Float = 0f,// -1..1 (cool .. golden)
     val isMonochrome: Boolean = false,
+    val hsl: HslMixer = HslMixer(),
+    val shadowsGrade: ColorWheelGrade = ColorWheelGrade(),
+    val midtonesGrade: ColorWheelGrade = ColorWheelGrade(),
+    val highlightsGrade: ColorWheelGrade = ColorWheelGrade(),
+    val gradingBalance: Float = 0f, // -1..1 (favor shadows .. highlights)
+    val curves: ToneCurves = ToneCurves(),
+    val calibration: CameraCalibration = CameraCalibration(),
     // Film Effects (0f..1f)
     val grain: Float = 0f,
     val halation: Float = 0f,
     val glow: Float = 0f,
     val lightLeak: Float = 0f,
+    val scratches: Float = 0f,
     val vignette: Float = 0f,
     val dust: Float = 0f,
+    val motionBlur: Float = 0f,
+    val motionAngleDeg: Float = 0f, // 0..180
     // Offline AI local subject-masked pop (0f..1f; 0 = untouched)
     val subjectPop: Float = 0f,
     // Finishing
     val frameStyle: FrameStyle = FrameStyle.PLAIN,
     val showDateStamp: Boolean = false,
+    val dateStampStyle: DateStampStyle = DateStampStyle.CLASSIC_YMD,
     val aspectCrop: AspectRatioMode? = null,
     val seed: Int = 42
-)
+) {
+    val hasLightEdits: Boolean
+        get() = exposure != 0f || contrast != 0f || highlights != 0f || shadows != 0f ||
+            whites != 0f || blacks != 0f || fade != 0f || temperature != 0f || tint != 0f
+
+    val hasColorGrading: Boolean
+        get() = !shadowsGrade.isNeutral || !midtonesGrade.isNeutral || !highlightsGrade.isNeutral
+
+    val hasColorEdits: Boolean
+        get() = saturation != 0f || vibrance != 0f || shadowTint != 0f || highlightTint != 0f ||
+            isMonochrome || !hsl.isNeutral || hasColorGrading || !curves.isNeutral || !calibration.isNeutral
+
+    val hasEffectEdits: Boolean
+        get() = grain != 0f || halation != 0f || glow != 0f || lightLeak != 0f ||
+            scratches != 0f || vignette != 0f || dust != 0f || motionBlur != 0f
+
+    val hasFrameEdits: Boolean
+        get() = frameStyle != FrameStyle.PLAIN || showDateStamp || aspectCrop != null
+
+    val isDefaultEdits: Boolean
+        get() = lookId == "natural" && !hasLightEdits && !hasColorEdits &&
+            !hasEffectEdits && subjectPop == 0f && !hasFrameEdits
+}
 
 data class FilmLook(
     val id: String,

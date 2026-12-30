@@ -199,16 +199,7 @@ class PhotoRepository(private val context: Context) {
     suspend fun exportToGallery(record: CapturedPhotoRecord, recipe: EditRecipe): Uri? =
         withContext(Dispatchers.IO) {
             val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
-            val isUnmodified = recipe.lookId == "natural" &&
-                recipe.exposure == 0f && recipe.contrast == 0f && recipe.highlights == 0f &&
-                recipe.shadows == 0f && recipe.whites == 0f && recipe.blacks == 0f &&
-                recipe.fade == 0f && recipe.temperature == 0f && recipe.tint == 0f &&
-                recipe.saturation == 0f && recipe.vibrance == 0f &&
-                recipe.shadowTint == 0f && recipe.highlightTint == 0f &&
-                !recipe.isMonochrome && recipe.grain == 0f && recipe.halation == 0f &&
-                recipe.glow == 0f && recipe.lightLeak == 0f && recipe.vignette == 0f &&
-                recipe.dust == 0f && recipe.subjectPop == 0f && recipe.frameStyle == FrameStyle.PLAIN &&
-                !recipe.showDateStamp && recipe.aspectCrop == null
+            val isUnmodified = recipe.isDefaultEdits
 
             val copyRawUltraHdr = record.specs.isUltraHdr && isUnmodified
             val suffix = if (copyRawUltraHdr) "UHDR" else recipe.lookId.uppercase()
@@ -243,7 +234,7 @@ class PhotoRepository(private val context: Context) {
                     if (popped !== src && popped !== rendered) popped.recycle()
                     if (rendered != src) src.recycle()
 
-                    // Preserve Ultra HDR 10-bit gainmap on edited exports when framing stays uncropped (API 34+)
+                    // Preserve Ultra HDR 10-bit gainmap on edited exports when framing stays uncropped and aspect matches (API 34+)
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE &&
                         record.specs.isUltraHdr &&
                         recipe.frameStyle == FrameStyle.PLAIN &&
@@ -254,7 +245,12 @@ class PhotoRepository(private val context: Context) {
                             val gmSrc = BitmapFactory.decodeFile(record.originalPath, opts)
                             val gm = gmSrc?.gainmap
                             if (gm != null) {
-                                rendered.gainmap = gm
+                                val gc = gm.gainmapContents
+                                val gmAspect = gc.width.toFloat() / gc.height.coerceAtLeast(1)
+                                val outAspect = rendered.width.toFloat() / rendered.height.coerceAtLeast(1)
+                                if (kotlin.math.abs(gmAspect - outAspect) < 0.05f) {
+                                    rendered.gainmap = gm
+                                }
                             }
                             gmSrc?.recycle()
                         }
@@ -372,6 +368,104 @@ class PhotoRepository(private val context: Context) {
             }
         }
 
+    suspend fun loadContactSheetTiles(
+        records: List<CapturedPhotoRecord>,
+        maxEdge: Int = 860
+    ): List<Bitmap> = withContext(Dispatchers.IO) {
+        records.mapNotNull { rec ->
+            val src = loadScaledBitmap(rec.originalPath, maxEdge = maxEdge) ?: return@mapNotNull null
+            val popped = AiProGradeEngine.applySubjectPop(src, rec.recipe.subjectPop)
+            // Keep each tile's film look & crop, but drop nested outer borders so the film strip holds cleanly
+            val tileRecipe = rec.recipe.copy(frameStyle = FrameStyle.PLAIN)
+            val rendered = FilmLabEngine.render(popped, tileRecipe, rec.specs, isPreview = true)
+            if (popped !== src && popped !== rendered) popped.recycle()
+            if (rendered !== src) src.recycle()
+            rendered
+        }
+    }
+
+    suspend fun exportContactSheetToGallery(
+        records: List<CapturedPhotoRecord>,
+        options: com.framedmoto.camera.editor.ContactSheetOptions
+    ): Uri? = withContext(Dispatchers.IO) {
+        val subset = records.take(options.layout.capacity)
+        if (subset.isEmpty()) return@withContext null
+        val tiles = loadContactSheetTiles(subset, maxEdge = 920)
+        if (tiles.isEmpty()) return@withContext null
+        val sheet = try {
+            com.framedmoto.camera.editor.ContactSheetRenderer.render(
+                tiles = tiles,
+                specs = subset.map { it.specs },
+                options = options,
+                isPreview = false
+            )
+        } finally {
+            tiles.forEach { if (!it.isRecycled) it.recycle() }
+        }
+
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val filename = "FRAME50_SHEET_${stamp}.jpg"
+        val values = ContentValues().apply {
+            put(MediaStore.Images.Media.DISPLAY_NAME, filename)
+            put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/Frame50")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+        }
+        val resolver = context.contentResolver
+        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+        if (uri != null) {
+            runCatching {
+                resolver.openOutputStream(uri)?.use { out ->
+                    sheet.compress(Bitmap.CompressFormat.JPEG, 96, out)
+                }
+            }
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                values.clear()
+                values.put(MediaStore.Images.Media.IS_PENDING, 0)
+                runCatching { resolver.update(uri, values, null, null) }
+            }
+        }
+        sheet.recycle()
+        uri
+    }
+
+    suspend fun createContactSheetShareIntent(
+        records: List<CapturedPhotoRecord>,
+        options: com.framedmoto.camera.editor.ContactSheetOptions
+    ): Intent? = withContext(Dispatchers.IO) {
+        val subset = records.take(options.layout.capacity)
+        if (subset.isEmpty()) return@withContext null
+        val tiles = loadContactSheetTiles(subset, maxEdge = 860)
+        if (tiles.isEmpty()) return@withContext null
+        val sheet = try {
+            com.framedmoto.camera.editor.ContactSheetRenderer.render(
+                tiles = tiles,
+                specs = subset.map { it.specs },
+                options = options,
+                isPreview = false
+            )
+        } finally {
+            tiles.forEach { if (!it.isRecycled) it.recycle() }
+        }
+        val outFile = File(exportsCacheDir, "contact_sheet_${System.currentTimeMillis()}.jpg")
+        FileOutputStream(outFile).use { out ->
+            sheet.compress(Bitmap.CompressFormat.JPEG, 94, out)
+        }
+        sheet.recycle()
+        val uri = FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            outFile
+        )
+        Intent(Intent.ACTION_SEND).apply {
+            type = "image/jpeg"
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+    }
+
     suspend fun deleteBurstFrames(
         record: CapturedPhotoRecord,
         removeIndices: Set<Int>
@@ -417,7 +511,16 @@ class PhotoRepository(private val context: Context) {
             inSampleSize = sample
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
-        val raw = BitmapFactory.decodeFile(path, opts) ?: return null
+        val decoded = BitmapFactory.decodeFile(path, opts) ?: return null
+        val exifRot = readExifRotation(path)
+        val raw = if (exifRot != 0) {
+            val matrix = Matrix().apply { postRotate(exifRot.toFloat()) }
+            val rotated = Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, matrix, true)
+            if (rotated !== decoded) decoded.recycle()
+            rotated
+        } else {
+            decoded
+        }
         val maxSide = maxOf(raw.width, raw.height)
         if (maxSide <= maxEdge) return raw
         val scale = maxEdge.toFloat() / maxSide
@@ -454,6 +557,7 @@ class PhotoRepository(private val context: Context) {
         val r = record.recipe
         val recipeJson = JSONObject().apply {
             put("lookId", r.lookId)
+            put("lookStrength", r.lookStrength)
             put("exposure", r.exposure)
             put("contrast", r.contrast)
             put("highlights", r.highlights)
@@ -468,15 +572,60 @@ class PhotoRepository(private val context: Context) {
             put("shadowTint", r.shadowTint)
             put("highlightTint", r.highlightTint)
             put("isMonochrome", r.isMonochrome)
+            if (!r.hsl.isNeutral) {
+                val hslObj = JSONObject()
+                HslChannel.entries.forEach { ch ->
+                    val a = r.hsl[ch]
+                    if (!a.isNeutral) {
+                        hslObj.put(ch.name, JSONArray().apply { put(a.hue); put(a.sat); put(a.lum) })
+                    }
+                }
+                put("hsl", hslObj)
+            }
+            if (!r.shadowsGrade.isNeutral) {
+                put("shadowsGrade", JSONArray().apply { put(r.shadowsGrade.hueDeg); put(r.shadowsGrade.sat); put(r.shadowsGrade.lum) })
+            }
+            if (!r.midtonesGrade.isNeutral) {
+                put("midtonesGrade", JSONArray().apply { put(r.midtonesGrade.hueDeg); put(r.midtonesGrade.sat); put(r.midtonesGrade.lum) })
+            }
+            if (!r.highlightsGrade.isNeutral) {
+                put("highlightsGrade", JSONArray().apply { put(r.highlightsGrade.hueDeg); put(r.highlightsGrade.sat); put(r.highlightsGrade.lum) })
+            }
+            if (r.gradingBalance != 0f) put("gradingBalance", r.gradingBalance)
+            if (!r.curves.isNeutral) {
+                val curvesObj = JSONObject()
+                CurveChannel.entries.forEach { ch ->
+                    val pts = r.curves[ch]
+                    if (!ToneCurves.isIdentityCurve(pts)) {
+                        val arr = JSONArray()
+                        pts.forEach { p -> arr.put(JSONArray().apply { put(p.x); put(p.y) }) }
+                        curvesObj.put(ch.name, arr)
+                    }
+                }
+                put("curves", curvesObj)
+            }
+            if (!r.calibration.isNeutral) {
+                val c = r.calibration
+                put("calibration", JSONObject().apply {
+                    put("shadowsTint", c.shadowsTint)
+                    put("redHue", c.redHue); put("redSat", c.redSat)
+                    put("greenHue", c.greenHue); put("greenSat", c.greenSat)
+                    put("blueHue", c.blueHue); put("blueSat", c.blueSat)
+                })
+            }
             put("grain", r.grain)
             put("halation", r.halation)
             put("glow", r.glow)
             put("lightLeak", r.lightLeak)
+            put("scratches", r.scratches)
             put("vignette", r.vignette)
             put("dust", r.dust)
+            put("motionBlur", r.motionBlur)
+            put("motionAngleDeg", r.motionAngleDeg)
             put("subjectPop", r.subjectPop)
             put("frameStyle", r.frameStyle.name)
             put("showDateStamp", r.showDateStamp)
+            put("dateStampStyle", r.dateStampStyle.name)
             put("aspectCrop", r.aspectCrop?.name ?: "")
             put("seed", r.seed)
         }
@@ -506,7 +655,7 @@ class PhotoRepository(private val context: Context) {
         File(dir, "metadata.json").writeText(metaJson.toString(2))
     }
 
-    private fun readRecord(dir: File): CapturedPhotoRecord? = runCatching {
+    private suspend fun readRecord(dir: File): CapturedPhotoRecord? = runCatching {
         val original = File(dir, "original.jpg")
         val thumb = File(dir, "thumb.jpg")
         val metaFile = File(dir, "metadata.json")
@@ -538,8 +687,62 @@ class PhotoRepository(private val context: Context) {
         val recipeFile = File(dir, "recipe.json")
         val recipe = if (recipeFile.exists()) {
             val j = JSONObject(recipeFile.readText())
+            var hsl = HslMixer()
+            j.optJSONObject("hsl")?.let { hslObj ->
+                HslChannel.entries.forEach { ch ->
+                    hslObj.optJSONArray(ch.name)?.let { a ->
+                        if (a.length() >= 3) {
+                            hsl = hsl.withChannel(
+                                ch,
+                                HslAdjustment(
+                                    hue = a.optDouble(0, 0.0).toFloat(),
+                                    sat = a.optDouble(1, 0.0).toFloat(),
+                                    lum = a.optDouble(2, 0.0).toFloat()
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+            fun parseWheel(key: String): ColorWheelGrade {
+                val a = j.optJSONArray(key) ?: return ColorWheelGrade()
+                if (a.length() < 3) return ColorWheelGrade()
+                return ColorWheelGrade(
+                    hueDeg = a.optDouble(0, 0.0).toFloat(),
+                    sat = a.optDouble(1, 0.0).toFloat(),
+                    lum = a.optDouble(2, 0.0).toFloat()
+                )
+            }
+            var curves = ToneCurves()
+            j.optJSONObject("curves")?.let { curvesObj ->
+                CurveChannel.entries.forEach { ch ->
+                    curvesObj.optJSONArray(ch.name)?.let { arr ->
+                        val pts = (0 until arr.length()).mapNotNull { idx ->
+                            val pair = arr.optJSONArray(idx) ?: return@mapNotNull null
+                            if (pair.length() < 2) null
+                            else CurvePoint(
+                                pair.optDouble(0, 0.0).toFloat().coerceIn(0f, 1f),
+                                pair.optDouble(1, 0.0).toFloat().coerceIn(0f, 1f)
+                            )
+                        }.sortedBy { it.x }
+                        if (pts.size >= 2) curves = curves.withChannel(ch, pts)
+                    }
+                }
+            }
+            val calibration = j.optJSONObject("calibration")?.let { c ->
+                CameraCalibration(
+                    shadowsTint = c.optDouble("shadowsTint", 0.0).toFloat(),
+                    redHue = c.optDouble("redHue", 0.0).toFloat(),
+                    redSat = c.optDouble("redSat", 0.0).toFloat(),
+                    greenHue = c.optDouble("greenHue", 0.0).toFloat(),
+                    greenSat = c.optDouble("greenSat", 0.0).toFloat(),
+                    blueHue = c.optDouble("blueHue", 0.0).toFloat(),
+                    blueSat = c.optDouble("blueSat", 0.0).toFloat()
+                )
+            } ?: CameraCalibration()
             EditRecipe(
                 lookId = j.optString("lookId", "natural"),
+                lookStrength = j.optDouble("lookStrength", 1.0).toFloat().coerceIn(0f, 1f),
                 exposure = j.optDouble("exposure", 0.0).toFloat(),
                 contrast = j.optDouble("contrast", 0.0).toFloat(),
                 highlights = j.optDouble("highlights", 0.0).toFloat(),
@@ -554,17 +757,30 @@ class PhotoRepository(private val context: Context) {
                 shadowTint = j.optDouble("shadowTint", 0.0).toFloat(),
                 highlightTint = j.optDouble("highlightTint", 0.0).toFloat(),
                 isMonochrome = j.optBoolean("isMonochrome", false),
+                hsl = hsl,
+                shadowsGrade = parseWheel("shadowsGrade"),
+                midtonesGrade = parseWheel("midtonesGrade"),
+                highlightsGrade = parseWheel("highlightsGrade"),
+                gradingBalance = j.optDouble("gradingBalance", 0.0).toFloat(),
+                curves = curves,
+                calibration = calibration,
                 grain = j.optDouble("grain", 0.0).toFloat(),
                 halation = j.optDouble("halation", 0.0).toFloat(),
                 glow = j.optDouble("glow", 0.0).toFloat(),
                 lightLeak = j.optDouble("lightLeak", 0.0).toFloat(),
+                scratches = j.optDouble("scratches", 0.0).toFloat(),
                 vignette = j.optDouble("vignette", 0.0).toFloat(),
                 dust = j.optDouble("dust", 0.0).toFloat(),
+                motionBlur = j.optDouble("motionBlur", 0.0).toFloat(),
+                motionAngleDeg = j.optDouble("motionAngleDeg", 0.0).toFloat(),
                 subjectPop = j.optDouble("subjectPop", 0.0).toFloat(),
                 frameStyle = runCatching {
                     FrameStyle.valueOf(j.optString("frameStyle", FrameStyle.PLAIN.name))
                 }.getOrDefault(FrameStyle.PLAIN),
                 showDateStamp = j.optBoolean("showDateStamp", false),
+                dateStampStyle = runCatching {
+                    DateStampStyle.valueOf(j.optString("dateStampStyle", DateStampStyle.CLASSIC_YMD.name))
+                }.getOrDefault(DateStampStyle.CLASSIC_YMD),
                 aspectCrop = j.optString("aspectCrop", "").takeIf { it.isNotEmpty() }?.let {
                     runCatching { AspectRatioMode.valueOf(it) }.getOrNull()
                 },
@@ -573,6 +789,32 @@ class PhotoRepository(private val context: Context) {
         } else EditRecipe()
 
         val rawDng = File(dir, "original.dng").takeIf { it.exists() }?.absolutePath
+        // Auto-repair pre-existing UHDR thumbnails created before EXIF orientation decode was added
+        if (specs.isUltraHdr && thumb.exists()) {
+            val origRot = readExifRotation(original.absolutePath)
+            if (origRot == 90 || origRot == 270) {
+                val origB = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(original.absolutePath, origB)
+                val thumbB = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(thumb.absolutePath, thumbB)
+                val origIsLand = origB.outWidth > origB.outHeight
+                val thumbIsLand = thumbB.outWidth > thumbB.outHeight
+                // When EXIF rotates 90/270, upright thumbnail orientation must be opposite raw storage orientation
+                if (origIsLand == thumbIsLand && origB.outWidth > 0 && thumbB.outWidth > 0) {
+                    val src = loadScaledBitmap(original.absolutePath, maxEdge = 480)
+                    if (src != null) {
+                        val popped = AiProGradeEngine.applySubjectPop(src, recipe.subjectPop)
+                        val edited = FilmLabEngine.render(popped, recipe, specs, isPreview = true)
+                        FileOutputStream(thumb).use { out ->
+                            edited.compress(Bitmap.CompressFormat.JPEG, 86, out)
+                        }
+                        if (popped !== src && popped !== edited) popped.recycle()
+                        if (edited !== src) src.recycle()
+                        edited.recycle()
+                    }
+                }
+            }
+        }
         CapturedPhotoRecord(
             id = m.optString("id", dir.name),
             originalPath = original.absolutePath,

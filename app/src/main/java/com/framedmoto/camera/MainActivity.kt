@@ -119,6 +119,12 @@ private fun Frame50App(viewModel: CameraViewModel) {
         if (uri != null) viewModel.importFromGallery(uri)
     }
 
+    val posePhotoPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) viewModel.loadCustomPoseFromUri(uri)
+    }
+
     LaunchedEffect(Unit) {
         if (!hasCameraPermission) {
             permissionLauncher.launch(Manifest.permission.CAMERA)
@@ -181,7 +187,17 @@ private fun Frame50App(viewModel: CameraViewModel) {
                     onToggleDrawFrame = viewModel::toggleDrawFrameMode,
                     onManualFrameDrawn = viewModel::setManualFrame,
                     onSelectPose = viewModel::selectPose,
+                    onPickCustomPose = {
+                        posePhotoPicker.launch(
+                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                        )
+                    },
+                    onClearAllPose = viewModel::clearAllPose,
                     onPoseOpacityChange = viewModel::setPoseOpacity,
+                    onTogglePoseMirror = viewModel::togglePoseMirror,
+                    onTogglePoseEdgeOutline = viewModel::togglePoseEdgeOutline,
+                    onAdjustScanFrame = viewModel::adjustActiveFrame,
+                    onToggleFramePreviewInset = viewModel::toggleFramePreviewInset,
                     onSetIso = viewModel::setIso,
                     onSetShutter = viewModel::setShutter,
                     onSetEvSteps = viewModel::setEvSteps,
@@ -248,6 +264,7 @@ private fun Frame50App(viewModel: CameraViewModel) {
         AppScreen.LIBRARY -> {
             LibraryScreen(
                 records = state.libraryRecords,
+                repository = viewModel.photoRepository,
                 onOpenRecord = viewModel::openInDevelop,
                 onImportClick = {
                     galleryPicker.launch(
@@ -266,6 +283,8 @@ private fun Frame50App(viewModel: CameraViewModel) {
                 },
                 onBatchAiGrade = viewModel::applyAiGradeBatch,
                 onBatchPasteRecipe = viewModel::pasteRecipeBatch,
+                onExportContactSheet = viewModel::exportContactSheet,
+                onShareContactSheet = viewModel::createContactSheetShareIntent,
                 onBack = { viewModel.navigateTo(AppScreen.CAMERA) }
             )
         }

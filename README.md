@@ -5,7 +5,21 @@ Native Android camera app (Kotlin, Jetpack Compose, Camera2 API) engineered spec
 ## Download APK
 Tap **[Download Frame50-debug.apk (~60 MB)](https://github.com/Surajsinghpawar/frame50/raw/main/apk/Frame50-debug.apk)** directly in your phone browser and install it (Android 12+ / API 31+).
 
-## Highlights (`v2.17.0-smart-noise-zoom`)
+## Highlights (`v2.21.0-framed-parity`)
+- **212-Pose Guided Library (`PoseLibrary` + `PosePickerSheet`)**:
+  - 4 categories (**`Her`**, **`Him`**, **`Couples`**, **`Friends`**) with 5 sub-filters (**`All`**, **`Standing`**, **`Sitting`**, **`Walking`**, **`Close-ups`**) rendered with stylized anatomical mannequins (`PoseMannequinRenderer`).
+  - **`Copy a pose`** slot lets you overlay any reference photo from Gallery with live **Opacity**, **Mirror Flip** (selfie-ready), **EXIF auto-orientation**, and **Outline** edge-contour mode.
+- **Framed-Style Interactive Framing & Manual Dial**:
+  - **Drag to Move & Corner-Resize** any `AI Scan` or drawn custom frame directly on the live viewfinder; tracker automatically re-locks onto the adjusted frame.
+  - **Live Polaroid `PREVIEW` Inset** showing what the locked frame sees (tap to toggle).
+  - **Tactile Tick-Mark Exposure Dial (`ManualControlDial`)** for `AUTO` / `SS` / `ISO` / `EV` with haptic stops.
+- **Full Pro Color & Analog Film Lab**:
+  - **13 Film Looks** with live photo preview thumbnails and **`0–100%` preset intensity slider**: added **`HONEY`**, **`SIENNA`**, **`ARCHIVE`**, **`CLEAR`**, and **`NEON`** alongside all 8 existing stocks + `.cube` 3D LUT import.
+  - **8-Band HSL Mixer** (`R / O / Y / G / A / B / P / M` — Hue / Sat / Lum), **3-Way Color Grading Wheels** (`Shadows`, `Midtones`, `Highlights` + `Balance`), **5-Point Monotonic Tone Curves** (`RGB`, `R`, `G`, `B`), and **Camera Calibration** (`Shadows Tint` + `R/G/B` Primary Hue & Sat).
+  - **New Analog Effects**: **Scratches**, directional **Motion Blur** (`0–180°` angle), and **Shuffle Pattern** seed control; **Quartz 7-Segment LED** & multi-format Date Stamps; active-tab edit indicator dots.
+- **Printable Contact Sheet Collage Export (`ContactSheetRenderer`)**:
+  - Export or share darkroom/paper **2×2, 3×2, 3×3, or 4×3** 35mm film-strip proof sheets (`2400px` wide) directly from the Contact Sheet header or multi-select **`SHEET`** button.
+  - Includes customizable roll title (`FRAME50 400`, etc.), start frame `#` (`▸ 12`–`▸ 20`), focal length rebates, sprocket holes, and **hand-drawn red grease-pencil circles** around favorite frames.
 - **Offline AI Pro Grade (`AiProGradeEngine`)**:
   - 100% on-device (zero upload), non-destructive color grading inside **Film Lab → Scene** with **live mini preview thumbnails**:
     - **`PRO` (`CLEAN_PRO`)**: Highlight recovery, shadow fill, crisp S-curve, natural skin tones.

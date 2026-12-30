@@ -91,7 +91,11 @@ data class CameraUiState(
     val trackingState: TrackingState? = null,
     val drawFrameMode: Boolean = false,
     val activePose: PoseGuide? = null,
+    val activePoseImage: Bitmap? = null,
     val poseOpacity: Float = 0.55f,
+    val poseMirrored: Boolean = false,
+    val poseEdgeOutline: Boolean = false,
+    val showFramePreviewInset: Boolean = true,
     val rollDeg: Float = 0f,
     val pitchDeg: Float = 0f,
     val isLevel: Boolean = true,
@@ -1342,15 +1346,183 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         _state.update { it.copy(scanResult = null, trackingState = null, autoSuggestion = null) }
     }
 
+    private var customPoseRawBitmap: Bitmap? = null
+    private var customPoseOutlineBitmap: Bitmap? = null
+
     fun selectPose(pose: PoseGuide?) {
-        _state.update { it.copy(activePose = pose) }
+        _state.update {
+            it.copy(
+                activePose = pose,
+                activePoseImage = if (pose != null) null else it.activePoseImage
+            )
+        }
         if (pose != null) {
             showBanner("Pose: ${pose.title} · Best on ${pose.bestLens.shortSpec}")
         }
     }
 
+    fun clearAllPose() {
+        customPoseRawBitmap?.recycle()
+        customPoseOutlineBitmap?.recycle()
+        customPoseRawBitmap = null
+        customPoseOutlineBitmap = null
+        _state.update {
+            it.copy(
+                activePose = null,
+                activePoseImage = null
+            )
+        }
+    }
+
     fun setPoseOpacity(opacity: Float) {
-        _state.update { it.copy(poseOpacity = opacity.coerceIn(0.2f, 0.9f)) }
+        _state.update { it.copy(poseOpacity = opacity.coerceIn(0.15f, 0.90f)) }
+    }
+
+    fun togglePoseMirror() {
+        _state.update { it.copy(poseMirrored = !it.poseMirrored) }
+    }
+
+    fun togglePoseEdgeOutline() {
+        val next = !_state.value.poseEdgeOutline
+        val raw = customPoseRawBitmap
+        if (raw == null) {
+            _state.update { it.copy(poseEdgeOutline = next) }
+            return
+        }
+        if (next && customPoseOutlineBitmap == null) {
+            viewModelScope.launch {
+                val outline = withContext(Dispatchers.Default) { buildPoseContourBitmap(raw) }
+                customPoseOutlineBitmap = outline
+                _state.update { it.copy(poseEdgeOutline = true, activePoseImage = outline) }
+            }
+        } else {
+            _state.update {
+                it.copy(
+                    poseEdgeOutline = next,
+                    activePoseImage = if (next) (customPoseOutlineBitmap ?: raw) else raw
+                )
+            }
+        }
+    }
+
+    fun loadCustomPoseFromUri(uri: Uri) {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val ctx = getApplication<Application>()
+                    val bytes = ctx.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return@runCatching null
+                    val bounds = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    var sample = 1
+                    val maxDim = maxOf(bounds.outWidth, bounds.outHeight)
+                    while (maxDim / sample > 960) sample *= 2
+                    val opts = android.graphics.BitmapFactory.Options().apply {
+                        inSampleSize = sample
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    val rawBmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                        ?: return@runCatching null
+                    val rotDeg = runCatching {
+                        val exif = androidx.exifinterface.media.ExifInterface(java.io.ByteArrayInputStream(bytes))
+                        when (exif.getAttributeInt(
+                            androidx.exifinterface.media.ExifInterface.TAG_ORIENTATION,
+                            androidx.exifinterface.media.ExifInterface.ORIENTATION_NORMAL
+                        )) {
+                            androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                            androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                            androidx.exifinterface.media.ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                            else -> 0f
+                        }
+                    }.getOrDefault(0f)
+                    if (rotDeg != 0f) {
+                        val m = android.graphics.Matrix().apply { postRotate(rotDeg) }
+                        val rotated = Bitmap.createBitmap(rawBmp, 0, 0, rawBmp.width, rawBmp.height, m, true)
+                        if (rotated !== rawBmp) rawBmp.recycle()
+                        rotated
+                    } else {
+                        rawBmp
+                    }
+                }.getOrNull()
+            }
+            if (loaded == null) {
+                showBanner("Could not load pose reference photo")
+                return@launch
+            }
+            customPoseRawBitmap?.recycle()
+            customPoseOutlineBitmap?.recycle()
+            customPoseRawBitmap = loaded
+            val useOutline = _state.value.poseEdgeOutline
+            val outline = if (useOutline) withContext(Dispatchers.Default) { buildPoseContourBitmap(loaded) } else null
+            customPoseOutlineBitmap = outline
+            _state.update {
+                it.copy(
+                    activePose = null,
+                    activePoseImage = if (useOutline && outline != null) outline else loaded
+                )
+            }
+            showBanner("Reference pose active — adjust opacity or flip")
+        }
+    }
+
+    private fun buildPoseContourBitmap(src: Bitmap): Bitmap {
+        val w = src.width.coerceAtMost(420)
+        val h = (src.height.toFloat() * w / src.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+        val small = Bitmap.createScaledBitmap(src, w, h, true)
+        val px = IntArray(w * h)
+        small.getPixels(px, 0, w, 0, 0, w, h)
+        if (small !== src) small.recycle()
+
+        val luma = FloatArray(w * h)
+        for (i in px.indices) {
+            val c = px[i]
+            val r = (c ushr 16) and 0xFF
+            val g = (c ushr 8) and 0xFF
+            val b = c and 0xFF
+            luma[i] = 0.299f * r + 0.587f * g + 0.114f * b
+        }
+        val outPx = IntArray(w * h)
+        for (y in 1 until h - 1) {
+            for (x in 1 until w - 1) {
+                val gx = -luma[(y - 1) * w + (x - 1)] + luma[(y - 1) * w + (x + 1)] -
+                    2f * luma[y * w + (x - 1)] + 2f * luma[y * w + (x + 1)] -
+                    luma[(y + 1) * w + (x - 1)] + luma[(y + 1) * w + (x + 1)]
+                val gy = -luma[(y - 1) * w + (x - 1)] - 2f * luma[(y - 1) * w + x] - luma[(y - 1) * w + (x + 1)] +
+                    luma[(y + 1) * w + (x - 1)] + 2f * luma[(y + 1) * w + x] + luma[(y + 1) * w + (x + 1)]
+                val mag = kotlin.math.sqrt(gx * gx + gy * gy)
+                if (mag > 42f) {
+                    val alpha = ((mag - 35f) * 2.1f).toInt().coerceIn(0, 255)
+                    outPx[y * w + x] = (alpha shl 24) or 0x00F5F1E8
+                }
+            }
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(outPx, 0, w, 0, 0, w, h)
+        }
+    }
+
+    /** Moves or resizes the active target frame (from AI Scan or Your Frame) and re-locks tracking. */
+    fun adjustActiveFrame(box: NormalizedBox, relockTracker: Boolean = false) {
+        val current = _state.value.scanResult ?: return
+        val clamped = box.clamped()
+        val updated = current.copy(
+            targetBox = clamped,
+            idealBox = clamped,
+            focusX = clamped.centerX,
+            focusY = clamped.centerY
+        )
+        _state.update {
+            it.copy(
+                scanResult = updated,
+                trackingState = it.trackingState?.copy(activeBox = clamped)
+            )
+        }
+        if (relockTracker) {
+            lockTrackerOnCurrentFrame(clamped)
+        }
+    }
+
+    fun toggleFramePreviewInset() {
+        _state.update { it.copy(showFramePreviewInset = !it.showFramePreviewInset) }
     }
 
     private fun lockTrackerOnCurrentFrame(box: NormalizedBox) {
@@ -2215,6 +2387,29 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
+    fun exportContactSheet(
+        records: List<CapturedPhotoRecord>,
+        options: com.framedmoto.camera.editor.ContactSheetOptions,
+        onDone: (Boolean) -> Unit
+    ) {
+        viewModelScope.launch {
+            val uri = photoRepository.exportContactSheetToGallery(records, options)
+            if (uri != null) showBanner("Contact sheet saved → Pictures/Frame50")
+            onDone(uri != null)
+        }
+    }
+
+    fun createContactSheetShareIntent(
+        records: List<CapturedPhotoRecord>,
+        options: com.framedmoto.camera.editor.ContactSheetOptions,
+        onReady: (android.content.Intent?) -> Unit
+    ) {
+        viewModelScope.launch {
+            val intent = photoRepository.createContactSheetShareIntent(records, options)
+            onReady(intent)
+        }
+    }
+
     private fun pushRecordUndo(previous: CapturedPhotoRecord?) {
         if (previous != null) {
             recordUndoStack.addLast(previous)
@@ -2449,6 +2644,10 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         com.framedmoto.camera.vision.OfflineFrameAi.releaseClients()
         com.framedmoto.camera.editor.PortraitBlurEngine.releaseClient()
         com.framedmoto.camera.editor.NeuralEnhanceEngine.releaseModel()
+        customPoseRawBitmap?.recycle()
+        customPoseOutlineBitmap?.recycle()
+        customPoseRawBitmap = null
+        customPoseOutlineBitmap = null
         cameraController.release()
     }
 }

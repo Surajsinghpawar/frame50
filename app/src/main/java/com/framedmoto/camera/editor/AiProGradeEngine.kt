@@ -108,6 +108,7 @@ object AiProGradeEngine {
         val cleanSh = (adapt.shadows + if (isBacklit || stats.p05 < 0.08f) 0.16f else 0f).coerceIn(-0.08f, 0.46f)
         val cleanRecipe = baseRecipe.copy(
             lookId = "ai_clean",
+            lookStrength = 1f,
             exposure = cleanExp * s,
             contrast = cleanContrast * s,
             highlights = cleanHi * s,
@@ -122,12 +123,21 @@ object AiProGradeEngine {
             shadowTint = 0f,
             highlightTint = (if (hasFaces) 0.04f else if (isSunset) 0.10f else 0f) * s,
             isMonochrome = false,
+            hsl = com.framedmoto.camera.data.HslMixer(),
+            shadowsGrade = com.framedmoto.camera.data.ColorWheelGrade(),
+            midtonesGrade = com.framedmoto.camera.data.ColorWheelGrade(),
+            highlightsGrade = com.framedmoto.camera.data.ColorWheelGrade(),
+            gradingBalance = 0f,
+            curves = com.framedmoto.camera.data.ToneCurves(),
+            calibration = com.framedmoto.camera.data.CameraCalibration(),
             grain = 0f,
             halation = 0f,
             glow = 0f,
             lightLeak = 0f,
+            scratches = 0f,
             vignette = (if (hasFaces || isFood) 0.12f else if (isDoc) 0f else 0.06f) * s,
             dust = 0f,
+            motionBlur = 0f,
             subjectPop = (basePop * s).coerceIn(0f, 0.75f)
         )
 
@@ -140,6 +150,7 @@ object AiProGradeEngine {
         }
         val cineRecipe = baseRecipe.copy(
             lookId = "ai_cine",
+            lookStrength = 1f,
             exposure = (cleanExp - if (isNight) 0.02f else 0.04f).coerceIn(-0.28f, 0.24f) * s,
             contrast = (cleanContrast + 0.14f).coerceIn(0.06f, 0.38f) * s,
             highlights = (cleanHi - 0.10f).coerceIn(-0.46f, 0.0f) * s,
@@ -154,12 +165,21 @@ object AiProGradeEngine {
             shadowTint = (if (isDoc) 0f else -0.20f) * s,
             highlightTint = (if (isDoc) 0f else if (isSunset) 0.22f else 0.16f) * s,
             isMonochrome = false,
+            hsl = com.framedmoto.camera.data.HslMixer(),
+            shadowsGrade = com.framedmoto.camera.data.ColorWheelGrade(),
+            midtonesGrade = com.framedmoto.camera.data.ColorWheelGrade(),
+            highlightsGrade = com.framedmoto.camera.data.ColorWheelGrade(),
+            gradingBalance = 0f,
+            curves = com.framedmoto.camera.data.ToneCurves(),
+            calibration = com.framedmoto.camera.data.CameraCalibration(),
             grain = (if (isDoc) 0f else 0.14f) * s,
             halation = (if (isNight || isSunset || isBacklit) 0.26f else 0.08f) * s,
             glow = (if (isDoc) 0f else if (isNight || isSunset) 0.18f else 0.10f) * s,
             lightLeak = 0f,
+            scratches = 0f,
             vignette = (if (isDoc) 0f else 0.24f) * s,
             dust = 0f,
+            motionBlur = 0f,
             subjectPop = ((basePop + 0.08f) * s).coerceIn(0f, 0.85f).takeIf { !isDoc } ?: 0f
         )
 
@@ -176,6 +196,7 @@ object AiProGradeEngine {
         val sr = stock.recipe
         val filmRecipe = baseRecipe.copy(
             lookId = stock.id,
+            lookStrength = 1f,
             exposure = (sr.exposure * 0.65f + cleanExp * 0.55f).coerceIn(-0.30f, 0.32f) * s,
             contrast = (sr.contrast * 0.75f + cleanContrast * 0.35f).coerceIn(-0.15f, 0.44f) * s,
             highlights = (sr.highlights * 0.75f + cleanHi * 0.35f).coerceIn(-0.46f, 0.16f) * s,
@@ -190,12 +211,21 @@ object AiProGradeEngine {
             shadowTint = sr.shadowTint * s,
             highlightTint = sr.highlightTint * s,
             isMonochrome = sr.isMonochrome && s >= 0.35f,
+            hsl = com.framedmoto.camera.data.HslMixer(),
+            shadowsGrade = com.framedmoto.camera.data.ColorWheelGrade(),
+            midtonesGrade = com.framedmoto.camera.data.ColorWheelGrade(),
+            highlightsGrade = com.framedmoto.camera.data.ColorWheelGrade(),
+            gradingBalance = 0f,
+            curves = com.framedmoto.camera.data.ToneCurves(),
+            calibration = com.framedmoto.camera.data.CameraCalibration(),
             grain = (sr.grain * 0.75f) * s,
             halation = (sr.halation * 0.75f) * s,
             glow = (sr.glow * 0.75f) * s,
             lightLeak = (sr.lightLeak * 0.45f) * s,
+            scratches = (sr.scratches * 0.45f) * s,
             vignette = (sr.vignette * 0.85f) * s,
             dust = (sr.dust * 0.35f) * s,
+            motionBlur = 0f,
             subjectPop = (basePop * 0.8f * s).coerceIn(0f, 0.70f)
         )
 

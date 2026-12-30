@@ -6,6 +6,7 @@ import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
+import com.framedmoto.camera.data.DateStampStyle
 import com.framedmoto.camera.data.EditRecipe
 import com.framedmoto.camera.data.FrameStyle
 import com.framedmoto.camera.data.ShotExifSpecs
@@ -14,7 +15,7 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Renders optional retro LED date stamp and finishing frames:
+ * Renders optional retro LED / quartz 7-segment date stamp and finishing frames:
  * Plain, Gallery White, Archival Paper, Darkroom Black, 35mm Negative Strip,
  * and Specs border displaying exact Motorola Edge 50 Ultra optics + EXIF data.
  */
@@ -27,7 +28,7 @@ object FrameRenderer {
     ): Bitmap {
         // Optional date stamp baked inside bottom-right of the photo itself
         if (recipe.showDateStamp) {
-            drawDateStamp(image, specs.captureTimeMillis)
+            drawDateStamp(image, specs.captureTimeMillis, recipe.dateStampStyle)
         }
 
         return when (recipe.frameStyle) {
@@ -58,11 +59,27 @@ object FrameRenderer {
         }
     }
 
-    private fun drawDateStamp(bmp: Bitmap, timeMillis: Long) {
+    private fun drawDateStamp(bmp: Bitmap, timeMillis: Long, style: DateStampStyle) {
         val canvas = Canvas(bmp)
         val w = bmp.width.toFloat()
         val h = bmp.height.toFloat()
-        val stamp = SimpleDateFormat("''yy MM dd", Locale.US).format(Date(timeMillis))
+        val date = Date(timeMillis)
+
+        if (style == DateStampStyle.QUARTZ_7SEG) {
+            val month = SimpleDateFormat("M", Locale.US).format(date)
+            val day = SimpleDateFormat("dd", Locale.US).format(date)
+            val yr = SimpleDateFormat("yy", Locale.US).format(date)
+            drawQuartz7SegStamp(canvas, w, h, "$month $day '$yr")
+            return
+        }
+
+        val pattern = when (style) {
+            DateStampStyle.CLASSIC_YMD -> "''yy MM dd"
+            DateStampStyle.US_MDY -> "MM/dd/''yy"
+            DateStampStyle.FULL_DOT -> "yyyy.MM.dd"
+            DateStampStyle.QUARTZ_7SEG -> "M dd ''yy"
+        }
+        val stamp = SimpleDateFormat(pattern, Locale.US).format(date)
         val textSize = (w * 0.036f).coerceIn(18f, 110f)
 
         val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -82,6 +99,94 @@ object FrameRenderer {
         val y = h - h * 0.048f
         canvas.drawText(stamp, x, y, glowPaint)
         canvas.drawText(stamp, x, y, mainPaint)
+    }
+
+    /**
+     * Authentic analog camera quartz-date 7-segment LED imprint (e.g., `9 05 '26`)
+     * with orange-red halation bloom and crisp amber core segments.
+     */
+    private fun drawQuartz7SegStamp(canvas: Canvas, w: Float, h: Float, text: String) {
+        val digitH = (w * 0.038f).coerceIn(16f, 96f)
+        val digitW = digitH * 0.56f
+        val gap = digitW * 0.28f
+        val spaceW = digitW * 0.55f
+        val aposW = digitW * 0.28f
+        val stroke = (digitH * 0.12f).coerceAtLeast(1.8f)
+
+        val totalW = text.sumOf { ch ->
+            when (ch) {
+                ' ' -> spaceW.toDouble()
+                '\'' -> aposW.toDouble()
+                else -> digitW.toDouble()
+            }
+        }.toFloat() + gap * (text.length - 1).coerceAtLeast(0)
+
+        var x = w - w * 0.055f - totalW
+        val top = h - h * 0.048f - digitH
+
+        val glowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.argb(145, 255, 72, 18)
+            style = Paint.Style.STROKE
+            strokeWidth = stroke * 1.9f
+            strokeCap = Paint.Cap.ROUND
+            setShadowLayer(digitH * 0.26f, 0f, 0f, Color.rgb(255, 76, 12))
+        }
+        val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.rgb(255, 162, 64)
+            style = Paint.Style.STROKE
+            strokeWidth = stroke * 0.92f
+            strokeCap = Paint.Cap.ROUND
+        }
+
+        val segMap = mapOf(
+            '0' to "abcdef",
+            '1' to "bc",
+            '2' to "abged",
+            '3' to "abgcd",
+            '4' to "fbgc",
+            '5' to "afgcd",
+            '6' to "afgecd",
+            '7' to "abc",
+            '8' to "abcdefg",
+            '9' to "abcdfg"
+        )
+
+        text.forEach { ch ->
+            when (ch) {
+                ' ' -> x += spaceW + gap
+                '\'' -> {
+                    val ax = x + aposW * 0.6f
+                    canvas.drawLine(ax, top + digitH * 0.05f, ax - aposW * 0.28f, top + digitH * 0.28f, glowPaint)
+                    canvas.drawLine(ax, top + digitH * 0.05f, ax - aposW * 0.28f, top + digitH * 0.28f, corePaint)
+                    x += aposW + gap
+                }
+                else -> {
+                    val segs = segMap[ch] ?: ""
+                    val skew = digitH * 0.08f
+                    val x0 = x
+                    val x1 = x + digitW
+                    val ym = top + digitH * 0.5f
+                    val y1 = top + digitH
+                    val pad = stroke * 0.55f
+
+                    fun drawSeg(id: Char) {
+                        val (ax, ay, bx, by) = when (id) {
+                            'a' -> floatArrayOf(x0 + skew + pad, top, x1 + skew - pad, top)
+                            'b' -> floatArrayOf(x1 + skew, top + pad, x1 + skew * 0.5f, ym - pad)
+                            'c' -> floatArrayOf(x1 + skew * 0.5f, ym + pad, x1, y1 - pad)
+                            'd' -> floatArrayOf(x0 + pad, y1, x1 - pad, y1)
+                            'e' -> floatArrayOf(x0 + skew * 0.5f, ym + pad, x0, y1 - pad)
+                            'f' -> floatArrayOf(x0 + skew, top + pad, x0 + skew * 0.5f, ym - pad)
+                            else -> floatArrayOf(x0 + skew * 0.5f + pad, ym, x1 + skew * 0.5f - pad, ym)
+                        }
+                        canvas.drawLine(ax, ay, bx, by, glowPaint)
+                        canvas.drawLine(ax, ay, bx, by, corePaint)
+                    }
+                    segs.forEach(::drawSeg)
+                    x += digitW + gap
+                }
+            }
+        }
     }
 
     private fun addGalleryFrame(

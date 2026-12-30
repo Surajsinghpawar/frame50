@@ -87,6 +87,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.rotate
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -115,6 +116,9 @@ import com.framedmoto.camera.data.VideoResolution
 import com.framedmoto.camera.data.WhiteBalancePreset
 import com.framedmoto.camera.ui.CameraUiState
 import com.framedmoto.camera.ui.components.LiveHistogramCard
+import com.framedmoto.camera.ui.components.ManualControlDial
+import com.framedmoto.camera.ui.components.PoseMannequinRenderer.drawPose
+import com.framedmoto.camera.ui.components.PosePickerSheet
 import com.framedmoto.camera.ui.components.ZoomScrollWheel
 import com.framedmoto.camera.ui.theme.FrameColors
 import com.framedmoto.camera.vision.CompositionScanner
@@ -174,7 +178,13 @@ fun CameraScreen(
     onToggleDrawFrame: () -> Unit,
     onManualFrameDrawn: (NormalizedBox) -> Unit,
     onSelectPose: (PoseGuide?) -> Unit,
+    onPickCustomPose: () -> Unit = {},
+    onClearAllPose: () -> Unit = {},
     onPoseOpacityChange: (Float) -> Unit,
+    onTogglePoseMirror: () -> Unit = {},
+    onTogglePoseEdgeOutline: () -> Unit = {},
+    onAdjustScanFrame: (NormalizedBox, Boolean) -> Unit = { _, _ -> },
+    onToggleFramePreviewInset: () -> Unit = {},
     onSetIso: (Int?) -> Unit,
     onSetShutter: (Long?) -> Unit,
     onSetEvSteps: (Int) -> Unit,
@@ -191,15 +201,52 @@ fun CameraScreen(
 ) {
     val latestZoom by rememberUpdatedState(state.currentZoomRatio)
     val latestIsFront by rememberUpdatedState(state.activeLens?.kind?.isFront == true)
+    val latestScanBox by rememberUpdatedState(state.trackingState?.activeBox ?: state.scanResult?.targetBox)
+    val latestHasScan by rememberUpdatedState(state.scanResult != null)
+    val latestAdjustFrame by rememberUpdatedState(onAdjustScanFrame)
     val haptics = LocalHapticFeedback.current
     val hapticTick: () -> Unit = {
         if (state.settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
     }
     var showProDrawer by remember { mutableStateOf(false) }
-    var showPoseDrawer by remember { mutableStateOf(false) }
+    var showPoseSheet by remember { mutableStateOf(false) }
+    var textureViewInstance by remember { mutableStateOf<TextureView?>(null) }
+    var frameInsetPreview by remember { mutableStateOf<ImageBitmap?>(null) }
     var focusIndicator by remember { mutableStateOf<Offset?>(null) }
     var dragStart by remember { mutableStateOf<Offset?>(null) }
     var dragCurrent by remember { mutableStateOf<Offset?>(null) }
+    var frameDragMode by remember { mutableStateOf<String?>(null) } // "tl","tr","bl","br","move"
+    var frameDragOriginBox by remember { mutableStateOf<NormalizedBox?>(null) }
+    var frameDragAccumX by remember { mutableStateOf(0f) }
+    var frameDragAccumY by remember { mutableStateOf(0f) }
+
+    // Live "What Frame50 Sees" crop preview inset when an active frame is locked
+    LaunchedEffect(state.scanResult != null, state.showFramePreviewInset, state.screen) {
+        if (state.scanResult == null || !state.showFramePreviewInset) {
+            frameInsetPreview = null
+            return@LaunchedEffect
+        }
+        while (true) {
+            val tv = textureViewInstance
+            val box = latestScanBox
+            if (tv != null && tv.isAvailable && box != null && !state.isCapturing) {
+                val raw = runCatching { tv.getBitmap(160, 213) }.getOrNull()
+                if (raw != null) {
+                    val crop = withContext(Dispatchers.Default) {
+                        val l = (box.left * raw.width).toInt().coerceIn(0, (raw.width - 8).coerceAtLeast(0))
+                        val t = (box.top * raw.height).toInt().coerceIn(0, (raw.height - 8).coerceAtLeast(0))
+                        val cw = (box.width * raw.width).toInt().coerceIn(8, (raw.width - l).coerceAtLeast(1))
+                        val ch = (box.height * raw.height).toInt().coerceIn(8, (raw.height - t).coerceAtLeast(1))
+                        val sub = android.graphics.Bitmap.createBitmap(raw, l, t, cw, ch)
+                        if (sub !== raw) raw.recycle()
+                        sub.asImageBitmap()
+                    }
+                    frameInsetPreview = crop
+                }
+            }
+            delay(360L)
+        }
+    }
 
     // Auto-clear tap-to-focus ring after 2.8s so AI crosshair & coach card resume cleanly
     LaunchedEffect(focusIndicator) {
@@ -224,6 +271,7 @@ fun CameraScreen(
         else -> FrameColors.Cream
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -311,6 +359,90 @@ fun CameraScreen(
                     }
                     .pointerInput(state.drawFrameMode) {
                         if (!state.drawFrameMode) {
+                            detectDragGestures(
+                                onDragStart = { start ->
+                                    val box = latestScanBox
+                                    if (!latestHasScan || box == null || size.width <= 0 || size.height <= 0) {
+                                        frameDragMode = null
+                                        return@detectDragGestures
+                                    }
+                                    val nx = start.x / size.width
+                                    val ny = start.y / size.height
+                                    val tolX = (34.dp.toPx() / size.width).coerceIn(0.05f, 0.14f)
+                                    val tolY = (34.dp.toPx() / size.height).coerceIn(0.04f, 0.12f)
+                                    val mode = when {
+                                        hypot(nx - box.left, ny - box.top) <= max(tolX, tolY) -> "tl"
+                                        hypot(nx - box.right, ny - box.top) <= max(tolX, tolY) -> "tr"
+                                        hypot(nx - box.left, ny - box.bottom) <= max(tolX, tolY) -> "bl"
+                                        hypot(nx - box.right, ny - box.bottom) <= max(tolX, tolY) -> "br"
+                                        nx in box.left..box.right && ny in box.top..box.bottom -> "move"
+                                        else -> null
+                                    }
+                                    frameDragMode = mode
+                                    frameDragOriginBox = box
+                                    frameDragAccumX = 0f
+                                    frameDragAccumY = 0f
+                                },
+                                onDrag = { change, dragAmount ->
+                                    val mode = frameDragMode ?: return@detectDragGestures
+                                    val origin = frameDragOriginBox ?: return@detectDragGestures
+                                    if (size.width <= 0 || size.height <= 0) return@detectDragGestures
+                                    change.consume()
+                                    frameDragAccumX += dragAmount.x / size.width
+                                    frameDragAccumY += dragAmount.y / size.height
+                                    val dx = frameDragAccumX
+                                    val dy = frameDragAccumY
+                                    val next = when (mode) {
+                                        "tl" -> NormalizedBox(
+                                            (origin.left + dx).coerceIn(0.02f, origin.right - 0.12f),
+                                            (origin.top + dy).coerceIn(0.02f, origin.bottom - 0.12f),
+                                            origin.right,
+                                            origin.bottom
+                                        )
+                                        "tr" -> NormalizedBox(
+                                            origin.left,
+                                            (origin.top + dy).coerceIn(0.02f, origin.bottom - 0.12f),
+                                            (origin.right + dx).coerceIn(origin.left + 0.12f, 0.98f),
+                                            origin.bottom
+                                        )
+                                        "bl" -> NormalizedBox(
+                                            (origin.left + dx).coerceIn(0.02f, origin.right - 0.12f),
+                                            origin.top,
+                                            origin.right,
+                                            (origin.bottom + dy).coerceIn(origin.top + 0.12f, 0.98f)
+                                        )
+                                        "br" -> NormalizedBox(
+                                            origin.left,
+                                            origin.top,
+                                            (origin.right + dx).coerceIn(origin.left + 0.12f, 0.98f),
+                                            (origin.bottom + dy).coerceIn(origin.top + 0.12f, 0.98f)
+                                        )
+                                        else -> {
+                                            val w = origin.width
+                                            val h = origin.height
+                                            val nl = (origin.left + dx).coerceIn(0.02f, (0.98f - w).coerceAtLeast(0.02f))
+                                            val nt = (origin.top + dy).coerceIn(0.02f, (0.98f - h).coerceAtLeast(0.02f))
+                                            NormalizedBox(nl, nt, nl + w, nt + h)
+                                        }
+                                    }.clamped()
+                                    latestAdjustFrame(next, false)
+                                },
+                                onDragEnd = {
+                                    if (frameDragMode != null) {
+                                        latestScanBox?.let { latestAdjustFrame(it, true) }
+                                    }
+                                    frameDragMode = null
+                                    frameDragOriginBox = null
+                                },
+                                onDragCancel = {
+                                    frameDragMode = null
+                                    frameDragOriginBox = null
+                                }
+                            )
+                        }
+                    }
+                    .pointerInput(state.drawFrameMode) {
+                        if (!state.drawFrameMode) {
                             awaitEachGesture {
                                 do {
                                     val event = awaitPointerEvent()
@@ -331,12 +463,15 @@ fun CameraScreen(
                         TextureView(ctx).apply {
                             surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                                 override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
+                                    textureViewInstance = this@apply
                                     onTextureAttached(this@apply)
                                 }
                                 override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, w: Int, h: Int) {
+                                    textureViewInstance = this@apply
                                     onTextureSizeChanged(this@apply)
                                 }
                                 override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                                    if (textureViewInstance === this@apply) textureViewInstance = null
                                     onTextureDestroyed(st)
                                     return true
                                 }
@@ -358,6 +493,19 @@ fun CameraScreen(
                     }
                 }
 
+                // Custom "Copy a pose" reference image overlay (with opacity & mirror flip)
+                state.activePoseImage?.let { poseImg ->
+                    Image(
+                        bitmap = poseImg.asImageBitmap(),
+                        contentDescription = "Custom pose reference",
+                        contentScale = ContentScale.Fit,
+                        alpha = state.poseOpacity,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer(scaleX = if (state.poseMirrored) -1f else 1f)
+                    )
+                }
+
                 ViewfinderOverlayCanvas(
                     state = state,
                     isAligned = isAligned,
@@ -365,6 +513,79 @@ fun CameraScreen(
                     dragStart = dragStart,
                     dragCurrent = dragCurrent
                 )
+
+                // Live "What Frame50 Sees" cropped target inset (Polaroid card) when frame is locked
+                if (state.scanResult != null && state.showFramePreviewInset) {
+                    frameInsetPreview?.let { cropImg ->
+                        val insetW = if (showProDrawer) 48.dp else 62.dp
+                        val insetH = if (showProDrawer) 56.dp else 74.dp
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            modifier = Modifier
+                                .align(Alignment.TopEnd)
+                                .padding(top = 8.dp, end = 60.dp)
+                                .graphicsLayer(rotationZ = 2.5f)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(Color(0xFFFAF8F3))
+                                .border(1.dp, Color.Black.copy(alpha = 0.25f), RoundedCornerShape(6.dp))
+                                .clickable(onClick = onToggleFramePreviewInset)
+                                .padding(start = 4.dp, end = 4.dp, top = 4.dp, bottom = 5.dp)
+                        ) {
+                            Image(
+                                bitmap = cropImg,
+                                contentDescription = "Target frame preview",
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.size(width = insetW, height = insetH).clip(RoundedCornerShape(3.dp))
+                            )
+                            Spacer(Modifier.height(2.dp))
+                            Text(
+                                "PREVIEW",
+                                color = Color(0xFF2B2A26),
+                                fontSize = if (showProDrawer) 5.5.sp else 6.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.6.sp
+                            )
+                        }
+                    }
+                }
+
+                // Active Pose quick-control badge (opacity / flip / clear)
+                if ((state.activePose != null || state.activePoseImage != null) && state.scanResult == null) {
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(top = 10.dp, end = 56.dp)
+                            .clip(CircleShape)
+                            .background(FrameColors.OverlayDark.copy(alpha = 0.88f))
+                            .border(1.dp, FrameColors.Amber.copy(alpha = 0.65f), CircleShape)
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            state.activePose?.title ?: "Ref Pose",
+                            color = FrameColors.Amber,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            modifier = Modifier.clickable { showPoseSheet = true }
+                        )
+                        Text(
+                            if (state.poseMirrored) "FLIPPED" else "FLIP",
+                            color = FrameColors.Cream,
+                            fontSize = 8.sp,
+                            fontFamily = FontFamily.Monospace,
+                            modifier = Modifier.clickable(onClick = onTogglePoseMirror)
+                        )
+                        Icon(
+                            Icons.Rounded.Close,
+                            contentDescription = "Clear pose",
+                            tint = FrameColors.Muted,
+                            modifier = Modifier.size(13.dp).clickable(onClick = onClearAllPose)
+                        )
+                    }
+                }
 
                 ViewfinderTelemetryOverlay(
                     state = state,
@@ -374,12 +595,12 @@ fun CameraScreen(
 
                 ViewfinderRightRail(
                     state = state,
-                    showPoseDrawer = showPoseDrawer,
+                    showPoseDrawer = showPoseSheet,
                     onToggleSmartGuide = onToggleSmartGuide,
                     onToggleDrawFrame = onToggleDrawFrame,
                     onTogglePoseDrawer = {
-                        showPoseDrawer = !showPoseDrawer
-                        if (showPoseDrawer) showProDrawer = false
+                        showPoseSheet = true
+                        showProDrawer = false
                     },
                     onToggleMacro = onToggleMacro,
                     onToggleAeAfLock = onToggleAeAfLock,
@@ -456,15 +677,6 @@ fun CameraScreen(
             }
         }
 
-        AnimatedVisibility(visible = showPoseDrawer) {
-            PoseDrawer(
-                activePose = state.activePose,
-                poseOpacity = state.poseOpacity,
-                onSelectPose = onSelectPose,
-                onPoseOpacityChange = onPoseOpacityChange
-            )
-        }
-
         AnimatedVisibility(visible = showProDrawer) {
             ProDrawer(
                 state = state,
@@ -532,7 +744,7 @@ fun CameraScreen(
             onToggleProDrawer = {
                 hapticTick()
                 showProDrawer = !showProDrawer
-                if (showProDrawer) showPoseDrawer = false
+                if (showProDrawer) showPoseSheet = false
             },
             onCapture = {
                 if (state.settings.hapticsEnabled) haptics.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -543,6 +755,27 @@ fun CameraScreen(
             onCaptureVideoSnapshot = onCaptureVideoSnapshot,
             onToggleSingleBurst = onToggleSingleBurst
         )
+    }
+
+    if (showPoseSheet) {
+        PosePickerSheet(
+            activePose = state.activePose,
+            hasCustomPoseImage = state.activePoseImage != null,
+            poseOpacity = state.poseOpacity,
+            poseMirrored = state.poseMirrored,
+            poseEdgeOutline = state.poseEdgeOutline,
+            onSelectPose = onSelectPose,
+            onCopyCustomPoseClick = {
+                showPoseSheet = false
+                onPickCustomPose()
+            },
+            onClearAllPose = onClearAllPose,
+            onOpacityChange = onPoseOpacityChange,
+            onToggleMirror = onTogglePoseMirror,
+            onToggleEdgeOutline = onTogglePoseEdgeOutline,
+            onDismiss = { showPoseSheet = false }
+        )
+    }
     }
 }
 
@@ -804,24 +1037,17 @@ private fun ViewfinderOverlayCanvas(
         drawCircle(levelColor, radius = 3.5f, center = Offset(cx, cy))
 
         state.activePose?.let { pose ->
-            val pColor = FrameColors.Cream.copy(alpha = state.poseOpacity)
-            val stroke = Stroke(width = 5f, cap = StrokeCap.Round, pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f)))
-            drawCircle(
-                color = pColor,
-                radius = pose.headRadius * cropW,
-                center = Offset(cropL + pose.headCenter.x * cropW, cropT + pose.headCenter.y * cropH),
-                style = stroke
+            drawPose(
+                pose = pose,
+                left = cropL,
+                top = cropT,
+                width = cropW,
+                height = cropH,
+                opacity = state.poseOpacity,
+                mirrored = state.poseMirrored,
+                forLightCard = false,
+                dashed = true
             )
-            pose.joints.forEach { (a, b) ->
-                drawLine(
-                    color = pColor,
-                    start = Offset(cropL + a.x * cropW, cropT + a.y * cropH),
-                    end = Offset(cropL + b.x * cropW, cropT + b.y * cropH),
-                    strokeWidth = 5f,
-                    cap = StrokeCap.Round,
-                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(12f, 10f))
-                )
-            }
         }
 
         if (dragStart != null && dragCurrent != null) {
@@ -920,6 +1146,13 @@ private fun ViewfinderOverlayCanvas(
             drawLine(c, Offset(r, b), Offset(r - corner, b), sw, StrokeCap.Round)
             drawLine(c, Offset(r, b), Offset(r, b - corner), sw, StrokeCap.Round)
             drawCircle(c, radius = if (isLocked) 5f else 3.5f, center = Offset((l + r) / 2f, (t + b) / 2f))
+            // Subtle resize grip knobs on active locked/custom frame corners
+            if (isLocked) {
+                listOf(Offset(l, t), Offset(r, t), Offset(l, b), Offset(r, b)).forEach { pt ->
+                    drawCircle(FrameColors.Bg.copy(alpha = 0.72f), radius = 10f, center = pt)
+                    drawCircle(c, radius = 6.5f, center = pt)
+                }
+            }
         }
 
         if (activeScan != null && !state.drawFrameMode && focusIndicator == null) {
@@ -1161,12 +1394,12 @@ private fun BoxScope.ViewfinderRightRail(
             onClick = onTogglePoseDrawer,
             modifier = Modifier
                 .size(38.dp)
-                .background(if (state.activePose != null || showPoseDrawer) FrameColors.Amber else Color.Transparent, CircleShape)
+                .background(if (state.activePose != null || state.activePoseImage != null || showPoseDrawer) FrameColors.Amber else Color.Transparent, CircleShape)
         ) {
             Icon(
                 Icons.Rounded.AccessibilityNew,
                 contentDescription = "Pose guides",
-                tint = if (state.activePose != null || showPoseDrawer) FrameColors.Bg else FrameColors.Cream,
+                tint = if (state.activePose != null || state.activePoseImage != null || showPoseDrawer) FrameColors.Bg else FrameColors.Cream,
                 modifier = Modifier.size(19.dp)
             )
         }
@@ -1725,24 +1958,18 @@ private fun ProDrawer(
             )
             Chip(if (state.aeAfLocked) "LOCKED" else "LOCK", state.aeAfLocked) { onToggleAeAfLock() }
         }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("ISO", color = FrameColors.Amber, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(34.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                items(Edge50UltraProfile.isoStopsFor(activeLens)) { (label, value) ->
-                    val selected = (value == -1 && state.isoManual == null) || state.isoManual == value
-                    Chip(label, selected) { onSetIso(if (value == -1) null else value) }
-                }
-            }
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("SS", color = FrameColors.Amber, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(34.dp))
-            LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                items(Edge50UltraProfile.shutterStopsFor(activeLens)) { (label, value) ->
-                    val selected = (value == -1L && state.shutterNsManual == null) || state.shutterNsManual == value
-                    Chip(label, selected) { onSetShutter(if (value == -1L) null else value) }
-                }
-            }
-        }
+        ManualControlDial(
+            activeLens = activeLens,
+            isoManual = state.isoManual,
+            shutterNsManual = state.shutterNsManual,
+            evSteps = state.evSteps,
+            liveIso = state.liveIso,
+            liveShutterNs = state.liveShutterNs,
+            hapticsEnabled = state.settings.hapticsEnabled,
+            onSetIso = onSetIso,
+            onSetShutter = onSetShutter,
+            onSetEvSteps = onSetEvSteps
+        )
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("WB", color = FrameColors.Amber, fontSize = 9.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, modifier = Modifier.width(34.dp))
             LazyRow(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -1750,30 +1977,6 @@ private fun ProDrawer(
                     Chip(wb.label, state.wbPreset == wb) { onSetWhiteBalance(wb) }
                 }
             }
-        }
-        Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-            val evMin = activeLens?.evMin ?: -6
-            val evMax = activeLens?.evMax ?: 6
-            val evStep = activeLens?.evStep ?: (1f / 3f)
-            Text(
-                String.format(Locale.US, "EV %+.1f", state.evSteps * evStep),
-                color = FrameColors.Amber,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.width(60.dp)
-            )
-            Slider(
-                value = state.evSteps.toFloat(),
-                onValueChange = { onSetEvSteps(it.toInt()) },
-                valueRange = evMin.toFloat()..evMax.toFloat(),
-                colors = SliderDefaults.colors(
-                    thumbColor = FrameColors.Amber,
-                    activeTrackColor = FrameColors.Amber,
-                    inactiveTrackColor = FrameColors.SurfaceHigh
-                ),
-                modifier = Modifier.weight(1f)
-            )
         }
         if ((activeLens?.minFocusDistance ?: 0f) > 0f) {
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {

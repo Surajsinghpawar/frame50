@@ -35,6 +35,7 @@ import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Checklist
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.AlertDialog
@@ -66,6 +67,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.framedmoto.camera.data.AiGradeStyle
 import com.framedmoto.camera.data.CapturedPhotoRecord
+import com.framedmoto.camera.data.PhotoRepository
+import com.framedmoto.camera.editor.ContactSheetOptions
+import com.framedmoto.camera.ui.components.ContactSheetExportDialog
 import com.framedmoto.camera.ui.theme.FrameColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -74,6 +78,7 @@ import kotlinx.coroutines.withContext
 @Composable
 fun LibraryScreen(
     records: List<CapturedPhotoRecord>,
+    repository: PhotoRepository,
     onOpenRecord: (CapturedPhotoRecord) -> Unit,
     onImportClick: () -> Unit,
     onBatchExport: (List<CapturedPhotoRecord>, (Int, Int) -> Unit, (Int) -> Unit) -> Unit = { _, _, done -> done(0) },
@@ -82,12 +87,15 @@ fun LibraryScreen(
     copiedRecipeLabel: String? = null,
     onBatchAiGrade: (List<CapturedPhotoRecord>, AiGradeStyle, (Int, Int) -> Unit, (Int) -> Unit) -> Unit = { _, _, _, done -> done(0) },
     onBatchPasteRecipe: (List<CapturedPhotoRecord>, (Int, Int) -> Unit, (Int) -> Unit) -> Unit = { _, _, done -> done(0) },
+    onExportContactSheet: (List<CapturedPhotoRecord>, ContactSheetOptions, (Boolean) -> Unit) -> Unit = { _, _, done -> done(false) },
+    onShareContactSheet: (List<CapturedPhotoRecord>, ContactSheetOptions, (android.content.Intent?) -> Unit) -> Unit = { _, _, done -> done(null) },
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     var selectMode by remember { mutableStateOf(false) }
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
+    var sheetTargetRecords by remember { mutableStateOf<List<CapturedPhotoRecord>?>(null) }
     var isWorking by remember { mutableStateOf(false) }
     var workDone by remember { mutableIntStateOf(0) }
     var workTotal by remember { mutableIntStateOf(0) }
@@ -103,6 +111,7 @@ fun LibraryScreen(
         selectedIds = emptySet()
     }
 
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -191,6 +200,13 @@ fun LibraryScreen(
                     )
                 }
                 if (records.isNotEmpty()) {
+                    IconButton(onClick = { sheetTargetRecords = records.take(9) }) {
+                        Icon(
+                            Icons.Rounded.GridView,
+                            contentDescription = "Print contact sheet",
+                            tint = FrameColors.Mint
+                        )
+                    }
                     IconButton(onClick = { selectMode = true }) {
                         Icon(
                             Icons.Rounded.Checklist,
@@ -358,6 +374,21 @@ fun LibraryScreen(
                     )
                 }
                 Spacer(Modifier.weight(1f))
+                Text(
+                    "SHEET",
+                    color = if (hasSelection) FrameColors.Bg else FrameColors.Muted,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (hasSelection) FrameColors.Cream else FrameColors.SurfaceHigh)
+                        .clickable(enabled = hasSelection) {
+                            sheetTargetRecords = selectedRecords
+                        }
+                        .padding(horizontal = 9.dp, vertical = 4.dp)
+                )
                 if (copiedRecipeLabel != null) {
                     Text(
                         "PASTE $copiedRecipeLabel",
@@ -501,6 +532,22 @@ fun LibraryScreen(
                 }
             }
         )
+    }
+
+    sheetTargetRecords?.let { target ->
+        ContactSheetExportDialog(
+            records = target,
+            repository = repository,
+            onExportSheet = { recs, opts, done ->
+                onExportContactSheet(recs, opts) { ok ->
+                    done(ok)
+                    if (ok && selectMode) exitSelectMode()
+                }
+            },
+            onShareSheet = onShareContactSheet,
+            onDismiss = { sheetTargetRecords = null }
+        )
+    }
     }
 }
 

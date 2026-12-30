@@ -87,6 +87,7 @@ import androidx.compose.ui.unit.sp
 import com.framedmoto.camera.cloud.CloudAiEditor
 import com.framedmoto.camera.data.AspectRatioMode
 import com.framedmoto.camera.data.CapturedPhotoRecord
+import com.framedmoto.camera.data.DateStampStyle
 import com.framedmoto.camera.data.EditRecipe
 import com.framedmoto.camera.data.FrameStyle
 import com.framedmoto.camera.data.PhotoRepository
@@ -103,10 +104,14 @@ import com.framedmoto.camera.editor.PortraitBlurEngine
 import com.framedmoto.camera.editor.SceneEnhanceEngine
 import com.framedmoto.camera.editor.SuperResEngine
 import com.framedmoto.camera.ui.components.BeforeAfterSlider
+import com.framedmoto.camera.ui.components.CalibrationPanel
 import com.framedmoto.camera.ui.components.CloudConsentDialog
+import com.framedmoto.camera.ui.components.ColorGradingWheelsPanel
 import com.framedmoto.camera.ui.components.HistogramData
+import com.framedmoto.camera.ui.components.HslMixerPanel
 import com.framedmoto.camera.ui.components.LiveHistogramCard
 import com.framedmoto.camera.ui.components.ProAnalyzer
+import com.framedmoto.camera.ui.components.ToneCurvesPanel
 import com.framedmoto.camera.ui.theme.FrameColors
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -486,7 +491,11 @@ fun DevelopScreen(
             targetValue = when (activeTab) {
                 LabTab.STUDIO -> 410.dp
                 LabTab.SCENE -> 348.dp
-                else -> 220.dp
+                LabTab.COLOR -> 304.dp
+                LabTab.LOOKS -> 248.dp
+                LabTab.EFFECTS -> 248.dp
+                LabTab.FRAME -> 238.dp
+                else -> 228.dp
             },
             label = "labPanelHeight"
         )
@@ -497,7 +506,7 @@ fun DevelopScreen(
                 .background(FrameColors.Surface)
                 .border(1.dp, FrameColors.Border)
         ) {
-            LabTabBar(activeTab = activeTab, onSelect = { activeTab = it })
+            LabTabBar(activeTab = activeTab, recipe = recipe, onSelect = { activeTab = it })
 
             when (activeTab) {
                 LabTab.SCENE -> SceneTabPanel(
@@ -542,10 +551,14 @@ fun DevelopScreen(
                 )
 
                 LabTab.LOOKS -> LooksTabPanel(
+                    record = record,
+                    sourceBitmap = sourceBitmap,
                     recipe = recipe,
                     activeCubeLut = activeCubeLut,
                     cubeLutStrength = cubeLutStrength,
                     onSelectLook = ::applyRecipeDiscrete,
+                    onLookStrengthLive = ::applySliderLive,
+                    onCommitLookStrength = ::commitSliderDrag,
                     onImportCubeLut = { lutPickerLauncher.launch(arrayOf("*/*")) },
                     onLutStrengthChange = { cubeLutStrength = it },
                     onClearLut = { activeCubeLut = null },
@@ -1173,7 +1186,7 @@ private fun DevelopActionStrip(
 }
 
 @Composable
-private fun LabTabBar(activeTab: LabTab, onSelect: (LabTab) -> Unit) {
+private fun LabTabBar(activeTab: LabTab, recipe: EditRecipe, onSelect: (LabTab) -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1182,19 +1195,38 @@ private fun LabTabBar(activeTab: LabTab, onSelect: (LabTab) -> Unit) {
     ) {
         LabTab.entries.forEach { tab ->
             val selected = tab == activeTab
-            Text(
-                tab.label.uppercase(),
-                color = if (selected) FrameColors.Amber else FrameColors.Muted,
-                fontSize = 10.sp,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                letterSpacing = 0.4.sp,
-                maxLines = 1,
+            val hasEdits = when (tab) {
+                LabTab.LOOKS -> recipe.lookId != "natural"
+                LabTab.LIGHT -> recipe.hasLightEdits
+                LabTab.COLOR -> recipe.hasColorEdits
+                LabTab.EFFECTS -> recipe.hasEffectEdits
+                LabTab.FRAME -> recipe.hasFrameEdits
+                else -> false
+            }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
                 modifier = Modifier
                     .clip(RoundedCornerShape(8.dp))
                     .background(if (selected) FrameColors.SurfaceHigh else Color.Transparent)
                     .clickable { onSelect(tab) }
-                    .padding(horizontal = 7.dp, vertical = 6.dp)
-            )
+                    .padding(horizontal = 7.dp, vertical = 5.dp)
+            ) {
+                Text(
+                    tab.label.uppercase(),
+                    color = if (selected) FrameColors.Amber else FrameColors.Muted,
+                    fontSize = 10.sp,
+                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    letterSpacing = 0.4.sp,
+                    maxLines = 1
+                )
+                Spacer(Modifier.height(2.dp))
+                Box(
+                    modifier = Modifier
+                        .size(if (hasEdits) 4.dp else 0.dp)
+                        .clip(CircleShape)
+                        .background(if (hasEdits) FrameColors.Amber else Color.Transparent)
+                )
+            }
         }
     }
 }
@@ -1550,63 +1582,183 @@ private fun SceneTabPanel(
 
 @Composable
 private fun LooksTabPanel(
+    record: CapturedPhotoRecord,
+    sourceBitmap: Bitmap?,
     recipe: EditRecipe,
     activeCubeLut: CubeLutEngine.CubeLut?,
     cubeLutStrength: Float,
     onSelectLook: (EditRecipe) -> Unit,
+    onLookStrengthLive: (EditRecipe) -> Unit,
+    onCommitLookStrength: () -> Unit,
     onImportCubeLut: () -> Unit,
     onLutStrengthChange: (Float) -> Unit,
     onClearLut: () -> Unit,
     onBakeLutCopy: () -> Unit
 ) {
-    Column(modifier = Modifier.fillMaxWidth()) {
+    var lookThumbs by remember(record.id) { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
+    var showStrengthSlider by remember(record.id) { mutableStateOf(true) }
+
+    LaunchedEffect(sourceBitmap) {
+        val src = sourceBitmap ?: return@LaunchedEffect
+        val generated = withContext(Dispatchers.Default) {
+            val maxE = 148
+            val scale = minOf(1f, maxE.toFloat() / maxOf(src.width, src.height))
+            val mini = Bitmap.createScaledBitmap(
+                src,
+                (src.width * scale).toInt().coerceAtLeast(1),
+                (src.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+            try {
+                val map = linkedMapOf<String, Bitmap>()
+                FilmPresets.all.forEach { look ->
+                    val r = look.recipe.copy(frameStyle = FrameStyle.PLAIN, showDateStamp = false, aspectCrop = null)
+                    map[look.id] = FilmLabEngine.render(mini, r, record.specs, isPreview = true)
+                }
+                map
+            } finally {
+                if (!mini.isRecycled) mini.recycle()
+            }
+        }
+        val old = lookThumbs
+        lookThumbs = generated
+        old.values.distinct().forEach { if (!it.isRecycled && it !in generated.values) it.recycle() }
+    }
+    DisposableEffect(record.id, "lookThumbs") {
+        onDispose {
+            lookThumbs.values.distinct().forEach { if (!it.isRecycled) it.recycle() }
+        }
+    }
+
+    val activeLook = remember(recipe.lookId) { FilmPresets.all.firstOrNull { it.id == recipe.lookId } }
+    val showLookTune = showStrengthSlider && activeLook != null && activeLook.id != "natural"
+
+    Column(modifier = Modifier.fillMaxSize()) {
         LazyRow(
             contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+            horizontalArrangement = Arrangement.spacedBy(9.dp)
         ) {
             item {
                 Column(
                     modifier = Modifier
-                        .width(82.dp)
+                        .width(76.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (activeCubeLut != null) FrameColors.Amber.copy(alpha = 0.16f) else FrameColors.Bg)
                         .border(1.dp, if (activeCubeLut != null) FrameColors.Amber else FrameColors.Border, RoundedCornerShape(12.dp))
                         .clickable(onClick = onImportCubeLut)
-                        .padding(10.dp),
+                        .padding(6.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Icon(Icons.Rounded.Download, contentDescription = "Import .cube LUT", tint = FrameColors.Amber, modifier = Modifier.size(28.dp))
-                    Spacer(Modifier.height(6.dp))
-                    Text(".CUBE", color = FrameColors.Amber, fontSize = 11.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                    Text(activeCubeLut?.title?.take(8) ?: "Import LUT", color = FrameColors.Muted, fontSize = 9.sp, maxLines = 1)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(68.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(FrameColors.SurfaceHigh),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Download, contentDescription = "Import .cube LUT", tint = FrameColors.Amber, modifier = Modifier.size(26.dp))
+                    }
+                    Spacer(Modifier.height(5.dp))
+                    Text(".CUBE", color = FrameColors.Amber, fontSize = 10.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+                    Text(activeCubeLut?.title?.take(8) ?: "Import", color = FrameColors.Muted, fontSize = 8.sp, maxLines = 1)
                 }
             }
-            items(FilmPresets.all) { look ->
+            items(FilmPresets.all, key = { it.id }) { look ->
                 val selected = recipe.lookId == look.id
+                val thumb = lookThumbs[look.id]
                 Column(
                     modifier = Modifier
-                        .width(88.dp)
+                        .width(78.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (selected) FrameColors.SurfaceHigh else FrameColors.Bg)
                         .border(if (selected) 2.dp else 1.dp, if (selected) FrameColors.Amber else FrameColors.Border, RoundedCornerShape(12.dp))
                         .clickable {
-                            onSelectLook(
-                                look.recipe.copy(
-                                    frameStyle = recipe.frameStyle,
-                                    showDateStamp = recipe.showDateStamp,
-                                    aspectCrop = recipe.aspectCrop,
-                                    seed = recipe.seed
-                                )
-                            )
+                            if (selected && look.id != "natural") {
+                                showStrengthSlider = !showStrengthSlider
+                            } else {
+                                showStrengthSlider = true
+                                onSelectLook(FilmPresets.scaleRecipe(look, recipe, strength = 1f))
+                            }
                         }
-                        .padding(10.dp),
+                        .padding(4.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    Box(modifier = Modifier.size(34.dp).background(Color(look.accentHex), CircleShape))
-                    Spacer(Modifier.height(8.dp))
-                    Text(look.name, color = FrameColors.Cream, fontSize = 12.sp, fontWeight = FontWeight.Bold)
-                    Text(look.subtitle, color = FrameColors.Muted, fontSize = 9.sp, maxLines = 1)
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(68.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(Color(look.accentHex).copy(alpha = 0.25f)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (thumb != null && !thumb.isRecycled) {
+                            Image(
+                                bitmap = thumb.asImageBitmap(),
+                                contentDescription = look.name,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        } else {
+                            Box(modifier = Modifier.size(28.dp).background(Color(look.accentHex), CircleShape))
+                        }
+                        if (selected && look.id != "natural") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.32f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Rounded.Tune,
+                                    contentDescription = "Tune preset strength",
+                                    tint = FrameColors.Cream,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        look.name,
+                        color = if (selected) FrameColors.Amber else FrameColors.Cream,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                    Text(look.subtitle, color = FrameColors.Muted, fontSize = 7.5.sp, maxLines = 1)
                 }
+            }
+        }
+        if (showLookTune) {
+            Row(
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    "${activeLook.name} ${(recipe.lookStrength * 100).toInt()}%",
+                    color = FrameColors.Amber,
+                    fontSize = 9.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.width(88.dp),
+                    maxLines = 1
+                )
+                Slider(
+                    value = recipe.lookStrength,
+                    onValueChange = { nextStrength ->
+                        onLookStrengthLive(FilmPresets.scaleRecipe(activeLook, recipe, nextStrength))
+                    },
+                    onValueChangeFinished = onCommitLookStrength,
+                    valueRange = 0f..1f,
+                    colors = SliderDefaults.colors(
+                        thumbColor = FrameColors.Amber,
+                        activeTrackColor = FrameColors.Amber,
+                        inactiveTrackColor = FrameColors.SurfaceHigh
+                    ),
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
         if (activeCubeLut != null) {
@@ -1678,6 +1830,14 @@ private fun LightTabPanel(
     }
 }
 
+private enum class ColorSubTab(val label: String) {
+    BASIC("Basic"),
+    HSL("HSL"),
+    GRADING("Grading"),
+    CURVES("Curves"),
+    CALIB("Calib")
+}
+
 @Composable
 private fun ColorTabPanel(
     recipe: EditRecipe,
@@ -1685,32 +1845,111 @@ private fun ColorTabPanel(
     onCommit: () -> Unit,
     onToggleMono: () -> Unit
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .verticalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 4.dp)
-    ) {
-        LabSlider("Saturation", recipe.saturation, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(saturation = it)) }
-        LabSlider("Vibrance", recipe.vibrance, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(vibrance = it)) }
-        LabSlider("Shadow Tone", recipe.shadowTint, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(shadowTint = it)) }
-        LabSlider("Highlight Tone", recipe.highlightTint, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(highlightTint = it)) }
+    var subTab by remember { mutableStateOf(ColorSubTab.BASIC) }
+
+    Column(modifier = Modifier.fillMaxSize()) {
         Row(
-            modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 5.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            Text("Black & White Silver Mix", color = FrameColors.Cream, fontSize = 12.sp)
-            Text(
-                if (recipe.isMonochrome) "ON" else "OFF",
-                color = if (recipe.isMonochrome) FrameColors.Bg else FrameColors.Cream,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.Bold,
+            ColorSubTab.entries.forEach { st ->
+                val sel = st == subTab
+                val hasEdit = when (st) {
+                    ColorSubTab.BASIC -> recipe.saturation != 0f || recipe.vibrance != 0f || recipe.shadowTint != 0f || recipe.highlightTint != 0f || recipe.isMonochrome
+                    ColorSubTab.HSL -> !recipe.hsl.isNeutral
+                    ColorSubTab.GRADING -> recipe.hasColorGrading
+                    ColorSubTab.CURVES -> !recipe.curves.isNeutral
+                    ColorSubTab.CALIB -> !recipe.calibration.isNeutral
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .clip(CircleShape)
+                        .background(if (sel) FrameColors.Amber else FrameColors.SurfaceHigh)
+                        .border(0.8.dp, if (sel) FrameColors.Amber else FrameColors.Border, CircleShape)
+                        .clickable { subTab = st }
+                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    if (hasEdit) {
+                        Box(
+                            modifier = Modifier
+                                .size(4.5.dp)
+                                .clip(CircleShape)
+                                .background(if (sel) FrameColors.Bg else FrameColors.Mint)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                    }
+                    Text(
+                        st.label.uppercase(),
+                        color = if (sel) FrameColors.Bg else FrameColors.Cream,
+                        fontSize = 9.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        when (subTab) {
+            ColorSubTab.BASIC -> Column(
                 modifier = Modifier
-                    .background(if (recipe.isMonochrome) FrameColors.Amber else FrameColors.SurfaceHigh, RoundedCornerShape(8.dp))
-                    .clickable(onClick = onToggleMono)
-                    .padding(horizontal = 14.dp, vertical = 5.dp)
-            )
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp)
+            ) {
+                LabSlider("Saturation", recipe.saturation, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(saturation = it)) }
+                LabSlider("Vibrance", recipe.vibrance, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(vibrance = it)) }
+                LabSlider("Shadow Tone", recipe.shadowTint, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(shadowTint = it)) }
+                LabSlider("Highlight Tone", recipe.highlightTint, -1f..1f, onFinished = onCommit) { onLive(recipe.copy(highlightTint = it)) }
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("Black & White Silver Mix", color = FrameColors.Cream, fontSize = 12.sp)
+                    Text(
+                        if (recipe.isMonochrome) "ON" else "OFF",
+                        color = if (recipe.isMonochrome) FrameColors.Bg else FrameColors.Cream,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .background(if (recipe.isMonochrome) FrameColors.Amber else FrameColors.SurfaceHigh, RoundedCornerShape(8.dp))
+                            .clickable(onClick = onToggleMono)
+                            .padding(horizontal = 14.dp, vertical = 5.dp)
+                    )
+                }
+            }
+            ColorSubTab.HSL -> Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                HslMixerPanel(
+                    hsl = recipe.hsl,
+                    onLive = { onLive(recipe.copy(hsl = it)) },
+                    onCommit = onCommit
+                )
+            }
+            ColorSubTab.GRADING -> Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                ColorGradingWheelsPanel(
+                    recipe = recipe,
+                    onLive = onLive,
+                    onCommit = onCommit
+                )
+            }
+            ColorSubTab.CURVES -> Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                ToneCurvesPanel(
+                    curves = recipe.curves,
+                    onLive = { onLive(recipe.copy(curves = it)) },
+                    onCommit = onCommit
+                )
+            }
+            ColorSubTab.CALIB -> Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                CalibrationPanel(
+                    cal = recipe.calibration,
+                    onLive = { onLive(recipe.copy(calibration = it)) },
+                    onCommit = onCommit
+                )
+            }
         }
     }
 }
@@ -1727,12 +1966,53 @@ private fun EffectsTabPanel(
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp, vertical = 4.dp)
     ) {
-        LabSlider("Halation (Red Bloom)", recipe.halation, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(halation = it)) }
         LabSlider("Film Grain", recipe.grain, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(grain = it)) }
+        LabSlider("Halation", recipe.halation, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(halation = it)) }
         LabSlider("Glow", recipe.glow, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(glow = it)) }
         LabSlider("Light Leak", recipe.lightLeak, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(lightLeak = it)) }
-        LabSlider("Vignette", recipe.vignette, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(vignette = it)) }
+        LabSlider("Scratches", recipe.scratches, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(scratches = it)) }
         LabSlider("Dust Specks", recipe.dust, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(dust = it)) }
+        LabSlider("Motion Blur", recipe.motionBlur, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(motionBlur = it)) }
+        if (recipe.motionBlur > 0.02f) {
+            LabSlider(
+                label = "Motion Angle",
+                value = recipe.motionAngleDeg,
+                range = 0f..180f,
+                onFinished = onCommit,
+                valueFormat = { "${it.toInt()}°" }
+            ) {
+                onLive(recipe.copy(motionAngleDeg = it))
+            }
+        }
+        LabSlider("Vignette", recipe.vignette, 0f..1f, onFinished = onCommit) { onLive(recipe.copy(vignette = it)) }
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "Pattern seed #${recipe.seed}",
+                color = FrameColors.Muted,
+                fontSize = 9.5.sp,
+                fontFamily = FontFamily.Monospace
+            )
+            Text(
+                "SHUFFLE PATTERN",
+                color = FrameColors.Amber,
+                fontSize = 9.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(FrameColors.Amber.copy(alpha = 0.14f))
+                    .border(0.8.dp, FrameColors.Amber.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                    .clickable {
+                        onLive(recipe.copy(seed = recipe.seed + 17))
+                        onCommit()
+                    }
+                    .padding(horizontal = 10.dp, vertical = 5.dp)
+            )
+        }
     }
 }
 
@@ -1745,6 +2025,7 @@ private fun FrameTabPanel(
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 14.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
@@ -1807,6 +2088,27 @@ private fun FrameTabPanel(
                             .background(if (active) FrameColors.Cream else FrameColors.SurfaceHigh, RoundedCornerShape(6.dp))
                             .clickable { onChange(recipe.copy(aspectCrop = if (active) null else mode)) }
                             .padding(horizontal = 8.dp, vertical = 6.dp)
+                    )
+                }
+            }
+        }
+
+        if (recipe.showDateStamp) {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                items(DateStampStyle.entries) { ds ->
+                    val sel = recipe.dateStampStyle == ds
+                    Text(
+                        "${ds.label} · ${ds.preview}",
+                        color = if (sel) FrameColors.Bg else FrameColors.Amber,
+                        fontSize = 9.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (sel) FrameColors.Amber else FrameColors.SurfaceHigh)
+                            .border(0.8.dp, FrameColors.Amber.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                            .clickable { onChange(recipe.copy(dateStampStyle = ds)) }
+                            .padding(horizontal = 10.dp, vertical = 6.dp)
                     )
                 }
             }
@@ -2093,6 +2395,7 @@ private fun LabSlider(
     value: Float,
     range: ClosedFloatingPointRange<Float>,
     onFinished: (() -> Unit)? = null,
+    valueFormat: ((Float) -> String)? = null,
     onChange: (Float) -> Unit
 ) {
     Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -2110,7 +2413,7 @@ private fun LabSlider(
             modifier = Modifier.weight(1f)
         )
         Text(
-            String.format(Locale.US, "%+.2f", value),
+            valueFormat?.invoke(value) ?: String.format(Locale.US, "%+.2f", value),
             color = FrameColors.Muted,
             fontSize = 10.sp,
             fontFamily = FontFamily.Monospace,
