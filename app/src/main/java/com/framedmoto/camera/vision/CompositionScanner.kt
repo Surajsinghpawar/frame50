@@ -49,12 +49,7 @@ object CompositionScanner {
         minZoom: Float = 0.5f,
         maxZoom: Float = 10.0f
     ): ScanResult = withContext(Dispatchers.Default) {
-        if (useCloudAi && geminiApiKey.isNotBlank()) {
-            val cloud = runCatching {
-                scanWithGemini(frame, effectiveLensKind(currentLens, currentZoomRatio), geminiApiKey.trim())
-            }.getOrNull()
-            if (cloud != null) return@withContext cloud
-        }
+        // Strictly offline composition scan — legacy user API-key cloud Vision path removed.
         scanLiveAdvanced(frame, currentLens, currentZoomRatio, captureMode, minZoom, maxZoom)
             ?: scanOnDevice(frame, currentLens, currentZoomRatio, captureMode, minZoom, maxZoom)
     }

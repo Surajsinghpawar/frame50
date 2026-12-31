@@ -101,7 +101,9 @@ import com.framedmoto.camera.data.PortraitLighting
 import com.framedmoto.camera.data.SceneAnalysis
 import com.framedmoto.camera.data.SceneTag
 import com.framedmoto.camera.editor.AiProGradeEngine
+import com.framedmoto.camera.editor.BlinkFixEngine
 import com.framedmoto.camera.editor.CubeLutEngine
+import com.framedmoto.camera.editor.DepthPortraitPipeline
 import com.framedmoto.camera.editor.FilmLabEngine
 import com.framedmoto.camera.editor.FilmPresets
 import com.framedmoto.camera.editor.FilmShaderRenderer
@@ -113,6 +115,7 @@ import com.framedmoto.camera.editor.SuperResEngine
 import com.framedmoto.camera.ui.components.BeforeAfterSlider
 import com.framedmoto.camera.ui.components.CalibrationPanel
 import com.framedmoto.camera.ui.components.CloudConsentDialog
+import com.framedmoto.camera.ui.components.DepthPortraitSheet
 import com.framedmoto.camera.ui.components.ColorGradingWheelsPanel
 import com.framedmoto.camera.ui.components.HistogramData
 import com.framedmoto.camera.ui.components.HslMixerPanel
@@ -182,7 +185,10 @@ fun DevelopScreen(
     var labHistogram by remember { mutableStateOf<HistogramData?>(null) }
     var labPeaking by remember { mutableStateOf<Bitmap?>(null) }
     var activeCubeLut by remember { mutableStateOf<CubeLutEngine.CubeLut?>(null) }
-    var cubeLutStrength by remember { mutableFloatStateOf(0.85f) }
+    var cubeLutStrength by remember { mutableFloatStateOf(0.60f) }
+    val activeLutStripBitmap = remember(activeCubeLut) {
+        activeCubeLut?.let { CubeLutEngine.to2dStripBitmap(it) }
+    }
 
     val lutPickerLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -218,11 +224,12 @@ fun DevelopScreen(
     var portraitLighting by remember { mutableStateOf(PortraitLighting.NATURAL) }
     var neuralStrength by remember { mutableFloatStateOf(0.70f) }
     var showCloudConsentDialog by remember { mutableStateOf(false) }
+    var showDepthPortraitSheet by remember { mutableStateOf(false) }
 
     var sceneAnalysis by remember(record.id) { mutableStateOf<SceneAnalysis?>(null) }
     var rawStats by remember(record.id) { mutableStateOf<SceneEnhanceEngine.RawStats?>(null) }
     var selectedSceneTags by remember(record.id) { mutableStateOf<List<SceneTag>>(emptyList()) }
-    var sceneStrength by remember(record.id) { mutableFloatStateOf(if (autoSceneEnhanceEnabled) 0.72f else 0f) }
+    var sceneStrength by remember(record.id) { mutableFloatStateOf(if (autoSceneEnhanceEnabled) 0.60f else 0f) }
     var isAnalyzingScene by remember(record.id) { mutableStateOf(false) }
 
     var undoStack by remember(record.id) { mutableStateOf<List<LabSnapshot>>(emptyList()) }
@@ -330,6 +337,15 @@ fun DevelopScreen(
         isAnalyzingScene = false
     }
 
+    val useGpuLutPreview = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+        !splitCompareEnabled &&
+        activeLutStripBitmap != null &&
+        activeCubeLut != null &&
+        !showLabHistogram &&
+        !showLabPeaking &&
+        recipe.aspectCrop == null &&
+        recipe.isDefaultEdits &&
+        (activeTab != LabTab.SCENE || sceneStrength <= 0.01f)
     val useGpuLivePreview = android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
         !splitCompareEnabled &&
         activeTab != LabTab.SCENE &&
@@ -339,10 +355,10 @@ fun DevelopScreen(
         recipe.aspectCrop == null &&
         FilmShaderRenderer.canUseGpuPreview(recipe)
 
-    LaunchedEffect(sourceBitmap, recipe, sceneAnalysis, aiSubjectMask, selectedSceneTags, sceneStrength, activeTab, activeCubeLut, cubeLutStrength, useGpuLivePreview) {
+    LaunchedEffect(sourceBitmap, recipe, sceneAnalysis, aiSubjectMask, selectedSceneTags, sceneStrength, activeTab, activeCubeLut, cubeLutStrength, useGpuLivePreview, useGpuLutPreview) {
         val src = sourceBitmap ?: return@LaunchedEffect
-        if (useGpuLivePreview) {
-            // Instant 60 fps zero-copy AGSL GPU RenderEffect preview!
+        if (useGpuLivePreview || useGpuLutPreview) {
+            // Instant 60 fps zero-copy AGSL GPU RenderEffect preview (film look OR 3D .cube LUT)!
             previewBitmap = src
             isRendering = false
             return@LaunchedEffect
@@ -466,6 +482,9 @@ fun DevelopScreen(
             previewBitmap = previewBitmap,
             splitCompareEnabled = splitCompareEnabled,
             gpuRecipe = if (useGpuLivePreview) recipe else null,
+            gpuLutStrip = if (useGpuLutPreview) activeLutStripBitmap else null,
+            gpuLutSize = activeCubeLut?.size ?: 0,
+            gpuLutStrength = cubeLutStrength,
             isRendering = isRendering,
             isProcessingStudio = isProcessingStudio,
             studioLabel = studioLabel,
@@ -560,6 +579,13 @@ fun DevelopScreen(
                         recipe = gradeRecipe
                         sceneStrength = 0f
                     },
+                    activeCubeLut = activeCubeLut,
+                    cubeLutStrength = cubeLutStrength,
+                    onSelectBundledLut = { lut, strength ->
+                        activeCubeLut = lut
+                        cubeLutStrength = strength
+                    },
+                    onLutStrengthChange = { cubeLutStrength = it },
                     onUpdateProGradeLive = { gradeRecipe ->
                         if (dragStartSnapshot == null) dragStartSnapshot = currentSnapshot()
                         recipe = gradeRecipe
@@ -663,6 +689,7 @@ fun DevelopScreen(
                     onMergeTopFrames = onMergeTopFrames,
                     onOpenSettings = onOpenSettings,
                     onRequestCloudConsent = { showCloudConsentDialog = true },
+                    onOpenDepthStudio = { showDepthPortraitSheet = true },
                     onStudioState = { busy, lbl, prog ->
                         isProcessingStudio = busy
                         studioLabel = lbl
@@ -672,6 +699,30 @@ fun DevelopScreen(
                 )
             }
         }
+    }
+
+    if (showDepthPortraitSheet && sourceBitmap != null) {
+        DepthPortraitSheet(
+            sourceBitmap = sourceBitmap!!,
+            initialFStop = 2.0f,
+            onDismiss = { showDepthPortraitSheet = false },
+            onSave = { bmp, fVal ->
+                showDepthPortraitSheet = false
+                scope.launch {
+                    isProcessingStudio = true
+                    studioLabel = "Saving Depth Portrait…"
+                    studioProgress = -1f
+                    try {
+                        val tag = "DEPTH-f${String.format(java.util.Locale.US, "%.1f", fVal)}"
+                        val newRec = repository.saveDerivedEditAsNewRecord(record, bmp, tag)
+                        onDerivedRecordCreated(newRec, "Saved Depth Portrait ($tag)")
+                    } finally {
+                        bmp.recycle()
+                        isProcessingStudio = false
+                    }
+                }
+            }
+        )
     }
 
     if (showCloudConsentDialog) {
@@ -832,6 +883,9 @@ private fun DevelopPreviewArea(
     previewBitmap: Bitmap?,
     splitCompareEnabled: Boolean,
     gpuRecipe: EditRecipe? = null,
+    gpuLutStrip: Bitmap? = null,
+    gpuLutSize: Int = 0,
+    gpuLutStrength: Float = 0.60f,
     isRendering: Boolean,
     isProcessingStudio: Boolean,
     studioLabel: String,
@@ -908,10 +962,16 @@ private fun DevelopPreviewArea(
                         scaleY = zoomScale
                         translationX = panX
                         translationY = panY
-                        renderEffect = if (gpuRecipe != null && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-                            runCatching {
-                                FilmShaderRenderer.buildRenderEffect(gpuRecipe, size.width, size.height).asComposeRenderEffect()
-                            }.getOrNull()
+                        renderEffect = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                            when {
+                                gpuLutStrip != null && gpuLutSize >= 2 -> runCatching {
+                                    FilmShaderRenderer.buildLutRenderEffect(gpuLutStrip, gpuLutSize, gpuLutStrength).asComposeRenderEffect()
+                                }.getOrNull()
+                                gpuRecipe != null -> runCatching {
+                                    FilmShaderRenderer.buildRenderEffect(gpuRecipe, size.width, size.height).asComposeRenderEffect()
+                                }.getOrNull()
+                                else -> null
+                            }
                         } else null
                     }
             ) {
@@ -1291,7 +1351,11 @@ private fun SceneTabPanel(
     onSceneStrengthLive: (Float) -> Unit,
     onCommitSliderDrag: () -> Unit,
     onStudioState: (Boolean, String, Float) -> Unit,
-    onDerivedRecordCreated: (CapturedPhotoRecord, String) -> Unit
+    onDerivedRecordCreated: (CapturedPhotoRecord, String) -> Unit,
+    activeCubeLut: CubeLutEngine.CubeLut? = null,
+    cubeLutStrength: Float = 0.60f,
+    onSelectBundledLut: (CubeLutEngine.CubeLut?, Float) -> Unit = { _, _ -> },
+    onLutStrengthChange: (Float) -> Unit = {}
 ) {
     var aiGradeStrength by remember(record.id) { mutableFloatStateOf(0.85f) }
     val aiGrades = remember(sceneAnalysis, rawStats, selectedSceneTags, aiGradeStrength, recipe.frameStyle, recipe.showDateStamp, recipe.aspectCrop, recipe.seed) {
@@ -1567,6 +1631,75 @@ private fun SceneTabPanel(
         }
 
         LabSlider("Enhance Strength", sceneStrength, 0f..1.0f, onFinished = onCommitSliderDrag, onChange = onSceneStrengthLive)
+
+        // Bundled CC0 3D .cube LUTs per scene (2-3 primary + 3 alternatives, GPU-accelerated, default 60%)
+        val lutPlan = remember(selectedSceneTags) { CubeLutEngine.sceneLutRecommendations(selectedSceneTags) }
+        Text(
+            "SCENE .CUBE LUTS (GPU · 60% DEFAULT)",
+            color = FrameColors.Amber,
+            fontSize = 9.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold
+        )
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            item {
+                val isOrig = activeCubeLut == null
+                Text(
+                    "Original",
+                    color = if (isOrig) FrameColors.Bg else FrameColors.Cream,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (isOrig) FrameColors.Cream else FrameColors.SurfaceHigh)
+                        .clickable { onSelectBundledLut(null, 0.60f) }
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                )
+            }
+            items(lutPlan.primary) { entry ->
+                val active = activeCubeLut?.title?.equals(entry.label, ignoreCase = true) == true ||
+                    activeCubeLut?.title == entry.assetFile.removeSuffix(".cube")
+                Text(
+                    "★ ${entry.label}",
+                    color = if (active) FrameColors.Bg else FrameColors.Amber,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (active) FrameColors.Amber else FrameColors.SurfaceHigh)
+                        .border(0.7.dp, FrameColors.Amber.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                        .clickable {
+                            CubeLutEngine.loadFromAssets(context, entry.assetFile).onSuccess { lut ->
+                                onSelectBundledLut(lut, 0.60f)
+                            }
+                        }
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                )
+            }
+            items(lutPlan.alternatives) { entry ->
+                val active = activeCubeLut?.title?.equals(entry.label, ignoreCase = true) == true
+                Text(
+                    entry.label,
+                    color = if (active) FrameColors.Bg else FrameColors.Cream,
+                    fontSize = 9.sp,
+                    fontFamily = FontFamily.Monospace,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(if (active) FrameColors.Mint else FrameColors.SurfaceHigh)
+                        .clickable {
+                            CubeLutEngine.loadFromAssets(context, entry.assetFile).onSuccess { lut ->
+                                onSelectBundledLut(lut, 0.60f)
+                            }
+                        }
+                        .padding(horizontal = 9.dp, vertical = 5.dp)
+                )
+            }
+        }
+        if (activeCubeLut != null) {
+            LabSlider("${activeCubeLut.title} LUT", cubeLutStrength, 0f..1.0f, onFinished = {}, onChange = onLutStrengthChange)
+        }
 
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             StudioActionButton(
@@ -2269,8 +2402,13 @@ private fun StudioTabPanel(
     onMergeTopFrames: ((String, Float) -> Unit, (Boolean, String?) -> Unit) -> Unit,
     onOpenSettings: () -> Unit,
     onRequestCloudConsent: () -> Unit,
+    onOpenDepthStudio: () -> Unit = {},
     onStudioState: (Boolean, String, Float) -> Unit,
-    onDerivedRecordCreated: (CapturedPhotoRecord, String) -> Unit
+    onDerivedRecordCreated: (CapturedPhotoRecord, String) -> Unit,
+    activeCubeLut: CubeLutEngine.CubeLut? = null,
+    cubeLutStrength: Float = 0.60f,
+    onSelectBundledLut: (CubeLutEngine.CubeLut?, Float) -> Unit = { _, _ -> },
+    onLutStrengthChange: (Float) -> Unit = {}
 ) {
     val canMergeHdr = record.burstFrames.size >= 2
     Column(
@@ -2325,6 +2463,60 @@ private fun StudioTabPanel(
                         } finally {
                             src?.recycle()
                             out?.recycle()
+                            onStudioState(false, "", -1f)
+                        }
+                    }
+                }
+            )
+        }
+
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            StudioActionButton(
+                icon = Icons.Rounded.BlurOn,
+                title = "DEPTH STUDIO",
+                subtitle = "Depth V2 + MODNet",
+                enabled = !isProcessingStudio,
+                highlight = true,
+                accent = true,
+                modifier = Modifier.weight(1f),
+                onClick = onOpenDepthStudio
+            )
+            StudioActionButton(
+                icon = Icons.Rounded.AutoAwesome,
+                title = "BLINK FIX",
+                subtitle = if (canMergeHdr) "Repair burst eyes" else "Burst only",
+                enabled = canMergeHdr && !isProcessingStudio,
+                highlight = canMergeHdr,
+                modifier = Modifier.weight(1f),
+                onClick = {
+                    scope.launch {
+                        onStudioState(true, "Checking burst for closed eyes…", -1f)
+                        try {
+                            val targetBmp = withContext(Dispatchers.IO) {
+                                repository.loadScaledBitmap(record.originalPath, maxEdge = 1600)
+                            }
+                            if (targetBmp == null) {
+                                Toast.makeText(context, "Could not load original", Toast.LENGTH_SHORT).show()
+                                return@launch
+                            }
+                            val donors = withContext(Dispatchers.IO) {
+                                record.burstFrames.filter { it.filePath != record.originalPath }.take(4).mapNotNull {
+                                    repository.loadScaledBitmap(it.filePath, maxEdge = 1600)
+                                }
+                            }
+                            val res = BlinkFixEngine.fixClosedEyes(targetBmp, donors)
+                            donors.forEach { if (!it.isRecycled) it.recycle() }
+                            if (res.eyesFixedCount > 0) {
+                                val newRec = repository.saveDerivedEditAsNewRecord(record, res.bitmap, "BLINKFIX")
+                                onDerivedRecordCreated(newRec, res.statusMessage)
+                            } else {
+                                Toast.makeText(context, res.statusMessage, Toast.LENGTH_SHORT).show()
+                            }
+                            if (res.bitmap !== targetBmp && !res.bitmap.isRecycled) res.bitmap.recycle()
+                            if (!targetBmp.isRecycled) targetBmp.recycle()
+                        } catch (t: Throwable) {
+                            Toast.makeText(context, "Blink fix failed: ${t.message}", Toast.LENGTH_SHORT).show()
+                        } finally {
                             onStudioState(false, "", -1f)
                         }
                     }

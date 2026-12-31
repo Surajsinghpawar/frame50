@@ -1,15 +1,116 @@
 package com.framedmoto.camera.editor
 
+import android.content.Context
 import android.graphics.Bitmap
+import com.framedmoto.camera.data.SceneTag
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlin.math.floor
 
 /**
- * Lightweight parser and trilinear 3D LUT applier for standard Adobe/DaVinci `.cube` files.
- * Enables importing real film stock LUTs (Kodak 2383, Fuji Eterna, Portra, etc.) offline in Film Lab.
+ * Lightweight parser, bundled scene preset catalog, GPU 2D-strip packer, and trilinear 3D LUT
+ * applier for standard Adobe/DaVinci `.cube` files.
  */
 object CubeLutEngine {
+
+    data class BundledLutEntry(
+        val assetFile: String,
+        val label: String
+    )
+
+    data class SceneLutPlan(
+        val primary: List<BundledLutEntry>,
+        val alternatives: List<BundledLutEntry>
+    )
+
+    private val LUT_CLEAN = BundledLutEntry("clean_neutral.cube", "Clean")
+    private val LUT_KODAK_WARM = BundledLutEntry("kodak_warm.cube", "Warm Port")
+    private val LUT_SILK_SKIN = BundledLutEntry("silk_skin.cube", "Silk Skin")
+    private val LUT_SOFT_PASTEL = BundledLutEntry("soft_pastel.cube", "Pastel")
+    private val LUT_AMBER_GROUP = BundledLutEntry("amber_group.cube", "Gathering")
+    private val LUT_LUSH_NATURE = BundledLutEntry("lush_nature.cube", "Lush")
+    private val LUT_CRISP_ALPINE = BundledLutEntry("crisp_alpine.cube", "Alpine")
+    private val LUT_GOLDEN_HOUR = BundledLutEntry("golden_hour.cube", "Golden")
+    private val LUT_SUNSET_EMBER = BundledLutEntry("sunset_ember.cube", "Ember")
+    private val LUT_SAVORY_FOOD = BundledLutEntry("savory_food.cube", "Savory")
+    private val LUT_MOODY_CAFE = BundledLutEntry("moody_cafe.cube", "Cafe")
+    private val LUT_NIGHT_TEAL = BundledLutEntry("night_teal.cube", "Night Teal")
+    private val LUT_CLEAN_NIGHT = BundledLutEntry("clean_night.cube", "Clear Night")
+    private val LUT_INDOOR_CLEAN = BundledLutEntry("indoor_clean.cube", "Indoor")
+    private val LUT_DOC_CRISP = BundledLutEntry("doc_crisp.cube", "Doc Crisp")
+    private val LUT_MACRO_VIVID = BundledLutEntry("macro_vivid.cube", "Macro")
+    private val LUT_ACTION_PUNCH = BundledLutEntry("action_punch.cube", "Punch")
+    private val LUT_BW_SILVER = BundledLutEntry("bw_silver.cube", "Silver BW")
+
+    private val ALL_LUT_ENTRIES = listOf(
+        LUT_CLEAN, LUT_KODAK_WARM, LUT_SILK_SKIN, LUT_SOFT_PASTEL, LUT_AMBER_GROUP,
+        LUT_LUSH_NATURE, LUT_CRISP_ALPINE, LUT_GOLDEN_HOUR, LUT_SUNSET_EMBER, LUT_SAVORY_FOOD,
+        LUT_MOODY_CAFE, LUT_NIGHT_TEAL, LUT_CLEAN_NIGHT, LUT_INDOOR_CLEAN, LUT_DOC_CRISP,
+        LUT_MACRO_VIVID, LUT_ACTION_PUNCH, LUT_BW_SILVER
+    )
+
+    /** Returns 2-3 CC0 `.cube` LUTs tailored for the detected scene tags + 3 alternatives. */
+    fun sceneLutRecommendations(tags: List<SceneTag>): SceneLutPlan {
+        val top = tags.firstOrNull() ?: SceneTag.OTHER
+        val primary = when (top) {
+            SceneTag.PORTRAIT -> listOf(LUT_KODAK_WARM, LUT_SILK_SKIN, LUT_SOFT_PASTEL)
+            SceneTag.GROUP -> listOf(LUT_AMBER_GROUP, LUT_KODAK_WARM, LUT_CLEAN)
+            SceneTag.PETS_KIDS -> listOf(LUT_KODAK_WARM, LUT_SOFT_PASTEL, LUT_MACRO_VIVID)
+            SceneTag.LANDSCAPE -> listOf(LUT_LUSH_NATURE, LUT_CRISP_ALPINE, LUT_GOLDEN_HOUR)
+            SceneTag.FOOD -> listOf(LUT_SAVORY_FOOD, LUT_MOODY_CAFE, LUT_GOLDEN_HOUR)
+            SceneTag.NIGHT -> listOf(LUT_NIGHT_TEAL, LUT_CLEAN_NIGHT, LUT_BW_SILVER)
+            SceneTag.INDOOR_LOW_LIGHT -> listOf(LUT_INDOOR_CLEAN, LUT_MOODY_CAFE, LUT_CLEAN_NIGHT)
+            SceneTag.SUNSET -> listOf(LUT_GOLDEN_HOUR, LUT_SUNSET_EMBER, LUT_MOODY_CAFE)
+            SceneTag.BACKLIT -> listOf(LUT_GOLDEN_HOUR, LUT_SOFT_PASTEL, LUT_CLEAN)
+            SceneTag.DOCUMENT -> listOf(LUT_DOC_CRISP, LUT_BW_SILVER, LUT_CLEAN)
+            SceneTag.CLOSE_UP -> listOf(LUT_MACRO_VIVID, LUT_SILK_SKIN, LUT_GOLDEN_HOUR)
+            SceneTag.ACTION -> listOf(LUT_ACTION_PUNCH, LUT_CRISP_ALPINE, LUT_BW_SILVER)
+            SceneTag.OTHER -> listOf(LUT_CLEAN, LUT_GOLDEN_HOUR, LUT_BW_SILVER)
+        }
+        val alternatives = ALL_LUT_ENTRIES.filter { it !in primary }.take(3)
+        return SceneLutPlan(primary = primary, alternatives = alternatives)
+    }
+
+    private val assetCache = mutableMapOf<String, CubeLut>()
+
+    fun loadFromAssets(context: Context, assetFile: String): Result<CubeLut> = runCatching {
+        synchronized(assetCache) {
+            assetCache[assetFile]?.let { return@runCatching it }
+        }
+        val text = context.assets.open("luts/$assetFile").bufferedReader().use { it.readText() }
+        val parsed = parse(text, assetFile.removeSuffix(".cube")).getOrThrow()
+        synchronized(assetCache) { assetCache[assetFile] = parsed }
+        parsed
+    }
+
+    /** Packs an N×N×N 3D LUT into a `(N*N) × N` ARGB_8888 2D horizontal strip for GPU AGSL shaders. */
+    fun to2dStripBitmap(lut: CubeLut): Bitmap {
+        val n = lut.size
+        val w = n * n
+        val h = n
+        val px = IntArray(w * h)
+        val data = lut.data
+        val strideG = n * 3
+        val strideB = n * n * 3
+        for (b in 0 until n) {
+            val baseX = b * n
+            val offB = b * strideB
+            for (g in 0 until n) {
+                val offG = offB + g * strideG
+                val rowOff = g * w + baseX
+                for (r in 0 until n) {
+                    val idx = offG + r * 3
+                    val ri = (data[idx] * 255f).toInt().coerceIn(0, 255)
+                    val gi = (data[idx + 1] * 255f).toInt().coerceIn(0, 255)
+                    val bi = (data[idx + 2] * 255f).toInt().coerceIn(0, 255)
+                    px[rowOff + r] = (0xFF shl 24) or (ri shl 16) or (gi shl 8) or bi
+                }
+            }
+        }
+        return Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(px, 0, w, 0, 0, w, h)
+        }
+    }
 
     data class CubeLut(
         val title: String,

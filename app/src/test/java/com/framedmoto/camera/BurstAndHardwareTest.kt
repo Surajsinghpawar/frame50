@@ -107,4 +107,42 @@ class BurstAndHardwareTest {
         assertEquals(72, Edge50UltraProfile.equivalentFocalMm(3.0f, isFront = false))
         assertEquals(21, Edge50UltraProfile.equivalentFocalMm(1.0f, isFront = true))
     }
+
+    @Test
+    fun memorySafeBurstLimitRespectsAvailableRamAndRawDefault8() {
+        assertEquals(8, com.framedmoto.camera.data.AppSettings().rawBurstFrameCount)
+        assertEquals(15, com.framedmoto.camera.data.AppSettings().burstFrameCount)
+
+        // Tight RAM (300 MB free -> 80 MB usable -> 28 MB RAW = min 3 frames)
+        val tightRaw = com.framedmoto.camera.camera.Camera2Controller.computeMemorySafeBurstLimit(
+            requested = 8, isRaw = true, availableMemBytes = 300L * 1024 * 1024, approxFrameBytes = 28L * 1024 * 1024
+        )
+        assertEquals(3, tightRaw)
+
+        // Plentiful RAM (2 GB free -> allows full 50 JPEG frames)
+        val ampleJpeg = com.framedmoto.camera.camera.Camera2Controller.computeMemorySafeBurstLimit(
+            requested = 50, isRaw = false, availableMemBytes = 2048L * 1024 * 1024, approxFrameBytes = 8L * 1024 * 1024
+        )
+        assertEquals(50, ampleJpeg)
+    }
+
+    @Test
+    fun depthPortraitTapSelectRefocusAndBrushMaskWorkDeterministically() {
+        val w = 10; val h = 10
+        val depth = FloatArray(w * h) { idx ->
+            val x = idx % w; val y = idx / w
+            if (x in 3..6 && y in 3..6) 0.90f else 0.20f
+        }
+        assertTrue(com.framedmoto.camera.editor.DepthPortraitPipeline.sampleDepthAt(depth, w, h, 0.5f, 0.5f) > 0.8f)
+        assertTrue(com.framedmoto.camera.editor.DepthPortraitPipeline.sampleDepthAt(depth, w, h, 0.05f, 0.05f) < 0.3f)
+
+        val objMask = com.framedmoto.camera.editor.DepthPortraitPipeline.buildObjectMaskFromDepthTap(depth, w, h, 0.5f, 0.5f, 0.15f)
+        assertTrue(objMask[5 * w + 5] > 0.8f)
+        assertEquals(0f, objMask[0], 0.01f)
+
+        com.framedmoto.camera.editor.DepthPortraitPipeline.applyBrushStroke(objMask, w, h, 0.0f, 0.0f, 0.20f, addToKeep = true)
+        assertTrue(objMask[0] > 0.4f)
+        com.framedmoto.camera.editor.DepthPortraitPipeline.applyBrushStroke(objMask, w, h, 0.5f, 0.5f, 0.20f, addToKeep = false)
+        assertTrue(objMask[5 * w + 5] < 0.4f)
+    }
 }

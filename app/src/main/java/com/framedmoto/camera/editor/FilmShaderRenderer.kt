@@ -1,9 +1,12 @@
 package com.framedmoto.camera.editor
 
+import android.graphics.Bitmap
+import android.graphics.BitmapShader
 import android.graphics.ColorMatrix
 import android.graphics.ColorMatrixColorFilter
 import android.graphics.RenderEffect
 import android.graphics.RuntimeShader
+import android.graphics.Shader
 import android.os.Build
 import android.view.TextureView
 import androidx.annotation.RequiresApi
@@ -119,6 +122,45 @@ object FilmShaderRenderer {
             return half4(col.r, col.g, col.b, src.a);
         }
     """
+
+    private const val AGSL_LUT3D_SHADER = """
+        uniform shader inputImage;
+        uniform shader lutStrip;
+        uniform float lutSize;
+        uniform float mixAmt;
+
+        half4 sampleSlice(float r, float g, float bSlice, float maxIdx) {
+            float x = bSlice * lutSize + r * maxIdx + 0.5;
+            float y = g * maxIdx + 0.5;
+            return lutStrip.eval(float2(x, y));
+        }
+
+        half4 main(float2 coord) {
+            half4 src = inputImage.eval(coord);
+            float3 col = clamp(float3(src.r, src.g, src.b), 0.0, 1.0);
+            float maxIdx = lutSize - 1.0;
+            float bScaled = col.b * maxIdx;
+            float b0 = floor(bScaled);
+            float b1 = min(b0 + 1.0, maxIdx);
+            float bf = bScaled - b0;
+            half4 c0 = sampleSlice(col.r, col.g, b0, maxIdx);
+            half4 c1 = sampleSlice(col.r, col.g, b1, maxIdx);
+            float3 graded = mix(float3(c0.r, c0.g, c0.b), float3(c1.r, c1.g, c1.b), bf);
+            float3 outCol = mix(col, graded, clamp(mixAmt, 0.0, 1.0));
+            return half4(outCol.r, outCol.g, outCol.b, src.a);
+        }
+    """
+
+    /** Builds an API 33+ AGSL GPU 3D LUT RenderEffect using a horizontal `(N*N) × N` strip bitmap. */
+    @RequiresApi(Build.VERSION_CODES.TIRAMISU)
+    fun buildLutRenderEffect(lutStrip: Bitmap, lutSize: Int, strength: Float): RenderEffect {
+        val shader = RuntimeShader(AGSL_LUT3D_SHADER)
+        val stripShader = BitmapShader(lutStrip, Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+        shader.setInputShader("lutStrip", stripShader)
+        shader.setFloatUniform("lutSize", lutSize.coerceIn(2, 65).toFloat())
+        shader.setFloatUniform("mixAmt", strength.coerceIn(0f, 1f))
+        return RenderEffect.createRuntimeShaderEffect(shader, "inputImage")
+    }
 
     /** True when the recipe can be rendered 100% accurately via our live GPU AGSL shader. */
     fun canUseGpuPreview(recipe: EditRecipe): Boolean {

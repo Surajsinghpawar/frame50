@@ -598,6 +598,7 @@ data class AppSettings(
     val autoOpenDevelop: Boolean = false,
     val hapticsEnabled: Boolean = true,
     val burstFrameCount: Int = 15,
+    val rawBurstFrameCount: Int = 8,
     val cloudAiEditEnabled: Boolean = false,
     val qualityMode: CaptureQualityMode = CaptureQualityMode.QUALITY,
     val exposureBracketHdrEnabled: Boolean = false,
@@ -605,6 +606,7 @@ data class AppSettings(
     val multiFrameSuperResZoomEnabled: Boolean = false,
     val autoSceneEnhanceEnabled: Boolean = true,
     val shakeAndLowLightWarningsEnabled: Boolean = true,
+    val blinkFixEnabled: Boolean = false,
     val autoOfflineSceneSuggestEnabled: Boolean = true,
     val singleShotMode: Boolean = false,
     val autoOpenBurstPicker: Boolean = false,
@@ -613,5 +615,6 @@ data class AppSettings(
 ) {
     companion object {
         val BURST_OPTIONS = listOf(10, 15, 20, 30, 50)
+        val RAW_BURST_OPTIONS = listOf(4, 6, 8, 10, 12)
     }
 }

@@ -79,6 +79,17 @@ class Camera2Controller(private val context: Context) {
     @Volatile private var openGeneration: Int = 0
     @Volatile private var activeIsUltraHdr: Boolean = false
     @Volatile private var activeHasRawStream: Boolean = false
+    @Volatile private var sessionPinnedPhysicalId: String? = null
+    @Volatile private var disablePhysicalPinForSession: Boolean = false
+    @Volatile var teleFallbackActive: Boolean = false
+        private set
+    @Volatile var teleFallbackReason: String? = null
+        private set
+    @Volatile var lastActivePhysicalCameraId: String? = null
+        private set
+    private var teleFallbackBadSinceMs: Long = 0L
+    private var teleFallbackGoodSinceMs: Long = 0L
+    private var lastMacroHintAtMs: Long = 0L
 
     // Cached camera capability tables (populated once per opened camera, avoids per-request scans)
     private var cachedSupportsZsl: Boolean = false
@@ -172,6 +183,8 @@ class Camera2Controller(private val context: Context) {
     var onZoomChanged: ((Float) -> Unit)? = null
     var onError: ((String) -> Unit)? = null
     var onModeFallback: ((CaptureMode, String) -> Unit)? = null
+    var onActivePhysicalChanged: ((String?) -> Unit)? = null
+    var onLensRoutingNotice: ((String?) -> Unit)? = null
 
     data class CapturedFrame(
         val jpegBytes: ByteArray,
@@ -719,6 +732,18 @@ class Camera2Controller(private val context: Context) {
 
         resolvedLenses = ordered
         capabilityReport = reportList
+        // Log per-lens capability matrix for device verification (Ultra HDR / ZSL / Night / RAW / min focus)
+        ordered.forEach { l ->
+            val minCm = if (l.minFocusDistance > 0f) String.format(Locale.US, "%.1fcm", 100f / l.minFocusDistance) else "n/a"
+            val caps = reportList.firstOrNull { it.cameraId == (l.physicalCameraId ?: l.cameraId) }
+            Log.i(
+                tag,
+                "LENS MATRIX ${l.kind.name} id=${l.cameraId} phys=${l.physicalCameraId ?: "-"} " +
+                    "zoom=${l.zoomRatio}x ois=${l.supportsOis} raw=${l.supportsRaw} " +
+                    "zsl=${caps?.supportsZsl ?: false} uhdr=${caps?.ultraHdrJpegR ?: "n/a"} " +
+                    "night=${caps?.extensions?.contains("Night") ?: false} minFocus=$minCm"
+            )
+        }
     }
 
     fun lensForKind(kind: LensKind): ResolvedLens? {
@@ -1057,6 +1082,13 @@ class Camera2Controller(private val context: Context) {
         activeCharacteristics = chars
         cacheActiveCharacteristics(chars)
         activeIsUltraHdr = useUltraHdr
+        disablePhysicalPinForSession = false
+        if (lens.kind != LensKind.TELEPHOTO) {
+            teleFallbackActive = false
+            teleFallbackReason = null
+            teleFallbackBadSinceMs = 0L
+            teleFallbackGoodSinceMs = 0L
+        }
 
         configureOutputReaders(lens, chars, surfaceTexture, previewWidth, previewHeight, useUltraHdr, wantRawStream)
 
@@ -1122,6 +1154,13 @@ class Camera2Controller(private val context: Context) {
             override fun onConfigureFailed(session: CameraCaptureSession) {
                 if (gen != openGeneration) return
                 when {
+                    // Retry without explicit physicalCameraId pinning if HAL rejects it
+                    sessionPinnedPhysicalId != null -> {
+                        Log.w(tag, "Session rejected physical pin $sessionPinnedPhysicalId; retrying logical zoom routing")
+                        disablePhysicalPinForSession = true
+                        sessionPinnedPhysicalId = null
+                        createSession(camera, gen)
+                    }
                     // Drop optional YUV analysis stream first so RAW / UHDR never fails
                     analysisReader != null -> {
                         Log.w(tag, "Session rejected with YUV analysis stream; retrying without it")
@@ -1157,7 +1196,25 @@ class Camera2Controller(private val context: Context) {
         }
 
         try {
-            val outputConfigs = surfaces.map { OutputConfiguration(it) }
+            val active = activeLens
+            val logicalPinId = when {
+                disablePhysicalPinForSession || active == null -> null
+                activeIsUltraHdr || activeHasRawStream -> null
+                active.kind == LensKind.TELEPHOTO && !teleFallbackActive && !active.physicalCameraId.isNullOrBlank() -> active.physicalCameraId
+                active.kind == LensKind.TELEPHOTO && teleFallbackActive -> resolvedLenses.firstOrNull { it.kind == LensKind.WIDE }?.physicalCameraId
+                else -> null
+            }
+            val outputConfigs = surfaces.map { s ->
+                OutputConfiguration(s).apply {
+                    if (logicalPinId != null) {
+                        runCatching { setPhysicalCameraId(logicalPinId) }
+                    }
+                }
+            }
+            sessionPinnedPhysicalId = logicalPinId
+            if (logicalPinId != null) {
+                Log.i(tag, "Routing logical ID ${camera.id} streams -> physical ID $logicalPinId (teleFallback=$teleFallbackActive)")
+            }
             val sessionConfig = SessionConfiguration(
                 SessionConfiguration.SESSION_REGULAR,
                 outputConfigs,
@@ -1185,6 +1242,14 @@ class Camera2Controller(private val context: Context) {
                     result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastObservedIso = it }
                     result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastObservedShutterNs = it }
                     result.get(CaptureResult.LENS_FOCUS_DISTANCE)?.let { if (it >= 0f) lastObservedFocusDist = it }
+                    result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { phys ->
+                        if (phys != lastActivePhysicalCameraId) {
+                            lastActivePhysicalCameraId = phys
+                            onActivePhysicalChanged?.invoke(phys)
+                            Log.i(tag, "Active physical camera verified: id=$phys (zoom=${String.format(Locale.US, "%.2f", digitalZoomRatio)}x)")
+                        }
+                    }
+                    evaluateSmartLensRouting()
                     runCatching { vendorKeyLuxIdx?.let { k -> result.get(k)?.let { lastLuxIdx = it } } }
                     runCatching { vendorKeyHdrTriggered?.let { k -> result.get(k)?.let { lastHdrTriggered = it.toInt() != 0 } } }
                     runCatching { vendorKeyThermalLevel?.let { k -> result.get(k)?.let { lastThermalLevel = it.toInt() } } }
@@ -1213,8 +1278,73 @@ class Camera2Controller(private val context: Context) {
         val minZ = range?.lower ?: 0.5f
         val maxZ = range?.upper ?: 20.0f
         digitalZoomRatio = zoom.coerceIn(minZ, maxZ)
+        // If preview was pinned to physical ID 5 and user zoomed outside 3x range, reopen unpinned logical session
+        val pinned = sessionPinnedPhysicalId
+        val wideId = resolvedLenses.firstOrNull { it.kind == LensKind.WIDE }?.physicalCameraId
+        val teleId = resolvedLenses.firstOrNull { it.kind == LensKind.TELEPHOTO }?.physicalCameraId
+        if (pinned != null && ((pinned == teleId && digitalZoomRatio < 2.55f) || (pinned == wideId && digitalZoomRatio < 2.55f))) {
+            val lens = activeLens
+            val st = previewSurfaceTexture
+            val cam = cameraDevice
+            if (lens != null && st != null && cam != null) {
+                disablePhysicalPinForSession = true
+                sessionPinnedPhysicalId = null
+                createSession(cam, openGeneration)
+            }
+        }
         applyRepeatingRequest()
         onZoomChanged?.invoke(digitalZoomRatio)
+    }
+
+    private fun evaluateSmartLensRouting() {
+        val lens = activeLens ?: return
+        if (lens.kind.isFront || isVideoRecording || burstActive || nightActive) return
+        val nowMs = System.currentTimeMillis()
+        val focusDiopters = lastObservedFocusDist
+        val onTeleRange = digitalZoomRatio in 2.65f..6.5f && lens.kind == LensKind.TELEPHOTO
+
+        if (onTeleRange) {
+            val lowLight = lastObservedIso >= 2400 || (lastLuxIdx != null && lastLuxIdx!! >= 430f)
+            val tooClose = focusDiopters >= 4.0f // 4.0 diopters = 25 cm
+            val shouldFallback = lowLight || tooClose
+            if (shouldFallback && !teleFallbackActive) {
+                if (teleFallbackBadSinceMs == 0L) teleFallbackBadSinceMs = nowMs
+                teleFallbackGoodSinceMs = 0L
+                if (nowMs - teleFallbackBadSinceMs >= 1400L) {
+                    val reason = if (tooClose) "3× under 25 cm — using main crop" else "3× low light — using main crop"
+                    teleFallbackActive = true
+                    teleFallbackReason = reason
+                    Log.i(tag, "Telephoto fallback engaged: $reason (iso=$lastObservedIso, diopters=$focusDiopters)")
+                    onLensRoutingNotice?.invoke(reason)
+                    val cam = cameraDevice
+                    if (cam != null && !disablePhysicalPinForSession) {
+                        createSession(cam, openGeneration)
+                    }
+                }
+            } else if (!shouldFallback && teleFallbackActive) {
+                if (teleFallbackGoodSinceMs == 0L) teleFallbackGoodSinceMs = nowMs
+                teleFallbackBadSinceMs = 0L
+                if (nowMs - teleFallbackGoodSinceMs >= 3000L) {
+                    teleFallbackActive = false
+                    teleFallbackReason = null
+                    Log.i(tag, "Telephoto fallback cleared — returning to physical 3× sensor")
+                    onLensRoutingNotice?.invoke(null)
+                    val cam = cameraDevice
+                    if (cam != null && !disablePhysicalPinForSession) {
+                        createSession(cam, openGeneration)
+                    }
+                }
+            } else {
+                teleFallbackBadSinceMs = 0L
+                teleFallbackGoodSinceMs = 0L
+            }
+        } else if (digitalZoomRatio in 0.85f..1.35f && focusDiopters >= 5.5f && focusDistanceManual == null) {
+            // Macro hint (< 18 cm) on main wide lens -> ultrawide macro gives closer sharp focus
+            if (nowMs - lastMacroHintAtMs >= 8000L) {
+                lastMacroHintAtMs = nowMs
+                onLensRoutingNotice?.invoke("Macro (<18 cm) — tap 0.5× UW")
+            }
+        }
     }
 
     /**
@@ -1436,6 +1566,11 @@ class Camera2Controller(private val context: Context) {
                     pendingCaptureResult = result
                     result.get(CaptureResult.SENSOR_SENSITIVITY)?.let { lastObservedIso = it }
                     result.get(CaptureResult.SENSOR_EXPOSURE_TIME)?.let { lastObservedShutterNs = it }
+                    result.get(CaptureResult.LOGICAL_MULTI_CAMERA_ACTIVE_PHYSICAL_ID)?.let { phys ->
+                        lastActivePhysicalCameraId = phys
+                        onActivePhysicalChanged?.invoke(phys)
+                        Log.i(tag, "Still capture physical lens verified: id=$phys zoom=${String.format(Locale.US, "%.2f", pendingCaptureZoom)}x")
+                    }
                     maybeWritePendingDng()
                     maybeFinalizeCapture()
                 }
@@ -1900,11 +2035,25 @@ class Camera2Controller(private val context: Context) {
             burstLockedFocusDist = if (lens.minFocusDistance > 0f) {
                 lastObservedFocusDist.coerceIn(0f, lens.minFocusDistance)
             } else null
-            burstTotalRequested = totalCount.coerceIn(1, 50)
+            val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? android.app.ActivityManager
+            val memInfo = android.app.ActivityManager.MemoryInfo()
+            am?.getMemoryInfo(memInfo)
+            val availBytes = memInfo.availMem.takeIf { it > 0L } ?: (512L * 1024L * 1024L)
+            val approxFrameBytes = if (activeHasRawStream) 28L * 1024L * 1024L else 8L * 1024L * 1024L
+            val memCap = computeMemorySafeBurstLimit(
+                requested = totalCount,
+                isRaw = activeHasRawStream,
+                availableMemBytes = availBytes,
+                approxFrameBytes = approxFrameBytes
+            )
+            burstTotalRequested = memCap
             burstTotalCaptured = 0
             burstChunkExpected = 0
             burstChunkReceived = 0
             burstMaxKeep = maxKeep.coerceIn(1, 5)
+            if (memCap < totalCount) {
+                Log.w(tag, "BURST memory cap: req=$totalCount -> capped=$memCap (avail=${availBytes / (1024 * 1024)}MB, raw=$activeHasRawStream)")
+            }
             synchronized(burstTopLock) {
                 burstTopList.forEach { it.tempFile.delete() }
                 burstTopList.clear()
@@ -2694,6 +2843,8 @@ class Camera2Controller(private val context: Context) {
         captureSession = null
         activeIsUltraHdr = false
         activeHasRawStream = false
+        sessionPinnedPhysicalId = null
+        lastActivePhysicalCameraId = null
         runCatching { cameraDevice?.close() }
         cameraDevice = null
         runCatching { jpegReader?.close() }
@@ -2717,5 +2868,27 @@ class Camera2Controller(private val context: Context) {
         stopBackgroundThread()
         sessionExecutor.shutdownNow()
         burstIoExecutor.shutdownNow()
+    }
+
+    companion object {
+        /**
+         * Pure RAM-safe burst frame limiter exposed for JVM unit testing.
+         * Reserves 220 MB headroom for OS/Compose/ML Kit/Camera2 buffers so bursts
+         * never OOM even when the user selects 50 frames.
+         */
+        fun computeMemorySafeBurstLimit(
+            requested: Int,
+            isRaw: Boolean,
+            availableMemBytes: Long,
+            approxFrameBytes: Long
+        ): Int {
+            val minFrames = if (isRaw) 3 else 5
+            val maxFrames = if (isRaw) 12 else 50
+            val headroom = 220L * 1024L * 1024L
+            val usable = (availableMemBytes - headroom).coerceAtLeast(0L)
+            val safePerFrame = approxFrameBytes.coerceAtLeast(2L * 1024L * 1024L)
+            val maxByRam = (usable / safePerFrame).toInt().coerceAtLeast(minFrames)
+            return requested.coerceIn(minFrames, maxFrames).coerceAtMost(maxByRam)
+        }
     }
 }

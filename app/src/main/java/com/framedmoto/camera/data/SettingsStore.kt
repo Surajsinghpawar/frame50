@@ -14,6 +14,8 @@ class SettingsStore(context: Context) {
             .getOrDefault(CaptureQualityMode.QUALITY)
         val rawBurst = prefs.getInt("burst_frame_count", 15)
         val validBurst = if (rawBurst in AppSettings.BURST_OPTIONS) rawBurst else 15
+        val rawBurstRaw = prefs.getInt("raw_burst_frame_count", 8)
+        val validRawBurst = if (rawBurstRaw in AppSettings.RAW_BURST_OPTIONS) rawBurstRaw else 8
         val gradeStyleName = prefs.getString("auto_ai_grade_style", AiGradeStyle.CLEAN_PRO.name)
         val gradeStyle = runCatching { AiGradeStyle.valueOf(gradeStyleName ?: "") }
             .getOrDefault(AiGradeStyle.CLEAN_PRO)
@@ -26,6 +28,7 @@ class SettingsStore(context: Context) {
             autoOpenDevelop = prefs.getBoolean("auto_open_develop", false),
             hapticsEnabled = prefs.getBoolean("haptics", true),
             burstFrameCount = validBurst,
+            rawBurstFrameCount = validRawBurst,
             cloudAiEditEnabled = prefs.getBoolean("cloud_ai_edit_enabled", false),
             qualityMode = quality,
             exposureBracketHdrEnabled = prefs.getBoolean("adv_bracket_hdr", false),
@@ -33,6 +36,7 @@ class SettingsStore(context: Context) {
             multiFrameSuperResZoomEnabled = prefs.getBoolean("adv_mf_sr_zoom", false),
             autoSceneEnhanceEnabled = prefs.getBoolean("adv_scene_enhance", true),
             shakeAndLowLightWarningsEnabled = prefs.getBoolean("adv_warnings", true),
+            blinkFixEnabled = prefs.getBoolean("adv_blink_fix", false),
             autoOfflineSceneSuggestEnabled = prefs.getBoolean("auto_offline_suggest", true),
             singleShotMode = prefs.getBoolean("single_shot_mode", false),
             autoOpenBurstPicker = prefs.getBoolean("auto_open_burst_picker", false),
@@ -51,6 +55,7 @@ class SettingsStore(context: Context) {
             .putBoolean("auto_open_develop", settings.autoOpenDevelop)
             .putBoolean("haptics", settings.hapticsEnabled)
             .putInt("burst_frame_count", settings.burstFrameCount)
+            .putInt("raw_burst_frame_count", settings.rawBurstFrameCount)
             .putBoolean("cloud_ai_edit_enabled", settings.cloudAiEditEnabled)
             .putString("quality_mode", settings.qualityMode.name)
             .putBoolean("adv_bracket_hdr", settings.exposureBracketHdrEnabled)
@@ -58,6 +63,7 @@ class SettingsStore(context: Context) {
             .putBoolean("adv_mf_sr_zoom", settings.multiFrameSuperResZoomEnabled)
             .putBoolean("adv_scene_enhance", settings.autoSceneEnhanceEnabled)
             .putBoolean("adv_warnings", settings.shakeAndLowLightWarningsEnabled)
+            .putBoolean("adv_blink_fix", settings.blinkFixEnabled)
             .putBoolean("auto_offline_suggest", settings.autoOfflineSceneSuggestEnabled)
             .putBoolean("single_shot_mode", settings.singleShotMode)
             .putBoolean("auto_open_burst_picker", settings.autoOpenBurstPicker)

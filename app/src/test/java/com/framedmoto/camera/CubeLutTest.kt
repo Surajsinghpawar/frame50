@@ -45,4 +45,14 @@ class CubeLutTest {
         val result = CubeLutEngine.parse("LUT_3D_SIZE 2\n0 0 0\n1 0 0")
         assertTrue(result.isFailure)
     }
+
+    @Test
+    fun sceneLutRecommendationsCoverAll13TagsWithAlternatives() {
+        com.framedmoto.camera.data.SceneTag.entries.forEach { tag ->
+            val plan = CubeLutEngine.sceneLutRecommendations(listOf(tag))
+            assertTrue("Expected 2-3 primary LUTs for $tag", plan.primary.size in 2..3)
+            assertEquals("Expected 3 alternative LUTs for $tag", 3, plan.alternatives.size)
+            assertTrue("Alternatives must not overlap primary for $tag", plan.alternatives.none { it in plan.primary })
+        }
+    }
 }

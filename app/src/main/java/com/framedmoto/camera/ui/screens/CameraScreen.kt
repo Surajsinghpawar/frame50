@@ -1296,8 +1296,9 @@ private fun BoxScope.ViewfinderTelemetryOverlay(
                             .clip(CircleShape)
                             .background(FrameColors.Amber)
                     )
+                    val physTag = state.activePhysicalCameraId?.let { " · P$it" } ?: ""
                     Text(
-                        "$zStr · ${eqMm}mm · $ap · ${if (state.rawEnabled && lens.supportsRaw) "DNG" else lens.kind.mpLabel}",
+                        "$zStr · ${eqMm}mm · $ap · ${if (state.rawEnabled && lens.supportsRaw) "DNG" else lens.kind.mpLabel}$physTag",
                         color = FrameColors.Cream,
                         fontSize = 10.sp,
                         fontFamily = FontFamily.Monospace,
@@ -1318,6 +1319,19 @@ private fun BoxScope.ViewfinderTelemetryOverlay(
                     .border(1.dp, if (lookActive) FrameColors.Amber else FrameColors.Border, CircleShape)
                     .clickable(onClick = onCycleLiveLook)
                     .padding(horizontal = 8.dp, vertical = 5.dp)
+            )
+        }
+        state.lensRoutingNotice?.let { notice ->
+            Text(
+                notice,
+                color = FrameColors.Bg,
+                fontSize = 9.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(FrameColors.Amber.copy(alpha = 0.92f))
+                    .padding(horizontal = 8.dp, vertical = 3.dp)
             )
         }
         if (state.showHistogram) {

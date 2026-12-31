@@ -60,6 +60,7 @@ class CloudEditException(
 object CloudAiEditor {
 
     const val MODEL_NAME = "gemini-nano-banana-3"
+    const val FALLBACK_MODEL_NAME = "gemini-2.5-flash-image"
 
     fun isFirebaseConfigured(context: Context): Boolean {
         return runCatching {
@@ -110,19 +111,29 @@ object CloudAiEditor {
         onProgress("Preparing single photo for upload…")
 
         try {
-            val model = Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
-                modelName = MODEL_NAME,
-                generationConfig = generationConfig {
-                    responseModalities = listOf(ResponseModality.IMAGE)
-                }
-            )
-
-            onProgress("Editing with Gemini Nano Banana…")
             val promptContent = content {
                 image(photo)
                 text(fullPrompt)
             }
-            val response = model.generateContent(promptContent)
+            val response = try {
+                Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+                    modelName = MODEL_NAME,
+                    generationConfig = generationConfig {
+                        responseModalities = listOf(ResponseModality.IMAGE)
+                    }
+                ).generateContent(promptContent)
+            } catch (primaryErr: Throwable) {
+                val msg = primaryErr.message?.lowercase().orEmpty()
+                if (msg.contains("not found") || msg.contains("unsupported") || msg.contains("404")) {
+                    onProgress("Trying $FALLBACK_MODEL_NAME…")
+                    Firebase.ai(backend = GenerativeBackend.googleAI()).generativeModel(
+                        modelName = FALLBACK_MODEL_NAME,
+                        generationConfig = generationConfig {
+                            responseModalities = listOf(ResponseModality.IMAGE)
+                        }
+                    ).generateContent(promptContent)
+                } else throw primaryErr
+            }
 
             // Prefer typed ImagePart (Bitmap); fall back to InlineDataPart bytes if returned raw
             val imageParts = response.candidates.firstOrNull()?.content?.parts.orEmpty()

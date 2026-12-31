@@ -125,6 +125,8 @@ data class CameraUiState(
     val customLooks: List<com.framedmoto.camera.data.FilmLook> = emptyList(),
     val liveLookId: String = "natural",
     val poseMatch: com.framedmoto.camera.vision.PoseMatchResult? = null,
+    val activePhysicalCameraId: String? = null,
+    val lensRoutingNotice: String? = null,
     val statusBanner: String? = null,
     val cameraError: String? = null
 )
@@ -246,6 +248,13 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         cameraController.onModeFallback = { fallbackMode, reason ->
             _state.update { it.copy(captureMode = fallbackMode) }
             showBanner(reason)
+        }
+        cameraController.onActivePhysicalChanged = { physId ->
+            _state.update { it.copy(activePhysicalCameraId = physId) }
+        }
+        cameraController.onLensRoutingNotice = { notice ->
+            _state.update { it.copy(lensRoutingNotice = notice) }
+            if (notice != null) showBanner(notice)
         }
         cleanStaleTempDirs()
         refreshLibrary()
@@ -1415,33 +1424,12 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         val minZ = activeLensNow?.minZoomRatio ?: if (curLens.isFront) 1.0f else 0.5f
         val maxZ = activeLensNow?.maxZoomRatio ?: if (curLens.isFront) 8.0f else 20.0f
         val zoomNow = cameraController.digitalZoomRatio
-        val s = snap.settings
-        val useCloud = s.useCloudAiWhenAvailable && s.geminiApiKey.isNotBlank()
         val cropNow = currentVisibleCrop(snap.aspectRatio)
         val tapNow = if (System.currentTimeMillis() - lastManualTapMs <= 12_000L) tappedSubjectPoint else null
 
         _state.update { it.copy(isScanning = true, drawFrameMode = false) }
         viewModelScope.launch {
-            val result = if (useCloud) {
-                val frame = tv.getBitmap(360, 480) ?: run {
-                    _state.update { it.copy(isScanning = false) }
-                    return@launch
-                }
-                try {
-                    CompositionScanner.scan(
-                        frame = frame,
-                        currentLens = curLens,
-                        useCloudAi = true,
-                        geminiApiKey = s.geminiApiKey,
-                        currentZoomRatio = zoomNow,
-                        captureMode = snap.captureMode,
-                        minZoom = minZ,
-                        maxZoom = maxZ
-                    )
-                } finally {
-                    if (!frame.isRecycled) frame.recycle()
-                }
-            } else {
+            val result = run {
                 val yuv = awaitLiveAnalysisFrame(timeoutMs = 200L)
                 val offlineRes = if (yuv != null) {
                     com.framedmoto.camera.vision.OfflineFrameAi.analyzeLiveFrame(
@@ -2294,7 +2282,11 @@ class CameraViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         // Fast OOM-safe burst capture (10/15/20/30/50 frames; keeps top 5 full-size, saves & ranks in background)
-        val count = _state.value.settings.burstFrameCount.coerceIn(10, 50)
+        val count = if (_state.value.rawEnabled) {
+            _state.value.settings.rawBurstFrameCount.coerceIn(4, 12)
+        } else {
+            _state.value.settings.burstFrameCount.coerceIn(10, 50)
+        }
         val captureAspect = _state.value.aspectRatio
         val captureStamp = _state.value.settings.defaultDateStamp
         val autoOpenPicker = _state.value.settings.autoOpenBurstPicker

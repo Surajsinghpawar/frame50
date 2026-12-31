@@ -1,0 +1,4 @@
+Frame50 Parametric Film LUT Pack (18 x 17x17x17 .cube 3D LUTs)
+License: CC0-1.0 (Public Domain Dedication)
+Generated deterministically from original parametric color math for Frame50.
+No third-party copyrighted LUT data is included.

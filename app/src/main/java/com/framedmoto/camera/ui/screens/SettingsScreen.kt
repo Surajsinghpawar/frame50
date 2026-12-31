@@ -59,14 +59,12 @@ fun SettingsScreen(
     onOpenInspector: () -> Unit,
     onBack: () -> Unit
 ) {
-    var apiKey by remember(settings) { mutableStateOf(settings.geminiApiKey) }
-    var showApiKey by remember { mutableStateOf(false) }
-    var useCloud by remember(settings) { mutableStateOf(settings.useCloudAiWhenAvailable) }
     var captureRaw by remember(settings) { mutableStateOf(settings.captureRawWhenSupported) }
     var defaultStamp by remember(settings) { mutableStateOf(settings.defaultDateStamp) }
     var autoDevelop by remember(settings) { mutableStateOf(settings.autoOpenDevelop) }
     var defaultAspect by remember(settings) { mutableStateOf(settings.defaultAspect) }
     var burstCount by remember(settings) { mutableStateOf(settings.burstFrameCount) }
+    var rawBurstCount by remember(settings) { mutableStateOf(settings.rawBurstFrameCount) }
     var cloudAiEditEnabled by remember(settings) { mutableStateOf(settings.cloudAiEditEnabled) }
     var qualityMode by remember(settings) { mutableStateOf(settings.qualityMode) }
     var bracketHdr by remember(settings) { mutableStateOf(settings.exposureBracketHdrEnabled) }
@@ -74,6 +72,7 @@ fun SettingsScreen(
     var mfSrZoom by remember(settings) { mutableStateOf(settings.multiFrameSuperResZoomEnabled) }
     var autoSceneEnhance by remember(settings) { mutableStateOf(settings.autoSceneEnhanceEnabled) }
     var shakeWarnings by remember(settings) { mutableStateOf(settings.shakeAndLowLightWarningsEnabled) }
+    var blinkFix by remember(settings) { mutableStateOf(settings.blinkFixEnabled) }
     var autoOfflineSuggest by remember(settings) { mutableStateOf(settings.autoOfflineSceneSuggestEnabled) }
     var singleShotMode by remember(settings) { mutableStateOf(settings.singleShotMode) }
     var autoOpenBurstPicker by remember(settings) { mutableStateOf(settings.autoOpenBurstPicker) }
@@ -156,43 +155,10 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "Offline On-Device CV runs free with zero latency. Optionally add your own Gemini API key for semantic AI scene coaching.",
+                    "Frame50 uses 100% offline on-device ML Kit & OpenCV composition coaching. Zero API keys are stored in the app.",
                     color = FrameColors.Muted,
                     fontSize = 12.sp,
                     lineHeight = 17.sp
-                )
-                Spacer(Modifier.height(10.dp))
-                ToggleRow(
-                    title = "Enable Gemini Vision Cloud Scan",
-                    subtitle = "Falls back to on-device CV when offline",
-                    checked = useCloud,
-                    onCheckedChange = { useCloud = it }
-                )
-                Spacer(Modifier.height(8.dp))
-                OutlinedTextField(
-                    value = apiKey,
-                    onValueChange = { apiKey = it },
-                    label = { Text("Gemini API Key (optional)", fontSize = 12.sp) },
-                    singleLine = true,
-                    visualTransformation = if (showApiKey) VisualTransformation.None else PasswordVisualTransformation(),
-                    trailingIcon = {
-                        IconButton(onClick = { showApiKey = !showApiKey }) {
-                            Icon(
-                                if (showApiKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                contentDescription = if (showApiKey) "Hide API key" else "Show API key",
-                                tint = FrameColors.Muted
-                            )
-                        }
-                    },
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedBorderColor = FrameColors.Amber,
-                        unfocusedBorderColor = FrameColors.Border,
-                        focusedTextColor = FrameColors.Cream,
-                        unfocusedTextColor = FrameColors.Cream,
-                        focusedLabelColor = FrameColors.Amber,
-                        unfocusedLabelColor = FrameColors.Muted
-                    ),
-                    modifier = Modifier.fillMaxWidth()
                 )
             }
 
@@ -251,6 +217,28 @@ fun SettingsScreen(
                                     RoundedCornerShape(8.dp)
                                 )
                                 .clickable { burstCount = count }
+                                .padding(horizontal = 13.dp, vertical = 7.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(10.dp))
+                Text("RAW Burst Frames (default 8 · RAM-limited)", color = FrameColors.Cream, fontSize = 13.sp)
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AppSettings.RAW_BURST_OPTIONS.forEach { count ->
+                        val active = count == rawBurstCount
+                        Text(
+                            "$count",
+                            color = if (active) FrameColors.Bg else FrameColors.Cream,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier
+                                .background(
+                                    if (active) FrameColors.Mint else FrameColors.SurfaceHigh,
+                                    RoundedCornerShape(8.dp)
+                                )
+                                .clickable { rawBurstCount = count }
                                 .padding(horizontal = 13.dp, vertical = 7.dp)
                         )
                     }
@@ -372,7 +360,13 @@ fun SettingsScreen(
                     onCheckedChange = { shakeWarnings = it }
                 )
                 ToggleRow(
-                    title = "6. Auto AI Pro Grade on Capture (Offline)",
+                    title = "6. Blink Fix (Burst Eye Repair)",
+                    subtitle = "Optional — swaps closed eyes from sharp burst neighbor",
+                    checked = blinkFix,
+                    onCheckedChange = { blinkFix = it }
+                )
+                ToggleRow(
+                    title = "7. Auto AI Pro Grade on Capture (Offline)",
                     subtitle = "Saves non-destructive pro color grade recipe · original stays untouched",
                     checked = autoAiGrade,
                     onCheckedChange = { autoAiGrade = it }
@@ -469,13 +463,14 @@ fun SettingsScreen(
                 onClick = {
                     onSave(
                         settings.copy(
-                            geminiApiKey = apiKey,
-                            useCloudAiWhenAvailable = useCloud,
+                            geminiApiKey = "",
+                            useCloudAiWhenAvailable = false,
                             captureRawWhenSupported = captureRaw,
                             defaultDateStamp = defaultStamp,
                             autoOpenDevelop = autoDevelop,
                             defaultAspect = defaultAspect,
                             burstFrameCount = burstCount,
+                            rawBurstFrameCount = rawBurstCount,
                             cloudAiEditEnabled = cloudAiEditEnabled,
                             qualityMode = qualityMode,
                             exposureBracketHdrEnabled = bracketHdr,
@@ -483,6 +478,7 @@ fun SettingsScreen(
                             multiFrameSuperResZoomEnabled = mfSrZoom,
                             autoSceneEnhanceEnabled = autoSceneEnhance,
                             shakeAndLowLightWarningsEnabled = shakeWarnings,
+                            blinkFixEnabled = blinkFix,
                             autoOfflineSceneSuggestEnabled = autoOfflineSuggest,
                             singleShotMode = singleShotMode,
                             autoOpenBurstPicker = autoOpenBurstPicker,
